@@ -2894,9 +2894,66 @@ function secPaths() {
     s.port ? h('p', { class: 'muted small', text: 'Local web UI port: ' + s.port }) : null);
 }
 
+// Release notes are Markdown. This renders the parts GitHub release notes use (headings, lists, paragraphs,
+// **bold**, *italic*, `code`, [links](url) and code blocks) as DOM nodes; nothing is parsed as HTML.
+function mdInline(text) {
+  const out = [];
+  const re = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\((https?:[^)\s]+)\)|\*([^*\s][^*]*?)\*/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    if (m[1] != null) out.push(h('b', {}, mdInline(m[1])));
+    else if (m[2] != null) out.push(h('code', { text: m[2] }));
+    else if (m[3] != null) out.push(extLink(m[4], m[3]));
+    else out.push(h('i', {}, mdInline(m[5])));
+    last = re.lastIndex;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+function mdBlocks(md) {
+  const lines = String(md || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  let para = [], list = null, i = 0;
+  const flush = () => {
+    if (para.length) { out.push(h('p', {}, mdInline(para.join(' ')))); para = []; }
+    list = null;
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    const t = line.trim();
+    if (t.startsWith('```')) {
+      flush();
+      const code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith('```'); i++) code.push(lines[i]);
+      i++;
+      // Checksums are for verifying the download, not news.
+      const prev = out[out.length - 1];
+      if (prev && /^sha-?256:?$/i.test(prev.textContent.trim())) { out.pop(); continue; }
+      out.push(h('pre', { text: code.join('\n') }));
+      continue;
+    }
+    i++;
+    let m;
+    if (!t) { flush(); continue; }
+    if ((m = /^(#{1,6})\s+(.*)$/.exec(t))) { flush(); out.push(h('div', { class: 'md-h' + (m[1].length <= 2 ? ' big' : '') }, mdInline(m[2]))); continue; }
+    if ((m = /^[-*+]\s+(.*)$/.exec(t))) {
+      if (para.length) { out.push(h('p', {}, mdInline(para.join(' ')))); para = []; }
+      if (!list) { list = h('ul'); out.push(list); }
+      list.append(h('li', {}, mdInline(m[1])));
+      continue;
+    }
+    if (list && /^\s+\S/.test(line)) { list.lastChild.append(' ', ...mdInline(t)); continue; }
+    list = null;
+    para.push(t);
+  }
+  flush();
+  return out;
+}
+
 const UPD = { el: null };
 function renderUpdateCard() {
-  if (!UPD.el || !UPD.el.isConnected) return;
+  if (!UPD.el) return;
   const u = S.status?.update || {};
   const auto = (S.settings || {}).check_updates !== false;
   const checkBtn = h('button', { type: 'button', class: 'btn sm', disabled: !!u.checking, onclick: async () => {
@@ -2926,8 +2983,8 @@ function renderUpdateCard() {
     extra = h('a', { class: 'btn primary sm', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), h('span', { text: 'Download' }));
     if (u.notes) {
       notes = h('details', { class: 'upd-notes', open: true },
-        h('summary', { text: 'Release notes' }),
-        h('div', { class: 'upd-body', text: u.notes }));
+        h('summary', { text: `What's new in ${u.tag}` }),
+        h('div', { class: 'upd-body md' }, mdBlocks(u.notes)));
     }
   } else if (u.checked_at) {
     head = "You're up to date";
