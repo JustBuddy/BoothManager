@@ -59,7 +59,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             is_new INTEGER NOT NULL DEFAULT 0,
             first_seen INTEGER NOT NULL,
             downloaded_at INTEGER,
-            position INTEGER NOT NULL DEFAULT 0
+            position INTEGER NOT NULL DEFAULT 0,
+            in_page INTEGER NOT NULL DEFAULT 0,
+            in_card INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS dl_item ON downloadables(item_id);
         CREATE TABLE IF NOT EXISTS local_files(
@@ -79,6 +81,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     )?;
     // Columns added after the first release.
     add_column(&conn, "items", "display_name", "TEXT")?;
+    add_column(&conn, "downloadables", "in_page", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(&conn, "downloadables", "in_card", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(conn)
 }
 

@@ -5,6 +5,7 @@ use crate::state::AppRef;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
@@ -89,25 +90,82 @@ pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
         ],
     )?;
 
-    // Free items list their files in the JSON (paid ones only on the library page).
-    let was_downloaded: bool = conn
-        .query_row("SELECT first_download_at IS NOT NULL FROM items WHERE id=?", [id], |r| r.get(0))
-        .unwrap_or(false);
-    let mut pos = 0i64;
+    // Free items (and free variations on paid/gifted items) list their files in the JSON.
+    sync_page_downloadables(conn, id, &v, true)?;
+    Ok(())
+}
+
+/// Extracts free-variation `(downloadable_id, file_name)` pairs from Booth's item JSON.
+pub fn page_downloadables_from_value(v: &Value) -> Vec<(i64, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for var in v.get("variations").and_then(Value::as_array).into_iter().flatten() {
         let Some(dl) = var.get("downloadable") else { continue };
         for key in ["no_musics", "musics"] {
             for f in dl.get(key).and_then(Value::as_array).into_iter().flatten() {
                 let url = f.get("url").and_then(Value::as_str).unwrap_or("");
                 let Some(dl_id) = DL_ID.captures(url).and_then(|c| c[1].parse::<i64>().ok()) else { continue };
-                let name = f.get("name").and_then(Value::as_str);
-                conn.execute(
-                    "INSERT INTO downloadables(id, item_id, label, first_seen, position, is_new) VALUES(?,?,?,?,?,?)
-                     ON CONFLICT(id) DO UPDATE SET label=COALESCE(downloadables.label, excluded.label)",
-                    params![dl_id, id, name, now(), pos, was_downloaded],
-                )?;
-                pos += 1;
+                if seen.insert(dl_id) {
+                    out.push((dl_id, f.get("name").and_then(Value::as_str).map(str::to_string)));
+                }
             }
+        }
+    }
+    out
+}
+
+/// Parses `_BoothPage.json` text and returns its free-variation downloadable IDs and labels.
+pub fn page_downloadables(raw: &str) -> Vec<(i64, Option<String>)> {
+    serde_json::from_str::<Value>(raw).map(|v| page_downloadables_from_value(&v)).unwrap_or_default()
+}
+
+/// Updates `downloadables` from an item's public JSON (`variations[].downloadable`).
+/// When `insert_and_prune` is true (full metadata apply), new free variations are inserted and
+/// ones that disappeared from the page (and aren't on the library card) are marked removed or pruned.
+/// When false (local disk scan), existing rows still present in `_BoothPage.json` are marked active.
+pub fn sync_page_downloadables(conn: &Connection, id: &str, v: &Value, insert_and_prune: bool) -> Result<()> {
+    let dls = page_downloadables_from_value(v);
+    let listed: HashSet<i64> = dls.iter().map(|(dl_id, _)| *dl_id).collect();
+    if insert_and_prune {
+        let was_downloaded: bool = conn
+            .query_row("SELECT first_download_at IS NOT NULL FROM items WHERE id=?", [id], |r| r.get(0))
+            .unwrap_or(false);
+        let t = now();
+        for (pos, (dl_id, name)) in dls.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO downloadables(id, item_id, label, first_seen, position, is_new, in_page)
+                 VALUES(?,?,?,?,?,?,1)
+                 ON CONFLICT(id) DO UPDATE SET
+                     label=COALESCE(downloadables.label, excluded.label),
+                     in_page=1,
+                     removed=0",
+                params![dl_id, id, name, t, 1000 + pos as i64, was_downloaded],
+            )?;
+        }
+        // Free variations that disappeared from the item page: keep local copies as removed, prune ghosts.
+        let prev: Vec<(i64, bool, String)> = {
+            let mut st = conn.prepare("SELECT id, in_card, state FROM downloadables WHERE item_id=? AND in_page=1")?;
+            let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|r| r.ok()).collect();
+            rows
+        };
+        for (dl_id, in_card, state) in prev {
+            if listed.contains(&dl_id) {
+                continue;
+            }
+            if in_card {
+                conn.execute("UPDATE downloadables SET in_page=0 WHERE id=?", [dl_id])?;
+            } else if matches!(state.as_str(), "done" | "queued" | "downloading") {
+                conn.execute("UPDATE downloadables SET in_page=0, removed=1, is_new=0 WHERE id=?", [dl_id])?;
+            } else {
+                conn.execute("DELETE FROM downloadables WHERE id=?", [dl_id])?;
+            }
+        }
+    } else {
+        for (dl_id, name) in &dls {
+            conn.execute(
+                "UPDATE downloadables SET in_page=1, removed=0, label=COALESCE(label, ?2) WHERE id=?1 AND item_id=?3",
+                params![dl_id, name, id],
+            )?;
         }
     }
     Ok(())

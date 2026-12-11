@@ -157,7 +157,7 @@ pub fn enqueue(app: &AppRef, ids: &[i64]) -> usize {
             }
             let n = db
                 .execute(
-                    "UPDATE downloadables SET state='queued', error=NULL WHERE id=? AND state IN ('available','failed')",
+                    "UPDATE downloadables SET state='queued', error=NULL WHERE id=? AND state IN ('available','failed') AND removed=0",
                     [id],
                 )
                 .unwrap_or(0);

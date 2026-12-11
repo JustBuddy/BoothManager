@@ -516,7 +516,8 @@ pub fn stats(app: &AppRef) -> Result<Value> {
     let mut shops: HashMap<String, i64> = HashMap::new();
     let mut tags: HashMap<String, i64> = HashMap::new();
     for i in &items {
-        if !matches!(i.source.as_str(), "custom" | "free" | "manual") {
+        // Gifts were paid for by someone else.
+        if !matches!(i.source.as_str(), "custom" | "free" | "manual" | "gift") {
             // Shops set 9,999,999 JPY (Booth's maximum) to stop sales; that is not what anyone paid.
             if let (Some(v), Some(c)) = (i.price_value.filter(|v| *v < 1_000_000.0), &i.price_currency) {
                 *spent.entry(c.clone()).or_default() += v;

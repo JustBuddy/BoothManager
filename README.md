@@ -166,6 +166,12 @@ Yes. Close the app and move the whole folder. All paths are relative to the exe,
 </details>
 
 <details>
+<summary><b>How do updates work?</b></summary>
+
+BoothManager checks GitHub Releases on startup and every 12 hours, and shows a banner when a newer version is out. You can also check manually or turn automatic checks off in **Settings → About**. To update, close the app and replace `BoothManager.exe` with the new one; your `Assets/` and `database/` folders stay untouched.
+</details>
+
+<details>
 <summary><b>What happens if I start it twice?</b></summary>
 
 The second start brings the existing window to the front. If you close the window while downloads are running, the app asks before quitting.

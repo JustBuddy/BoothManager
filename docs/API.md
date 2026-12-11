@@ -97,7 +97,8 @@ interface ItemDetail extends ItemSummary {
             last_finished: number | null, last_error: string | null },
     downloads: { active: number, queued: number, failed: number, speed_bps: number, paused: boolean },
     counts: { items: number, updates: number, not_downloaded: number },
-    translate: TranslateStatus
+    translate: TranslateStatus,
+    update: UpdateStatus
   }
   interface TranslateStatus {
     running: boolean,
@@ -107,12 +108,26 @@ interface ItemDetail extends ItemSummary {
     last_error: string | null,   // why the last run stopped, null when it finished
     last_finished: number | null, last_count: number
   }
+  interface UpdateStatus {
+    checking: boolean,
+    available: boolean,
+    latest: string | null,       // normalized version, e.g. "0.1.0-alpha.2"
+    tag: string | null,          // GitHub tag, e.g. "v0.1.0-alpha.2"
+    name: string | null,
+    url: string | null,          // GitHub release page
+    notes: string | null,
+    published_at: string | null,
+    prerelease: boolean,
+    checked_at: number | null,
+    last_error: string | null
+  }
   ```
   `phase` is one of `idle, login, library, gifts, free, metadata, images, scan, relations, downloads, translate, import`.
 - `POST /api/window/focus` → `{ ok: boolean }`: brings the app window to the front; `ok` is false when the instance has no window (browser or headless mode). Used by a second launch.
 - `POST /api/pick-folder` body `{title?: string, start?: string}` → `{ path: string | null }`: shows the Windows folder picker
   (owned by the app window, if there is one) and returns the chosen folder, or `null` on cancel. 409 while a picker is already open,
   501 on other platforms. Used by Settings → Import.
+- `POST /api/update/check` → `UpdateStatus`. Checks GitHub Releases immediately, bypassing the cache.
 - `POST /api/quit` → `{ ok: true }`: exits the app shortly after answering.
 - `GET /api/events`: Server-Sent Events. Event names:
   - `status`: same payload as `/api/status` (pushed on change, at most ~4/s)
@@ -186,6 +201,7 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
     sync_interval_hours: number,                        // 0 = off
     translate: { enabled: boolean, provider: "google" | "langbly" | "deepl", target_lang: string, deepl_key_set: boolean, langbly_key_set: boolean },
     adult_keywords: string[],
+    check_updates: boolean,                             // check GitHub Releases automatically
     data_dir: string, assets_dir: string, port: number
   }
   ```

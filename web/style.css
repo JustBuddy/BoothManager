@@ -61,7 +61,7 @@ h2, h3 { margin: 0; }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   background: #1f1f24; border: 1px solid var(--b); color: #fff; border-radius: 8px;
-  padding: 9px 15px; font-weight: 600; white-space: nowrap;
+  padding: 9px 15px; font-weight: 600; white-space: nowrap; text-decoration: none;
   transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.1s;
 }
 .btn:hover:not(:disabled) { background: #28282e; border-color: #444; }
@@ -522,8 +522,18 @@ body.adult-blur .rel.adult:hover .rel-th { filter: none; }
 .rk-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rk-c { color: #888; }
 .rk-bar { grid-column: 1 / -1; height: 3px; background: #1f1f24; border-radius: 2px; overflow: hidden; }
 .rk-bar i { display: block; height: 100%; background: color-mix(in srgb, var(--primary) 70%, transparent); border-radius: 2px; }
-.about-head { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
+.about-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
 .about-name { color: var(--primary); font-size: 1.2rem; font-weight: 800; }
+.about-head a { color: var(--primary); }
+.upd-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--primary); flex: none; }
+.set-tab.has-upd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.set-tab.has-upd::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); flex: none; }
+.upd-status { margin-bottom: 6px; }
+.upd-act { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.upd-notes { margin-top: 8px; border: 1px solid var(--b); border-radius: 8px; background: rgba(255, 255, 255, 0.02); }
+.upd-notes > summary { cursor: pointer; padding: 8px 12px; font-size: 0.82rem; font-weight: 600; color: #bbb; user-select: none; }
+.upd-notes > summary:hover { color: #fff; }
+.upd-body { padding: 0 12px 12px; font-size: 0.82rem; line-height: 1.5; color: #ccc; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
 .kb-row { display: flex; align-items: center; gap: 12px; padding: 5px 0; font-size: 0.85rem; color: #bbb; } .kb-row kbd { min-width: 90px; text-align: center; }
 
 /* context menu */

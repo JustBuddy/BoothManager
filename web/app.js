@@ -434,7 +434,7 @@ const el = {
   top: $('#top'), q: $('#q'), qClear: $('#qClear'), qHelpBtn: $('#qHelpBtn'), qHelp: $('#qHelp'),
   searchIc: $('#searchIc'), conn: $('#conn'),
   syncBtn: $('#syncBtn'), syncMenuBtn: $('#syncMenuBtn'), syncMenu: $('#syncMenu'), syncStrip: $('#syncStrip'),
-  dlBtn: $('#dlBtn'), setBtn: $('#setBtn'), banner: $('#banner'), addBtn: $('#addBtn'),
+  dlBtn: $('#dlBtn'), setBtn: $('#setBtn'), banner: $('#banner'), updateBanner: $('#updateBanner'), addBtn: $('#addBtn'),
   filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
   filters: $('#filters'), empty: $('#empty'), grid: $('#grid'),
 };
@@ -523,7 +523,7 @@ el.syncMenu.append(
     h('b', { text: 'Full sync' }), h('span', { class: 'muted small', text: 'Refetch metadata for every item' })));
 el.syncMenuBtn.addEventListener('click', () => togglePop(el.syncMenu, el.syncMenuBtn));
 el.dlBtn.append(icon('download'), h('span', { class: 'lbl-t', text: 'Downloads' }), h('span', { class: 'badge', hidden: true }));
-el.setBtn.append(icon('settings'), h('span', { class: 'lbl-t', text: 'Settings' }));
+el.setBtn.append(icon('settings'), h('span', { class: 'lbl-t', text: 'Settings' }), h('span', { class: 'upd-dot', hidden: true }));
 el.addBtn.append(icon('plus'), h('span', { class: 'lbl-t', text: 'Add item' }));
 el.addBtn.title = 'Add a Booth item by its link (e.g. a free download)';
 el.filtBtn.append(icon('filter'), h('span', { class: 'lbl-t', text: 'Filters' }), h('span', { class: 'badge', hidden: true }));
@@ -915,6 +915,35 @@ function renderBanner() {
     h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => {
       try { sessionStorage.setItem('bm.bannerDismissed', '1'); } catch { /* ignore */ }
       renderBanner();
+    } }, icon('x')));
+}
+
+function renderUpdate() {
+  const s = S.status;
+  const u = s?.update;
+  const avail = !!(u && u.available && u.tag);
+  const dot = el.setBtn.querySelector('.upd-dot');
+  if (dot) dot.hidden = !avail;
+  el.setBtn.title = avail ? `Update available: ${u.tag}` : '';
+  const tab = ST.nav?.querySelector('.set-tab[data-k="about"]');
+  if (tab) tab.classList.toggle('has-upd', avail);
+  if (ST.open && ST.cur === 'about') renderUpdateCard();
+  let dismissed = null;
+  try { dismissed = localStorage.getItem('bm.updateDismissed'); } catch { /* ignore */ }
+  const show = avail && dismissed !== u.tag;
+  el.updateBanner.hidden = !show;
+  if (!show) { fill(el.updateBanner); return; }
+  const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
+  fill(el.updateBanner,
+    icon('download'),
+    h('span', { class: 'bn-msg' },
+      h('b', { text: 'Update available. ' }),
+      `BoothManager ${u.tag} is out (you have ${s.version || 'this version'}).`),
+    h('a', { class: 'btn primary sm', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), h('span', { text: 'Download' })),
+    h('button', { class: 'btn sm ghost', type: 'button', onclick: () => openSettings('about'), text: "What's new" }),
+    h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => {
+      try { localStorage.setItem('bm.updateDismissed', u.tag); } catch { /* ignore */ }
+      renderUpdate();
     } }, icon('x')));
 }
 
@@ -1720,12 +1749,15 @@ function fileActions(d) {
   const btn = (label, ic, fn, cls = '') => h('button', { type: 'button', class: 'btn sm ' + cls, onclick: fn }, icon(ic), h('span', { text: label }));
   const act = (a) => () => fileAction(d, a);
   switch (d.state) {
-    case 'available': return [needLogin(btn('Download', 'download', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'available': return d.removed ? [] : [needLogin(btn('Download', 'download', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
     case 'queued': case 'downloading': return [btn('Cancel', 'x', act('cancel'))];
-    case 'failed': return [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
-    case 'ignored': return [btn('Unignore', 'eye', act('unignore'))];
+    case 'failed': return d.removed ? [] : [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'ignored': return d.removed ? [] : [btn('Unignore', 'eye', act('unignore'))];
     case 'done': return [btn('Show in folder', 'folder', act('reveal')), btn('Delete local copy', 'trash', async () => {
-      if (await confirmDialog('Delete local copy?', `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`, 'Delete', true)) fileAction(d, 'delete');
+      const msg = d.removed
+        ? `"${d.label || d.filename || 'This file'}" will be deleted from your disk. Booth no longer offers this file, so you won't be able to download it again.`
+        : `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`;
+      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete');
     }, 'ghost danger-t')];
     default: return [];
   }
@@ -1736,18 +1768,21 @@ function fileMenu(d) {
   const need = connected ? {} : { disabled: true, hint: 'Connect your Booth account in Settings first.' };
   const name = d.filename || d.label;
   return [
-    d.state === 'available' && { label: 'Download', icon: 'download', run: act('download'), ...need },
-    d.state === 'failed' && { label: 'Retry', icon: 'retry', run: act('download'), ...need },
+    d.state === 'available' && !d.removed && { label: 'Download', icon: 'download', run: act('download'), ...need },
+    d.state === 'failed' && !d.removed && { label: 'Retry', icon: 'retry', run: act('download'), ...need },
     (d.state === 'queued' || d.state === 'downloading') && { label: 'Cancel download', icon: 'x', run: act('cancel') },
     d.state === 'done' && d.url && { label: 'Open file', icon: 'external', run: () => window.open(d.url, '_blank', 'noopener') },
     d.state === 'done' && { label: 'Show in folder', icon: 'folder', run: act('reveal') },
     '-',
-    (d.state === 'available' || d.state === 'failed') && { label: 'Ignore', icon: 'eye', run: act('ignore') },
-    d.state === 'ignored' && { label: 'Unignore', icon: 'eye', run: act('unignore') },
+    (d.state === 'available' || d.state === 'failed') && !d.removed && { label: 'Ignore', icon: 'eye', run: act('ignore') },
+    d.state === 'ignored' && !d.removed && { label: 'Unignore', icon: 'eye', run: act('unignore') },
     name && { label: 'Copy file name', icon: 'copy', run: () => copyText(name, 'File name copied.') },
     d.state === 'done' && '-',
     d.state === 'done' && { label: 'Delete local copy', icon: 'trash', danger: true, run: async () => {
-      if (await confirmDialog('Delete local copy?', `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`, 'Delete', true)) fileAction(d, 'delete');
+      const msg = d.removed
+        ? `"${d.label || d.filename || 'This file'}" will be deleted from your disk. Booth no longer offers this file, so you won't be able to download it again.`
+        : `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`;
+      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete');
     } },
   ];
 }
@@ -1757,7 +1792,10 @@ async function fileAction(d, action) {
     const det = S.detail;
     if (det && det.downloadables) {
       const i = det.downloadables.findIndex((x) => x.id === d.id);
-      if (i >= 0 && r) det.downloadables[i] = { ...det.downloadables[i], ...r };
+      if (i >= 0 && r) {
+        if (r.deleted) det.downloadables.splice(i, 1);
+        else det.downloadables[i] = { ...det.downloadables[i], ...r };
+      }
       renderFiles();
     }
     if (action !== 'reveal') refreshOpen();
@@ -1771,7 +1809,7 @@ function renderFiles() {
   if (!d) return;
   const dls = d.downloadables || [];
   const custom = d.source === 'custom';
-  const canAll = dls.some((x) => x.state === 'available' || x.state === 'failed');
+  const canAll = dls.some((x) => !x.removed && (x.state === 'available' || x.state === 'failed'));
   // Custom items have no Booth downloads: just their own files, plus a way to edit them.
   const tb = custom ? h('div', { class: 'toolbar' },
     h('button', { class: 'btn primary sm', type: 'button', disabled: d._stub, onclick: () => openCustomWizard(d) }, icon('edit'), h('span', { text: 'Edit item' })),
@@ -2154,6 +2192,7 @@ function buildSettings() {
 }
 async function openSettings(section = 'account') {
   buildSettings();
+  renderUpdate();
   closePop();
   if (!ST.open) { ST.open = true; pushLayer(ST.layer); showOv(ST.ov); }
   showSection(section);
@@ -2476,7 +2515,7 @@ function secLibrary() {
         tile('Shops', (st.shops ?? 0).toLocaleString())),
       h('div', { class: 'lbl sec', text: 'Estimated spend' }),
       spent.length ? h('div', { class: 'spend' }, spent.map(([c, n]) => h('div', { class: 'spend-i' }, h('b', { text: fmtMoney(n, c) })))) : h('p', { class: 'muted small', text: 'No price data yet.' }),
-      h('p', { class: 'muted small', text: 'Estimated from the current prices on item pages. Free items and items no longer for sale are left out; gifts, sales and variations may differ.' }),
+      h('p', { class: 'muted small', text: 'Estimated from the current prices on item pages. Free items, gifts you received and items no longer for sale are left out; sales and variations may differ.' }),
       h('div', { class: 'rank-grid' },
         rank('Top shops', st.top_shops, (n) => { closeSettings(); setQuery('shop:' + quoteVal(n)); }),
         rank('Top tags', st.top_tags, (n) => { closeSettings(); setQuery('tag:' + quoteVal(n)); })));
@@ -2498,19 +2537,76 @@ function secPaths() {
     s.port ? h('p', { class: 'muted small', text: 'Local web UI port: ' + s.port }) : null);
 }
 
+const UPD = { el: null };
+function renderUpdateCard() {
+  if (!UPD.el || !UPD.el.isConnected) return;
+  const u = S.status?.update || {};
+  const auto = (S.settings || {}).check_updates !== false;
+  const checkBtn = h('button', { type: 'button', class: 'btn sm', disabled: !!u.checking, onclick: async () => {
+    try {
+      const r = await post('/api/update/check');
+      if (S.status && r) S.status.update = r;
+      if (r?.available && r.tag) {
+        try { localStorage.removeItem('bm.updateDismissed'); } catch { /* ignore */ }
+      }
+      renderUpdate();
+    } catch { /* toasted */ }
+  } }, icon('sync'), h('span', { text: u.checking ? 'Checking...' : 'Check now' }));
+  let head, sub = null, cls = '', extra = null, notes = null;
+  if (u.checking) {
+    head = 'Checking GitHub for updates...';
+    cls = ' busy';
+  } else if (u.last_error) {
+    head = 'Update check failed';
+    sub = u.last_error;
+    cls = ' err';
+  } else if (u.available && u.tag) {
+    head = `Update available: ${u.tag}`;
+    const when = fmtDate(u.published_at);
+    sub = (u.prerelease ? 'Pre-release' : 'Release') + (when ? ` · ${when}` : '') + ' · Replace BoothManager.exe with the new one.';
+    cls = ' busy';
+    const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
+    extra = h('a', { class: 'btn primary sm', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), h('span', { text: 'Download' }));
+    if (u.notes) {
+      notes = h('details', { class: 'upd-notes', open: true },
+        h('summary', { text: 'Release notes' }),
+        h('div', { class: 'upd-body', text: u.notes }));
+    }
+  } else if (u.checked_at) {
+    head = "You're up to date";
+    sub = `Last checked ${fmtTime(u.checked_at)}.`;
+    cls = ' ok';
+  } else {
+    head = auto ? 'Not checked yet' : 'Automatic update checks are off';
+    sub = auto ? 'BoothManager checks GitHub Releases on startup.' : 'Use Check now to look for new versions manually.';
+  }
+  const acts = h('div', { class: 'upd-act' }, extra, checkBtn);
+  fill(UPD.el, h('div', { class: 'tr-card' + cls },
+    h('div', { class: 'tr-main' }, h('b', { text: head }), sub && h('span', { class: 'muted small', text: sub })),
+    acts), notes);
+}
+
 function secAbout() {
+  const s = S.settings || {};
   const kb = (k, d) => h('div', { class: 'kb-row' }, h('kbd', { text: k }), h('span', { text: d }));
+  UPD.el = h('div', { class: 'upd-status', 'aria-live': 'polite' });
+  renderUpdateCard();
   return h('div', {}, secTitle('About'),
     h('div', { class: 'about-head' }, h('img', { src: 'icon.svg', alt: '', width: 48, height: 48 }),
-      h('div', {}, h('b', { class: 'about-name', text: 'BoothManager' }), h('div', { class: 'muted', text: 'Version ' + (S.status?.version || 'unknown') }))),
-    h('p', { class: 'muted', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; the only network traffic goes to booth.pm and, if you enable it, your chosen translation service.' }),
+      h('div', {},
+        h('b', { class: 'about-name', text: 'BoothManager' }),
+        h('div', { class: 'muted' }, 'Version ' + (S.status?.version || 'unknown') + ' · ',
+          h('a', { href: 'https://github.com/JustBuddy/BoothManager/releases', target: '_blank', rel: 'noopener noreferrer', text: 'GitHub Releases' })))),
+    UPD.el,
+    field('Check for updates automatically', 'Checks GitHub Releases on startup and every 12 hours.', switchEl(s.check_updates !== false, (v) => saveSetting({ check_updates: v }), 'Check for updates automatically')),
+    h('p', { class: 'muted sec', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; network traffic only goes to booth.pm, GitHub for update checks (which you can turn off above), and your chosen translation service if enabled.' }),
     h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
     h('div', { class: 'lbl sec', text: 'Keyboard' }),
     kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Enter', 'Open the selected card'),
     kb('Esc', 'Close the topmost window'), kb('Left / Right', 'Previous / next image in an item'),
     h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async () => {
-      const s = S.status || {};
-      const busy = s.sync?.running || s.downloads?.active || s.downloads?.queued;
+      const st = S.status || {};
+      const busy = st.sync?.running || st.downloads?.active || st.downloads?.queued;
       if (!await confirmDialog('Quit BoothManager?', busy ? 'Downloads or a sync are still running. Unfinished downloads continue where they stopped next time.' : 'The app closes. Your library stays as it is.', 'Quit', true)) return;
       try { await post('/api/quit'); } catch { return; }
       document.body.replaceChildren(h('p', { class: 'muted', style: 'padding:40px;text-align:center', text: 'BoothManager has quit. You can close this tab.' }));
@@ -2528,7 +2624,7 @@ function onStatus(s) {
   const trWas = S.status?.translate?.running;
   S.status = s;
   if (ST.open && ST.cur === 'translation') { if (trWas && !s.translate?.running) loadTrInfo(); else renderTrStatus(); }
-  renderSync(); renderDlBadge(); renderBanner(); updateFilterCounts();
+  renderSync(); renderDlBadge(); renderBanner(); renderUpdate(); updateFilterCounts();
   if (!S.items.length && S.loaded) renderEmpty();
   if (was && !s.sync.running) scheduleListReload(500);
   if (DP.open) { renderDlSummary(); loadDownloadsThrottled(); }

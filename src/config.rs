@@ -75,6 +75,7 @@ pub struct Config {
     pub deepl_key: Option<String>,
     pub langbly_key: Option<String>,
     pub adult_keywords: Vec<String>,
+    pub check_updates: bool,
     pub port: u16,
 }
 
@@ -92,6 +93,7 @@ impl Default for Config {
             deepl_key: None,
             langbly_key: None,
             adult_keywords: DEFAULT_ADULT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
+            check_updates: true,
             port: 4170,
         }
     }

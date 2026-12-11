@@ -20,6 +20,7 @@ mod state;
 mod sync;
 mod thumbs;
 mod translate;
+mod update;
 #[cfg(windows)]
 mod window;
 
@@ -266,6 +267,12 @@ async fn start(args: Args) -> Result<Started> {
                 sync::start(&app2, false);
             }
             translate::spawn(&app2);
+            if app2.cfg().check_updates {
+                let app3 = app2.clone();
+                tokio::spawn(async move {
+                    let _ = update::check(&app3, false).await;
+                });
+            }
         });
     }
 
@@ -309,19 +316,28 @@ fn spawn_status_pusher(app: &AppRef) {
     });
 }
 
-/// Periodic sync (Settings → Sync → interval).
+/// Periodic sync (Settings → Sync → interval) and periodic update checks.
 fn spawn_scheduler(app: &AppRef) {
     let app = app.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let hours = app.cfg().sync_interval_hours;
-            if hours == 0 || !app.booth.has_cookie() {
-                continue;
+            let cfg = app.cfg();
+            let hours = cfg.sync_interval_hours;
+            if hours > 0 && app.booth.has_cookie() {
+                let last = app.sync.lock().unwrap().last_finished.unwrap_or(0);
+                if db::now() - last >= hours as i64 * 3600 {
+                    sync::start(&app, false);
+                }
             }
-            let last = app.sync.lock().unwrap().last_finished.unwrap_or(0);
-            if db::now() - last >= hours as i64 * 3600 {
-                sync::start(&app, false);
+            if cfg.check_updates {
+                let checked = app.update.lock().unwrap().checked_at.unwrap_or(0);
+                if db::now() - checked >= update::PERIODIC_INTERVAL_SECS {
+                    let a = app.clone();
+                    tokio::spawn(async move {
+                        let _ = update::check(&a, false).await;
+                    });
+                }
             }
         }
     });

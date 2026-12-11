@@ -157,6 +157,11 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
                     )?;
                 }
             }
+        } else if let Some(raw) = &page_json {
+            // Keep free-variation downloadables from _BoothPage.json marked active across library syncs.
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                let _ = crate::items::sync_page_downloadables(&db, id, &v, false);
+            }
         }
 
         // Local files.
@@ -170,34 +175,38 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
         }
         let present: HashMap<&str, u64> = files.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
 
-        // Downloads whose file disappeared go back to "available".
-        let dls: Vec<(i64, Option<String>, Option<String>, String)> = {
-            let mut st = tx.prepare("SELECT id, filename, label, state FROM downloadables WHERE item_id=? ORDER BY position, id")?;
+        // Downloads whose file disappeared go back to "available" (or are pruned if removed from Booth).
+        let dls: Vec<(i64, Option<String>, Option<String>, String, bool)> = {
+            let mut st = tx.prepare("SELECT id, filename, label, state, removed FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
             let rows = st
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
         let mut claimed: HashSet<String> = HashSet::new();
-        for (_, filename, _, state) in &dls {
+        for (_, filename, _, state, _) in &dls {
             if state == "done" {
                 if let Some(f) = filename {
                     claimed.insert(f.clone());
                 }
             }
         }
-        for (dl_id, filename, label, state) in &dls {
+        for (dl_id, filename, label, state, removed) in &dls {
             match state.as_str() {
                 "done" => {
                     let ok = filename.as_deref().is_some_and(|f| present.contains_key(f));
                     if !ok {
-                        tx.execute(
-                            "UPDATE downloadables SET state='available', bytes_done=0, downloaded_at=NULL WHERE id=?",
-                            [dl_id],
-                        )?;
+                        if *removed {
+                            tx.execute("DELETE FROM downloadables WHERE id=?", [dl_id])?;
+                        } else {
+                            tx.execute(
+                                "UPDATE downloadables SET state='available', bytes_done=0, downloaded_at=NULL WHERE id=?",
+                                [dl_id],
+                            )?;
+                        }
                     }
                 }
-                "available" | "failed" => {
+                "available" | "failed" if !*removed => {
                     // Adopt a file that is already there (e.g. downloaded earlier by another tool).
                     let cand = filename.iter().chain(label.iter()).find(|n| present.contains_key(n.as_str()) && !claimed.contains(*n));
                     if let Some(n) = cand {
@@ -215,6 +224,11 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
                 _ => {}
             }
         }
+        // Prune rows that Booth no longer offers and that have no local copy on disk.
+        tx.execute(
+            "DELETE FROM downloadables WHERE item_id=? AND removed=1 AND state NOT IN ('done','queued','downloading')",
+            [id],
+        )?;
         if !files.is_empty() {
             tx.execute("UPDATE items SET first_download_at=COALESCE(first_download_at, ?2) WHERE id=?1", params![id, created])?;
         }

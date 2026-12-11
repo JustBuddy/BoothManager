@@ -55,6 +55,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/translate", get(translate_info))
         .route("/api/translate/start", post(translate_start))
+        .route("/api/update/check", post(update_check))
         .route("/api/quit", post(quit))
         .route("/api/events", get(events))
         .route("/api/items", get(items))
@@ -462,12 +463,24 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
                 std::fs::remove_file(&p).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
             let db = app.db();
-            db.execute(
-                "UPDATE downloadables SET state='available', bytes_done=0, downloaded_at=NULL WHERE id=? AND state='done'",
-                [id],
-            )?;
+            let removed: bool = db
+                .query_row("SELECT removed FROM downloadables WHERE id=?", [id], |r| r.get(0))
+                .unwrap_or(false);
+            if removed {
+                db.execute("DELETE FROM downloadables WHERE id=?", [id])?;
+            } else {
+                db.execute(
+                    "UPDATE downloadables SET state='available', bytes_done=0, downloaded_at=NULL WHERE id=? AND state='done'",
+                    [id],
+                )?;
+            }
             if let Some(f) = &filename {
                 db.execute("DELETE FROM local_files WHERE item_id=? AND name=?", params![item_id, f])?;
+            }
+            if removed {
+                drop(db);
+                app.item_changed(&item_id);
+                return Ok(Json(json!({ "id": id, "deleted": true })));
             }
         }
         _ => return Err(bad("unknown action")),
@@ -540,7 +553,8 @@ async fn download_list(State(app): State<AppRef>) -> ApiResult {
     };
     let active = fetch("d.state='downloading'", "d.id")?;
     let queued = fetch("d.state='queued'", "COALESCE(i.library_order, 1e9), d.position, d.id")?;
-    let failed = fetch("d.state='failed'", "d.id")?;
+    // Files Booth no longer offers can't be retried, so they don't count as failed downloads.
+    let failed = fetch("d.state='failed' AND d.removed=0", "d.id")?;
     let recent = fetch("d.state='done' AND d.downloaded_at IS NOT NULL", "d.downloaded_at DESC LIMIT 50")?;
     drop(db);
     Ok(Json(json!({ "paused": app.downloads.is_paused(), "active": active, "queued": queued, "failed": failed, "recent": recent })))
@@ -618,6 +632,7 @@ fn settings_json(app: &AppRef) -> Value {
             "target_lang": c.translate_target, "deepl_key_set": c.deepl_key.is_some(), "langbly_key_set": c.langbly_key.is_some()
         },
         "adult_keywords": c.adult_keywords,
+        "check_updates": c.check_updates,
         "data_dir": app.paths.data.display().to_string(),
         "assets_dir": app.paths.assets.display().to_string(),
         "port": c.port,
@@ -745,6 +760,12 @@ async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
     }
 }
 
+/// "Check for updates": checks GitHub Releases immediately, bypassing the cache.
+async fn update_check(State(app): State<AppRef>) -> ApiResult {
+    let st = crate::update::check(&app, true).await;
+    Ok(Json(serde_json::to_value(st).unwrap()))
+}
+
 /// Settings -> About -> Quit: ends the app (needed in browser mode, where there is no window to close).
 async fn quit() -> Json<Value> {
     tokio::spawn(async {
@@ -755,11 +776,12 @@ async fn quit() -> Json<Value> {
 }
 
 async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
-    let (lang_changed, translate_on) = {
+    let (lang_changed, translate_on, updates_on) = {
         let mut c = app.config.write().unwrap();
         let old_lang = c.translate_target.clone();
         let old_enabled = c.translate_enabled;
         let old_provider = c.translate_provider.clone();
+        let old_updates = c.check_updates;
         if let Some(v) = b.get("auto_download").cloned() {
             c.auto_download = serde_json::from_value::<AutoDownload>(v).map_err(|_| bad("invalid auto_download"))?;
         }
@@ -792,11 +814,14 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
         if let Some(a) = b.get("adult_keywords").and_then(Value::as_array) {
             c.adult_keywords = a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         }
+        if let Some(v) = b.get("check_updates").and_then(Value::as_bool) {
+            c.check_updates = v;
+        }
         c.clamp();
         // Also restart after a provider or key change: a run that stopped for a missing key resumes.
         let restart = !old_enabled || c.translate_target != old_lang || c.translate_provider != old_provider
             || b.get("deepl_key").is_some() || b.get("langbly_key").is_some();
-        (c.translate_target != old_lang, c.translate_enabled && restart)
+        (c.translate_target != old_lang, c.translate_enabled && restart, !old_updates && c.check_updates)
     };
     app.save_config();
     if lang_changed {
@@ -812,6 +837,12 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
     }
     if translate_on {
         crate::translate::spawn(&app);
+    }
+    if updates_on {
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            let _ = crate::update::check(&app2, false).await;
+        });
     }
     app.downloads.wake();
     app.emit("item", json!({ "id": "*" }));

@@ -279,7 +279,7 @@ fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, 
         for (pos, (dl, label)) in card.downloads.iter().enumerate() {
             listed.insert(*dl);
             let n = tx.execute(
-                "INSERT OR IGNORE INTO downloadables(id, item_id, label, first_seen, position, is_new) VALUES(?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO downloadables(id, item_id, label, first_seen, position, is_new, in_card) VALUES(?,?,?,?,?,?,1)",
                 params![dl, id, label, t, pos as i64, was_downloaded],
             )?;
             if n > 0 {
@@ -288,20 +288,36 @@ fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, 
                 }
             } else {
                 tx.execute(
-                    "UPDATE downloadables SET label=COALESCE(?2, label), position=?3, removed=0, item_id=?4 WHERE id=?1",
+                    "UPDATE downloadables SET label=COALESCE(?2, label), position=?3, removed=0, in_card=1, item_id=?4 WHERE id=?1",
                     params![dl, label, pos as i64, id],
                 )?;
             }
         }
-        // Files no longer offered by Booth (replaced by an update): keep the local copy, flag the row.
-        let known: Vec<i64> = {
-            let mut st = tx.prepare("SELECT id FROM downloadables WHERE item_id=? AND removed=0")?;
-            let v = st.query_map([&id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-            v
-        };
-        for k in known.into_iter().filter(|k| !listed.contains(k)) {
-            if !card.downloads.is_empty() {
-                tx.execute("UPDATE downloadables SET removed=1, is_new=0 WHERE id=?", [k])?;
+        // Reconcile files not listed on the library card: free variations on the item page stay active,
+        // removed files that are already on disk stay flagged, and removed ghosts with no local copy are pruned.
+        if !card.downloads.is_empty() {
+            let known: Vec<(i64, bool, String)> = {
+                let mut st = tx.prepare("SELECT id, in_page, state FROM downloadables WHERE item_id=?")?;
+                let v = st.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|r| r.ok()).collect();
+                v
+            };
+            let unlisted: Vec<(i64, bool, String)> = known.into_iter().filter(|(k, _, _)| !listed.contains(k)).collect();
+            let page_ids: HashSet<i64> = if unlisted.iter().any(|(_, in_page, _)| !*in_page) {
+                std::fs::read_to_string(app.paths.item_dir(&id).join("_BoothPage.json"))
+                    .ok()
+                    .map(|raw| crate::items::page_downloadables(&raw).into_iter().map(|(d, _)| d).collect())
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+            for (k, in_page, state) in unlisted {
+                if in_page || page_ids.contains(&k) {
+                    tx.execute("UPDATE downloadables SET in_page=1, in_card=0, removed=0 WHERE id=?", [k])?;
+                } else if matches!(state.as_str(), "done" | "queued" | "downloading") {
+                    tx.execute("UPDATE downloadables SET in_card=0, removed=1, is_new=0 WHERE id=?", [k])?;
+                } else {
+                    tx.execute("DELETE FROM downloadables WHERE id=?", [k])?;
+                }
             }
         }
     }
@@ -318,4 +334,152 @@ fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, 
     }
     tx.commit()?;
     Ok((new_items, new_files))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Paths};
+    use crate::state::App;
+    use std::path::PathBuf;
+
+    fn test_app(tag: &str) -> (AppRef, PathBuf) {
+        let root = std::env::temp_dir().join(format!("bm_sync_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        (App::new(paths, conn, Config::default()), root)
+    }
+
+    const PAID_WITH_FREE_VAR: &str = r#"{
+        "name": "HAYA",
+        "price": "6,000 JPY",
+        "variations": [
+            { "id": 1, "name": "HAYA", "price": 6000, "downloadable": null },
+            { "id": 2, "name": "MochiFitter", "price": 0, "downloadable": {
+                "musics": [],
+                "no_musics": [{ "name": "Haya_MochiFitter_Profile.zip", "url": "https://booth.pm/downloadables/9928351?variation_id=2" }]
+            } }
+        ]
+    }"#;
+
+    #[test]
+    fn free_variation_on_paid_item_survives_sync_and_ghost_is_pruned() {
+        let (app, root) = test_app("free_var");
+        let card = Card {
+            item_id: 8973619,
+            name: Some("HAYA".into()),
+            shop: Some("5incerism".into()),
+            thumb: None,
+            downloads: vec![(9935474, Some("Haya_V1.1.zip".into()))],
+        };
+        record_cards(&app, &[(card.clone(), "gift")]).unwrap();
+        {
+            let db = app.db();
+            crate::items::apply_item_json(&db, "8973619", PAID_WITH_FREE_VAR).unwrap();
+            // Simulate an old defunct downloadable from BoothDownloader import (not on disk)
+            // and an old replaced file that IS on disk.
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, state, first_seen) VALUES(9933128, '8973619', 'Haya_V1.1.zip', 'Haya_V1.1.zip', 'available', 1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, state, first_seen) VALUES(9930000, '8973619', 'Haya_V1.0.zip', 'Haya_V1.0.zip', 'done', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        // Second sync: only 9935474 appears on /library/gifts.
+        record_cards(&app, &[(card, "gift")]).unwrap();
+
+        let db = app.db();
+        let rows: Vec<(i64, String, bool, bool, bool)> = db
+            .prepare("SELECT id, state, removed, in_page, in_card FROM downloadables WHERE item_id='8973619' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                // Free variation stays active (not removed)
+                (9928351, "available".into(), false, true, false),
+                // Old local file kept and marked removed
+                (9930000, "done".into(), true, false, false),
+                // 9933128 (removed ghost with no local file) was pruned!
+                // Current gift file stays active
+                (9935474, "available".into(), false, false, true),
+            ]
+        );
+
+        // Now suppose the creator replaces the free variation on the item page:
+        // old free variation (9928351, not downloaded) is pruned, new one (9999999) is added,
+        // and the paid gift file (9935474, in_card=1) stays untouched.
+        let updated_json = PAID_WITH_FREE_VAR.replace("9928351", "9999999");
+        crate::items::apply_item_json(&db, "8973619", &updated_json).unwrap();
+        let ids: Vec<(i64, bool)> = db
+            .prepare("SELECT id, removed FROM downloadables WHERE item_id='8973619' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ids, vec![(9930000, true), (9935474, false), (9999999, false)]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_heals_existing_db_free_variation_and_prunes_ghost() {
+        let (app, root) = test_app("heal_scan");
+        let dir = app.paths.item_dir("8973619");
+        std::fs::create_dir_all(dir.join("Binary")).unwrap();
+        std::fs::write(dir.join("_BoothPage.json"), PAID_WITH_FREE_VAR).unwrap();
+        std::fs::write(dir.join("Binary").join("Haya_MochiFitter_Profile.zip"), b"profile").unwrap();
+        std::fs::write(dir.join("Binary").join("Haya_V1.1.zip"), b"main").unwrap();
+        {
+            let db = app.db();
+            db.execute(
+                "INSERT INTO items(id, booth_id, source, name, added_at, meta_at, in_library) VALUES('8973619', 8973619, 'gift', 'HAYA', 1, 100, 1)",
+                [],
+            )
+            .unwrap();
+            // Reproduce the exact pre-fix production DB state (in_page=0, in_card=0):
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, state, removed, first_seen) VALUES(9928351, '8973619', 'Haya_MochiFitter_Profile.zip', 'Haya_MochiFitter_Profile.zip', 'done', 1, 1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, state, error, removed, first_seen) VALUES(9933128, '8973619', 'Haya_V1.1.zip', 'Haya_V1.1.zip', 'available', 'Not found on BOOTH', 1, 1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, state, removed, first_seen) VALUES(9935474, '8973619', 'Haya_V1.1.zip', 'Haya_V1.1.zip', 'done', 0, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        crate::scan::scan_item(&app, "8973619").unwrap();
+        let db = app.db();
+        let rows: Vec<(i64, String, bool, bool)> = db
+            .prepare("SELECT id, state, removed, in_page FROM downloadables WHERE item_id='8973619' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (9928351, "done".into(), false, true),
+                (9935474, "done".into(), false, false),
+            ]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -3,6 +3,7 @@
 use crate::booth::Booth;
 use crate::config::{Config, Paths};
 use crate::downloads::Downloads;
+use crate::update::UpdateStatus;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -60,6 +61,7 @@ pub struct App {
     /// Set when translation was requested while a run was busy: the run starts over afterwards.
     pub translate_again: AtomicBool,
     pub translate: Mutex<TranslateStatus>,
+    pub update: Mutex<UpdateStatus>,
     pub thumb_sem: tokio::sync::Semaphore,
 }
 
@@ -70,6 +72,7 @@ impl App {
         let (tx, _) = broadcast::channel(1024);
         let booth = Booth::new(config.cookie.clone());
         let last_finished = crate::db::kv_get(&conn, "last_sync").and_then(|v| v.parse().ok());
+        let update = crate::update::load_cached(&conn);
         Arc::new(App {
             paths,
             db: Mutex::new(conn),
@@ -84,6 +87,7 @@ impl App {
             translating: AtomicBool::new(false),
             translate_again: AtomicBool::new(false),
             translate: Mutex::new(TranslateStatus::default()),
+            update: Mutex::new(update),
             thumb_sem: tokio::sync::Semaphore::new(4),
         })
     }
@@ -195,7 +199,7 @@ impl App {
                 )
                 .unwrap_or(0);
             let failed: i64 = db
-                .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed'", [], |r| r.get(0))
+                .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0", [], |r| r.get(0))
                 .unwrap_or(0);
             (items, updates, nd, failed)
         };
@@ -209,6 +213,7 @@ impl App {
             "sync": sync,
             "downloads": dl,
             "translate": self.translate.lock().unwrap().clone(),
+            "update": self.update.lock().unwrap().clone(),
             "counts": { "items": items, "updates": updates, "not_downloaded": not_downloaded },
         })
     }
