@@ -22,7 +22,7 @@ BoothManager handles that for you. It connects to your BOOTH account, downloads 
 
 The whole app is a single `.exe`. Everything it stores lives in the folder next to it, so you can move that folder to another drive or PC at any time.
 
-BoothManager is the successor to [BoothDownloader-web](https://github.com/JustBuddy/BoothDownloader-web), rebuilt so it no longer depends on BoothDownloader.
+BoothManager brings two ideas together in one package: downloading your library, as [BoothDownloader](https://github.com/Myrkie/BoothDownloader) does, and browsing it in a local gallery, as [BoothDownloader-web](https://github.com/JustBuddy/BoothDownloader-web) does. It uses the same folder layout as both, so an existing BoothDownloader library can be imported directly.
 
 > [!WARNING]
 > This is an alpha release. The main features work, but there will be rough edges. Keep a backup of anything you couldn't download again.
