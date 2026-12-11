@@ -16,6 +16,10 @@ A portable downloader and library manager for your BOOTH purchases.
 
 ---
 
+<p align="center">
+  <img src="docs/screenshots/gallery.png" alt="The BoothManager gallery showing a grid of avatars, each labelled with just the avatar's name" width="900">
+</p>
+
 Once you own a few dozen avatars and outfits from [BOOTH](https://booth.pm), keeping track of them gets tedious. There are zip files to download and re-download, titles that are hard to read, and no easy way to tell which outfit was made for which avatar.
 
 BoothManager handles that for you. It connects to your BOOTH account, downloads everything you own and notices when creators publish updates. It also gives you a searchable gallery of your collection, with assets linked to the avatars they fit.
@@ -26,6 +30,25 @@ BoothManager brings two ideas together in one package: downloading your library,
 
 > [!WARNING]
 > This is an alpha release. The main features work, but there will be rough edges. Keep a backup of anything you couldn't download again.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/item-view.png" alt="Item view of an avatar with its image carousel and a list of compatible assets"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">An avatar and the assets in your library that fit it</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/search.png" alt="Search results for hairstyle, filtered to assets"></td>
+    <td width="50%"><img src="docs/screenshots/custom-item.png" alt="The custom item wizard with name, creator, link, tags and description filled in"></td>
+  </tr>
+  <tr>
+    <td align="center">Searching your assets</td>
+    <td align="center">Adding a custom item</td>
+  </tr>
+</table>
 
 ## Features
 
