@@ -1,84 +1,172 @@
-<img src="web/icon.svg" width="64" height="64" alt="">
+<div align="center">
+
+<img src="web/icon.svg" width="96" height="96" alt="BoothManager icon">
 
 # BoothManager
 
-A portable, standalone downloader and library manager for your [BOOTH](https://booth.pm) purchases. It's a successor to [BoothDownloader-web](https://github.com/JustBuddy/BoothDownloader-web) that no longer depends on BoothDownloader.
+**Your BOOTH purchases, downloaded, organised and kept up to date. All in one little app.**
 
-One `BoothManager.exe` reads your BOOTH library, downloads your files and keeps them up to date. It also gives you a fast local gallery to browse, search and organise everything.
+[![Latest release](https://img.shields.io/github/v/release/JustBuddy/BoothManager?include_prereleases&label=release)](https://github.com/JustBuddy/BoothManager/releases)
+[![License: MIT](https://img.shields.io/github/license/JustBuddy/BoothManager)](LICENSE)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 
-```text
-BoothManager.exe
-Assets/<item id>/            one folder per item (same layout as BoothDownloader)
-    _BoothPage.json          item details from BOOTH
-    <gallery images>
-    Binary/<your files>
-database/
-    library.db               index: items, files, relations, translations
-    config.json              settings, incl. your BOOTH session cookie
-    thumbs/                  generated thumbnails
-```
+[Download](https://github.com/JustBuddy/BoothManager/releases) · [Features](#features) · [Getting started](#getting-started) · [FAQ](#faq) · [Building](#building-from-source)
 
-Copy the folder anywhere: a USB stick, a NAS or another PC. Nothing is written outside it.
+</div>
+
+---
+
+If you buy avatars and outfits on [BOOTH](https://booth.pm), you know how it goes: dozens of zip files, cryptic Japanese titles, and no idea which hoodie fits which avatar. BoothManager takes care of that for you.
+
+It signs in with your BOOTH account, downloads everything you own, notices when creators push updates, and gives you a fast gallery to browse your whole collection. It even works out which assets belong to which avatar.
+
+It's a single portable `.exe`. Drop it in a folder, run it, done. Everything it saves stays in that folder, so you can move it to a USB stick, a NAS or another PC whenever you like.
+
+BoothManager is the successor to [BoothDownloader-web](https://github.com/JustBuddy/BoothDownloader-web), rebuilt from scratch so it no longer needs BoothDownloader.
+
+> [!WARNING]
+> This is an **alpha**. The main features work, but expect a few rough edges. Please keep a backup of anything you couldn't download again.
 
 ## Features
 
-- **Sync your library.** Reads your purchases, gifts and free downloads from BOOTH. It fetches each item's details and gallery images, and copes with BOOTH's frequent markup changes.
-- **Downloads.** Runs a parallel queue with resume (`.part` + HTTP Range) and retries. Signed links are refreshed automatically, and nothing is ever overwritten: same-name files get ` (1)`.
-- **Update detection.** When a creator uploads a new version, the item is flagged **UPDATE**. Files that BOOTH no longer lists stay on disk and are marked "removed from Booth".
-- **Auto-download.** After a sync it can fetch everything missing, only new purchases, or nothing.
-- **Gallery.** Grid with thumbnails and accent colours, and an item view with image carousel, files, tags and description.
-  - Full-text search, including Japanese, with operators: `shop:`, `tag:`, `rel:<id>`, `id:`, `is:avatar|asset|adult|fav|update|delisted|missing|free|manual`, and `-` to negate a term.
-  - Filters for avatars/assets, download state, updates, favourites, delisted and custom items. Adult items can be shown, blurred, hidden or isolated. Once you scroll down, a **Filters** button in the top bar brings them back.
-  - Right-click menus on cards, linked items, tags, files, images and download rows for the common actions (download, open folder, favourite, open on BOOTH, copy link, unlink, ...).
-- **Add items by link.** Paste any BOOTH link (or item id) to add an item that isn't in your purchases, typically a free download. Its files are downloaded like everything else, and it can be removed again from its right-click menu (the folder goes to the Recycle Bin).
-- **Avatar ↔ asset relations.** Clothing and accessories are linked to the avatars they're made for. The links come from BOOTH links in descriptions and from a name heuristic. You can link items yourself by searching for them by name (or pasting a link) in the item view, unlink them from the right-click menu, and add aliases. Renamed names and aliases feed the heuristic: an avatar's are looked for in asset titles, and an asset's count as part of its title.
-  - Avatars are shown by their own name ("Luchika" instead of `オリジナル3Dモデル『ルチカ - Luchika』💎✨️`). The full title stays in the item view and the card tooltip. If a name comes out wrong, click it in the item view (or right-click → **Rename...**) to fix it; your name is searchable and used for linking.
-- **Translation.** Optional. Translates names, shops and descriptions with Google (free), Langbly or DeepL, in the background after each sync and import, and when items are added. It waits and retries when the provider asks to slow down. **Settings → Translation** shows what is running, how much is still untranslated and why a run stopped, with a **Translate now** button.
-- **Notes and favourites** per item.
-- **Custom items.** **Add item → Custom item** walks you through name, creator, type, link, price, tags, description, images and files, then creates the item. Custom items can be edited (**Edit item** in the item view or right-click menu) and deleted at any time; deleting moves the folder to the Recycle Bin. A folder you make yourself with an `item_descriptor.json` (BoothDownloader-web format) shows up too.
-- **Import from BoothDownloader.** Pick the folder with **Browse...** (or paste its path). It moves or copies the `BoothDownloaderOut` folder into `Assets/` and extracts AutoZip archives. It maps files to their BOOTH downloads using `_BoothDownloadCache.json`, and imports BoothDownloader-web's English translations and `alias.json`.
+### 📥 Keeps your library in sync
+- Picks up your **purchases, gifts and free downloads**, along with each item's details and gallery images.
+- Downloads several files at once. Interrupted downloads **resume where they left off**, and nothing ever gets overwritten.
+- When a creator uploads a new version, the item gets an **UPDATE** badge. If BOOTH stops listing a file, your copy stays on disk.
+- After each sync it can grab everything you're missing, only new purchases, or nothing. Your call.
+
+### 🖼️ A gallery that's actually nice to use
+- A grid of thumbnails, and an item view with an image carousel, your files, tags and the full description.
+- **Search that understands Japanese**, plus handy operators like `shop:`, `tag:` and `is:update` ([full list below](#search-tips)).
+- Filter by avatars or assets, download state, updates, favourites and more. Adult items can be shown, blurred, hidden or shown on their own.
+- **Right-click menus everywhere** for the things you do most: download, open the folder, favourite, open on BOOTH, copy the link…
+- Favourites and personal notes on every item.
+
+### 🔗 Knows which assets fit which avatar
+- Outfits and accessories get linked to the avatars they're made for. BoothManager reads the links in the description and spots avatar names in titles, tags and variations.
+- Avatars are shown by their actual name. You see **Luchika** instead of `オリジナル3Dモデル『ルチカ - Luchika』💎✨️`.
+- Got a name wrong? Click it in the item view (or right-click → **Rename…**) to fix it. Your names and aliases are used for linking too.
+- You can always link or unlink items yourself.
+
+### 🌐 Translation, if you want it
+- Translates names, shop names and descriptions with **Google** (free), **Langbly** or **DeepL**, quietly in the background.
+- **Settings → Translation** shows what it's working on, how much is left, and why it stopped if something went wrong.
+
+### ➕ Add anything, not just purchases
+- **Paste a BOOTH link** to add an item you didn't buy, like a free download.
+- **Create custom items** for things from outside BOOTH. A short wizard asks for a name, images and files. You can edit them later, and deleting one sends its folder to the Recycle Bin.
+
+### 📦 Moving from BoothDownloader?
+- **Settings → Import** brings over your existing BoothDownloader folder, including BoothDownloader-web's translations and aliases. If both are on the same drive, the move is instant.
 
 ## Getting started
 
-> **Alpha.** Early builds; expect rough edges and keep a backup of anything you can't download again.
+1. **Download** `BoothManager.exe` from the [Releases page](https://github.com/JustBuddy/BoothManager/releases).
+2. **Put it in an empty folder** and run it. It opens in its own window. Windows may warn you the first time because the app isn't code-signed; click **More info → Run anyway**.
+3. **Connect your BOOTH account** in **Settings → Account** by pasting your session cookie:
+   1. Log in at [booth.pm](https://booth.pm) in your browser.
+   2. Press <kbd>F12</kbd> and open **Application** (Chrome/Edge) or **Storage** (Firefox) → **Cookies** → `https://accounts.booth.pm`.
+   3. Copy the value of `_plaza_session_nktz7u` and paste it into BoothManager.
+4. **Hit Sync** and watch your library fill up. ☕
 
-1. Download `BoothManager.exe` from [Releases](https://github.com/JustBuddy/BoothManager/releases), put it in an empty folder and run it. It opens in its own window (Microsoft Edge WebView2, which ships with Windows 10 and 11). Close the window to quit; it asks first if downloads are still running. Starting it again while it runs brings the open window to the front.
-2. Go to **Settings → Account** and paste your session cookie:
-   1. Log in at booth.pm.
-   2. Press F12, then open **Application** (Chrome/Edge) or **Storage** (Firefox) → **Cookies** → `https://accounts.booth.pm`.
-   3. Copy the value of `_plaza_session_nktz7u`.
-3. Press **Sync**.
+> [!IMPORTANT]
+> Your cookie is what keeps you logged in, so treat it like a password. BoothManager stores it in `database/config.json` and only ever sends it to booth.pm. Don't share that folder with anyone.
 
-Coming from BoothDownloader? Use **Settings → Import**. Put `BoothManager.exe` on the same drive as your BoothDownloader folder and the move is instant.
+### What ends up in the folder
 
-> The cookie is stored in plain text in `database/config.json` and is only ever sent to booth.pm. Treat that folder like a password.
+```text
+BoothManager.exe
+Assets/
+  <item id>/              one folder per item (same layout as BoothDownloader)
+    _BoothPage.json       item details from BOOTH
+    <gallery images>
+    Binary/               your downloaded files
+database/
+  library.db              the index: items, files, links, translations
+  config.json             your settings and BOOTH session cookie
+  thumbs/                 generated thumbnails
+```
+
+## Search tips
+
+Type anything to search names, translations, shops, tags, descriptions and aliases. For more control, mix in these:
+
+| Operator | Finds |
+| --- | --- |
+| `shop:<name>` (or `author:`) | items from a shop |
+| `tag:<tag>` | items with a tag |
+| `rel:<id>` | an item and everything linked to it |
+| `id:<id>` | one item by its id |
+| `is:avatar` · `is:asset` | avatars or assets |
+| `is:fav` · `is:update` · `is:missing` · `is:downloaded` | favourites, updates, missing files, fully downloaded |
+| `is:adult` · `is:delisted` · `is:free` · `is:gift` · `is:manual` · `is:custom` | and a few more |
+
+Put `-` in front of a term to exclude it, and quote values with spaces: `shop:"foo bar" -is:adult`.
 
 ## Command line
 
+Most people never need this, but it's handy for scheduled syncs:
+
 ```text
-BoothManager.exe                     open the app window
-BoothManager.exe sync                sync + download new files, then exit (for Task Scheduler)
+BoothManager.exe                     open the app
+BoothManager.exe sync                sync and download new files, then exit (great for Task Scheduler)
 BoothManager.exe import <folder>     move a BoothDownloader folder into Assets (--copy keeps the original)
-BoothManager.exe diagnose            check the login and how your library pages parse (--save-html keeps them)
-Options: --root <folder> (default: the exe's folder), --port <n>,
-         --browser (use your web browser instead of the window), --headless (serve the UI only)
+BoothManager.exe diagnose            check your login and how BOOTH's pages parse (--save-html keeps them)
+
+Options:
+  --root <folder>   where to keep Assets/ and database/ (default: next to the exe)
+  --port <n>        port for the local UI server
+  --browser         open in your web browser instead of the app window
+  --headless        only serve the UI, no window
 ```
 
-Commands print to the terminal they are started from. The exe is a windowed app, so `cmd` returns to the prompt right away; use `start /wait BoothManager.exe sync` in batch files that need to wait.
+BoothManager is a windowed app, so `cmd` returns to the prompt right away. In batch files that need to wait for it, use `start /wait BoothManager.exe sync`.
 
-## Building
+## FAQ
 
-Needs Rust (MSVC toolchain on Windows).
+<details>
+<summary><b>Is my BOOTH account safe?</b></summary>
+
+Your cookie is only ever sent to booth.pm, and only used to read your library and download your files. It runs a small server for its own window, which only listens on your own PC (`127.0.0.1`) and refuses requests from websites. It's also deliberately gentle with BOOTH and spaces out its requests.
+</details>
+
+<details>
+<summary><b>What does it need to run?</b></summary>
+
+Windows 10 or 11. The window uses Microsoft Edge WebView2, which already comes with Windows. Nothing to install.
+</details>
+
+<details>
+<summary><b>Can I move it somewhere else later?</b></summary>
+
+Yes! Close the app and move the whole folder. Everything is relative to the exe, so it picks up right where it left off.
+</details>
+
+<details>
+<summary><b>Starting it twice?</b></summary>
+
+No problem. Opening it again while it's running just brings the open window to the front. If you close the window while downloads are running, it asks first.
+</details>
+
+## Building from source
+
+You'll need [Rust](https://rustup.rs) with the MSVC toolchain.
 
 ```sh
-cargo build --release        # target/release/BoothManager.exe (UI and icon are embedded)
+cargo build --release   # → target/release/BoothManager.exe (UI and icon are embedded)
 cargo test
 ```
 
-The web UI is plain HTML/CSS/JS in `web/`, with no build step. During development, set `BM_WEB_DIR=web` to serve it from disk instead of the embedded copy. Open `web/index.html?mock=1` to run the UI against a fake backend. The local API is documented in [docs/API.md](docs/API.md).
+The UI is plain HTML, CSS and JavaScript in [`web/`](web), with no build step. A few tips for hacking on it:
 
-The local server only listens on `127.0.0.1`. It rejects foreign `Host` headers, and requires an `X-BM` header on every state-changing request.
+- Set `BM_WEB_DIR=web` to serve the UI straight from disk, so a refresh picks up your changes.
+- Open `web/index.html?mock=1` to run the UI against a fake backend with made-up data.
+- The local API is documented in [docs/API.md](docs/API.md).
 
-## Disclaimer
+Bug reports and pull requests are very welcome. 💛
 
-For managing items you legitimately own. Not affiliated with BOOTH or pixiv. Please don't hammer BOOTH: requests are throttled on purpose.
+## License
+
+BoothManager is released under the [MIT License](LICENSE).
+
+It's meant for managing items you've legitimately bought or been given. It isn't affiliated with BOOTH or pixiv in any way.
