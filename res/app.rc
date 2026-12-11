@@ -1,0 +1,2 @@
+// Windows resources: the exe icon (shown in Explorer, the taskbar and the window title bar).
+1 ICON "icon.ico"

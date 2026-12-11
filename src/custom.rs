@@ -1,0 +1,263 @@
+//! Custom items created in the app ("Add item" -> "Custom item"): a folder in `Assets/` with an
+//! `item_descriptor.json` (the BoothDownloader-web format), images next to it and files in `Binary/`.
+
+use crate::items::is_image;
+use crate::state::AppRef;
+use anyhow::{bail, Context, Result};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+
+/// Builds a folder id from the name: `custom.<slug>`, unique in Assets. Never all digits, so it can't
+/// be mistaken for a Booth item id.
+fn make_id(app: &AppRef, name: &str) -> String {
+    let mut slug = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let base = if slug.is_empty() { format!("custom.{}", crate::db::now()) } else { format!("custom.{slug}") };
+    let taken = |id: &str| app.paths.item_dir(id).exists() || app.db().query_row("SELECT 1 FROM items WHERE id=?", [id], |_| Ok(())).is_ok();
+    if !taken(&base) {
+        return base;
+    }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap()
+}
+
+fn text(b: &Value, k: &str, max: usize) -> Option<String> {
+    b.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(max).collect())
+}
+
+/// The descriptor fields the wizard edits. `null` means "not set" (removed from the file).
+fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
+    let name = text(b, "name", 300).context("The item needs a name.")?;
+    let tags: Vec<String> = b
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| t.trim().chars().take(100).collect::<String>()).filter(|t| !t.is_empty()).take(100).collect())
+        .unwrap_or_default();
+    let url = text(b, "url", 2000);
+    if let Some(u) = &url {
+        if !(u.starts_with("https://") || u.starts_with("http://")) {
+            bail!("The link has to start with https:// or http://");
+        }
+    }
+    let d = json!({
+        "name": name,
+        "author": text(b, "author", 200),
+        "description": text(b, "description", 50_000),
+        "tags": tags,
+        "is_avatar": b.get("is_avatar").and_then(Value::as_bool).unwrap_or(false),
+        "is_adult": b.get("is_adult").and_then(Value::as_bool).unwrap_or(false),
+        "url": url,
+        "price": text(b, "price", 40),
+    });
+    Ok(d.as_object().cloned().unwrap_or_default())
+}
+
+/// Merges the wizard's fields into a descriptor. Empty optional fields are dropped, so the file stays
+/// tidy for hand editing; fields the wizard doesn't know (related ids, wish count) are kept.
+fn merge(into: &mut serde_json::Map<String, Value>, f: serde_json::Map<String, Value>) {
+    for (k, v) in f {
+        if v.is_null() {
+            into.remove(&k);
+        } else {
+            into.insert(k, v);
+        }
+    }
+}
+
+/// Creates the folder and descriptor from the wizard's answers and returns the new item id.
+pub fn create(app: &AppRef, b: &Value) -> Result<String> {
+    let f = fields(b)?;
+    let name = f.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+    let mut d = serde_json::Map::new();
+    merge(&mut d, f);
+    d.insert("related_booth_ids".into(), json!([]));
+    let id = make_id(app, &name);
+    let dir = app.paths.item_dir(&id);
+    std::fs::create_dir_all(dir.join("Binary"))?;
+    std::fs::write(dir.join("item_descriptor.json"), serde_json::to_string_pretty(&d)?)?;
+    crate::scan::scan_item(app, &id)?;
+    Ok(id)
+}
+
+fn custom_dir(app: &AppRef, id: &str) -> Result<PathBuf> {
+    let source: Option<String> = app.db().query_row("SELECT source FROM items WHERE id=?", [id], |r| r.get(0)).ok();
+    if source.as_deref() != Some("custom") {
+        bail!("Only custom items can be edited.");
+    }
+    Ok(app.paths.item_dir(id))
+}
+
+/// Saves edited details into the item's descriptor (creating one if the folder had none).
+pub fn update(app: &AppRef, id: &str, b: &Value) -> Result<()> {
+    let dir = custom_dir(app, id)?;
+    let path = dir.join("item_descriptor.json");
+    let mut d: serde_json::Map<String, Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    merge(&mut d, fields(b)?);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(d))?)?;
+    crate::scan::scan_item(app, id)
+}
+
+/// Moves one image (item folder) or file (`Binary/`, may be in a subfolder) of a custom item to the Recycle Bin.
+pub fn remove_file(app: &AppRef, id: &str, kind: &str, name: &str) -> Result<()> {
+    let dir = custom_dir(app, id)?;
+    let base = match kind {
+        "image" => dir,
+        "file" => dir.join("Binary"),
+        _ => bail!("kind must be image or file"),
+    };
+    // Every path segment must be a plain name: nothing may point outside the item folder.
+    let mut path = base;
+    for seg in name.split(['/', '\\']) {
+        if safe_file_name(seg).as_deref() != Some(seg) {
+            bail!("Invalid file name.");
+        }
+        path.push(seg);
+    }
+    if !path.is_file() {
+        bail!("{name} is not there anymore.");
+    }
+    if !recycle(&path)? {
+        bail!("Cancelled.");
+    }
+    crate::scan::scan_item(app, id)
+}
+
+/// Strips anything that could leave the target folder or that Windows refuses in a file name.
+pub fn safe_file_name(name: &str) -> Option<String> {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.starts_with('.') {
+        return None;
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4);
+    Some(if reserved { format!("_{cleaned}") } else { cleaned })
+}
+
+/// `name`, or `name (1).ext`, `name (2).ext`, ... if taken. Never overwrites.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// Streams an uploaded image or file into a custom item's folder. Images are renamed `image<N>.<ext>`
+/// so the wizard's order (the first one is the cover) survives the natural sort used for galleries.
+pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Option<u32>, body: axum::body::Body) -> Result<Value> {
+    let dir = custom_dir(app, id)?;
+    let name = safe_file_name(name).context("That file name can't be used.")?;
+    let (dir, name) = match kind {
+        "image" => {
+            if !is_image(&name) {
+                bail!("{name} is not a supported image (JPG, PNG, WebP or GIF).");
+            }
+            let ext = name.rsplit('.').next().unwrap_or("png").to_ascii_lowercase();
+            (dir, format!("image{}.{ext}", index.unwrap_or(1)))
+        }
+        "file" => (dir.join("Binary"), name),
+        _ => bail!("kind must be image or file"),
+    };
+    tokio::fs::create_dir_all(&dir).await?;
+    let part = dir.join(format!(".{name}.upload"));
+    let res: Result<u64> = async {
+        let mut f = tokio::fs::File::create(&part).await?;
+        let mut size = 0u64;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("upload interrupted")?;
+            size += chunk.len() as u64;
+            f.write_all(&chunk).await?;
+        }
+        f.flush().await?;
+        Ok(size)
+    }
+    .await;
+    let size = match res {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            return Err(e);
+        }
+    };
+    let target = free_path(&dir, &name);
+    tokio::fs::rename(&part, &target).await?;
+    Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size }))
+}
+
+/// Moves a file or folder to the Recycle Bin (Windows), so deleting an item can be undone. Returns Ok(false)
+/// when the user cancelled (e.g. declined deleting permanently because the folder is too big for the bin).
+#[cfg(windows)]
+pub fn recycle(path: &Path) -> Result<bool> {
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
+    use std::os::windows::ffi::OsStrExt;
+    // The Recycle Bin needs a full path. The list is double NUL-terminated, with one entry.
+    let full = std::path::absolute(path)?;
+    let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
+    from.extend([0, 0]);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: crate::window::hwnd() as _,
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: `from` outlives the call and is double NUL-terminated as the API requires.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if op.fAnyOperationsAborted != 0 {
+        return Ok(false);
+    }
+    if rc != 0 {
+        bail!("Windows could not move the folder to the Recycle Bin (error {rc:#x}). Is a file in it still open?");
+    }
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+pub fn recycle(path: &Path) -> Result<bool> {
+    std::fs::remove_dir_all(path)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_file_name;
+
+    #[test]
+    fn file_names() {
+        assert_eq!(safe_file_name("Hat.unitypackage").as_deref(), Some("Hat.unitypackage"));
+        assert_eq!(safe_file_name("C:\\x\\..\\evil.zip").as_deref(), Some("evil.zip"));
+        assert_eq!(safe_file_name("../../a.png").as_deref(), Some("a.png"));
+        assert_eq!(safe_file_name("..").as_deref(), None);
+        assert_eq!(safe_file_name(".hidden").as_deref(), None);
+        assert_eq!(safe_file_name("con.txt").as_deref(), Some("_con.txt"));
+        assert_eq!(safe_file_name("a:b?.zip ").as_deref(), Some("a_b_.zip"));
+    }
+}

@@ -1,0 +1,233 @@
+//! Item metadata: applying Booth's item JSON, gallery images and local image listing.
+
+use crate::db::{now, parse_price};
+use crate::state::AppRef;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use std::path::Path;
+
+pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
+pub const AVATAR_CATEGORY_ID: i64 = 208;
+
+pub fn is_image(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Last path segment of an image URL, used as the local file name (BoothDownloader compatible).
+pub fn image_file_name(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    let name = u.path_segments()?.next_back()?.to_string();
+    (!name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != "..").then_some(name)
+}
+
+/// Writes Booth's item JSON into the item row.
+pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
+    let v: Value = serde_json::from_str(raw)?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let name = s("name").unwrap_or_default();
+    let price = s("price");
+    let (pv, pc) = price.as_deref().map(parse_price).unwrap_or((None, None));
+    let cat = v.get("category");
+    let category_id = cat.and_then(|c| c.get("id")).and_then(Value::as_i64);
+    let category = cat.and_then(|c| c.get("name")).and_then(Value::as_str).map(str::to_string);
+    let is_avatar = category_id == Some(AVATAR_CATEGORY_ID)
+        || matches!(category.as_deref(), Some("3D Characters" | "3Dキャラクター" | "3D캐릭터"));
+    let names = |k: &str| -> Vec<String> {
+        v.get(k)
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let images: Vec<String> = v
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| {
+                    i.get("original")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| i.get("resized").and_then(Value::as_str))
+                })
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let shop = v.get("shop");
+    let shop_name = shop.and_then(|s| s.get("name")).and_then(Value::as_str);
+    let shop_url = shop.and_then(|s| s.get("url")).and_then(Value::as_str);
+    conn.execute(
+        "UPDATE items SET name=?2, description=?3, url=?4, price=?5, price_value=?6, price_currency=?7,
+            category_id=?8, category=?9, is_adult=?10, is_avatar=?11, tags=?12, images=?13, variations=?14,
+            wish_count=?15, published_at=?16, shop_name=COALESCE(?17, shop_name), shop_url=COALESCE(?18, shop_url),
+            meta_at=?19, delisted=0
+         WHERE id=?1",
+        params![
+            id,
+            name,
+            s("description"),
+            s("url").unwrap_or_else(|| format!("https://booth.pm/items/{id}")),
+            price,
+            pv,
+            pc,
+            category_id,
+            category,
+            v.get("is_adult").and_then(Value::as_bool).unwrap_or(false),
+            is_avatar,
+            serde_json::to_string(&names("tags"))?,
+            serde_json::to_string(&images)?,
+            serde_json::to_string(&names("variations"))?,
+            v.get("wish_lists_count").and_then(Value::as_i64),
+            s("published_at"),
+            shop_name,
+            shop_url,
+            now(),
+        ],
+    )?;
+
+    // Free items list their files in the JSON (paid ones only on the library page).
+    let was_downloaded: bool = conn
+        .query_row("SELECT first_download_at IS NOT NULL FROM items WHERE id=?", [id], |r| r.get(0))
+        .unwrap_or(false);
+    let mut pos = 0i64;
+    for var in v.get("variations").and_then(Value::as_array).into_iter().flatten() {
+        let Some(dl) = var.get("downloadable") else { continue };
+        for key in ["no_musics", "musics"] {
+            for f in dl.get(key).and_then(Value::as_array).into_iter().flatten() {
+                let url = f.get("url").and_then(Value::as_str).unwrap_or("");
+                let Some(dl_id) = DL_ID.captures(url).and_then(|c| c[1].parse::<i64>().ok()) else { continue };
+                let name = f.get("name").and_then(Value::as_str);
+                conn.execute(
+                    "INSERT INTO downloadables(id, item_id, label, first_seen, position, is_new) VALUES(?,?,?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET label=COALESCE(downloadables.label, excluded.label)",
+                    params![dl_id, id, name, now(), pos, was_downloaded],
+                )?;
+                pos += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+static DL_ID: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"booth\.pm/downloadables/(\d+)").unwrap());
+
+/// Fetches item JSON + gallery images for one Booth item. Returns false if the item page is gone.
+pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool> {
+    let raw = app.booth.item_json(booth_id).await?;
+    let dir = app.paths.item_dir(id);
+    let Some(raw) = raw else {
+        let db = app.db();
+        db.execute("UPDATE items SET delisted=1, meta_at=? WHERE id=?", params![now(), id])?;
+        return Ok(false);
+    };
+    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::write(dir.join("_BoothPage.json"), &raw).await?;
+    let images: Vec<String> = {
+        let db = app.db();
+        apply_item_json(&db, id, &raw)?;
+        crate::db::reindex(&db, id, &app.lang())?;
+        let imgs: String = db.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))?;
+        serde_json::from_str(&imgs).unwrap_or_default()
+    };
+    download_images(app, id, &images).await;
+    update_image_info(app, id);
+    Ok(true)
+}
+
+async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
+    let dir = app.paths.item_dir(id);
+    for url in urls {
+        let Some(name) = image_file_name(url) else { continue };
+        let target = dir.join(&name);
+        if target.exists() {
+            continue;
+        }
+        let res = async {
+            let resp = app.booth.anon.get(url).header("Cookie", "adult=t").send().await?.error_for_status()?;
+            let bytes = resp.bytes().await?;
+            let tmp = dir.join(format!(".{name}.tmp"));
+            tokio::fs::write(&tmp, &bytes).await?;
+            tokio::fs::rename(&tmp, &target).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = res {
+            eprintln!("image {url}: {e}");
+        }
+    }
+}
+
+/// Local gallery images in display order: Booth's order first, then any extra images sorted by name.
+pub fn local_images(dir: &Path, remote: &[String]) -> Vec<String> {
+    let mut present: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_image(n) && !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    present.sort_by_key(|n| natural_key(n));
+    let mut out = Vec::new();
+    for url in remote {
+        if let Some(n) = image_file_name(url) {
+            if let Some(pos) = present.iter().position(|p| *p == n) {
+                out.push(present.remove(pos));
+            }
+        }
+    }
+    out.extend(present);
+    out
+}
+
+/// Recomputes image_bytes and the thumbnail source after images changed.
+pub fn update_image_info(app: &AppRef, id: &str) {
+    let dir = app.paths.item_dir(id);
+    let db = app.db();
+    let images: String = db.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
+    let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
+    let local = local_images(&dir, &remote);
+    let bytes: u64 = local.iter().filter_map(|n| std::fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
+    let src = local.first().cloned();
+    let _ = db.execute(
+        "UPDATE items SET image_bytes=?2,
+            thumb_v = CASE WHEN thumb_src IS ?3 THEN thumb_v ELSE thumb_v + 1 END,
+            accent = CASE WHEN thumb_src IS ?3 THEN accent ELSE NULL END,
+            thumb_src=?3 WHERE id=?1",
+        params![id, bytes as i64, src],
+    );
+}
+
+/// Sort key that orders "Image (2)" before "Image (10)".
+pub fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut out = Vec::new();
+    let mut num = String::new();
+    let mut txt = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !txt.is_empty() {
+                out.push((1, 0, std::mem::take(&mut txt).to_lowercase()));
+            }
+            num.push(c);
+        } else {
+            if !num.is_empty() {
+                out.push((0, num.parse().unwrap_or(u64::MAX), String::new()));
+                num.clear();
+            }
+            txt.push(c);
+        }
+    }
+    if !num.is_empty() {
+        out.push((0, num.parse().unwrap_or(u64::MAX), String::new()));
+    }
+    if !txt.is_empty() {
+        out.push((1, 0, txt.to_lowercase()));
+    }
+    out
+}

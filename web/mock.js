@@ -1,0 +1,419 @@
+// Dev-only fake backend. app.js imports this ONLY when the page is opened with ?mock=1.
+// It replaces window.fetch for /api/* and window.EventSource with in-memory fakes.
+// Extra URL switches: &empty=1 (empty library), &nologin=1 (no cookie).
+// Console helpers: __mock.dropSSE() simulates a lost connection, __mock.items is the data.
+
+const P = new URLSearchParams(location.search);
+let seed = 1337;
+const rnd = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+const pick = (a) => a[Math.floor(rnd() * a.length)];
+const range = (a, b) => Math.floor(a + rnd() * (b - a + 1));
+const now = () => Math.floor(Date.now() / 1000);
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function hslHex(h, s, l) {
+  s /= 100; l /= 100;
+  const k = (n) => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+  const f = (n) => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))));
+  return '#' + [f(0), f(8), f(4)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+function svgArt(seedN, label, kind) {
+  const h1 = (seedN * 47) % 360, h2 = (h1 + 60) % 360;
+  const shapes = kind === 'wide'
+    ? `<rect x='40' y='260' width='320' height='100' rx='18' fill='hsl(${h2} 80% 70% / .35)'/>`
+    : `<circle cx='${120 + (seedN % 5) * 40}' cy='170' r='90' fill='hsl(${h2} 80% 70% / .35)'/><rect x='${60 + (seedN % 3) * 70}' y='230' width='170' height='120' rx='24' fill='hsl(${h1} 90% 80% / .25)'/>`;
+  const s = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='hsl(${h1} 65% 46%)'/><stop offset='1' stop-color='hsl(${h2} 70% 18%)'/></linearGradient></defs><rect width='400' height='400' fill='url(#g)'/>${shapes}<text x='200' y='372' font-family='sans-serif' font-size='26' font-weight='700' text-anchor='middle' fill='white' fill-opacity='.85'>${label}</text></svg>`;
+  return 'data:image/svg+xml,' + encodeURIComponent(s);
+}
+
+/* ---------------- data ---------------- */
+const SHOPS = ['Atelier Mochi', 'Nekoya Studio', 'Sakura Works', 'ポケット工房', 'Lunar Threads', 'KitsuneLab', 'Studio Aoi', 'Pixel Bakery'];
+const SHOPS_EN = { 'ポケット工房': 'Pocket Workshop' };
+const AV_NAMES = [['みるく', 'Milk'], ['ことね', 'Kotone'], ['ルーナ', 'Luna'], ['ひなた', 'Hinata'], ['あずき', 'Azuki'], ['シアン', 'Cyan'], ['もちこ', 'Mochiko'], ['ネリ', 'Neri'], ['ミント', 'Mint'], ['リコ', 'Riko'], ['ユズ', 'Yuzu'], ['ソラ', 'Sora']];
+const AS_NAMES = [['セーラー服', 'Sailor Uniform'], ['パーカー', 'Hoodie'], ['ネコ耳セット', 'Cat Ear Set'], ['ニーソックス', 'Knee Socks'], ['浴衣', 'Yukata'], ['ツインテール', 'Twin Tails'], ['メガネ', 'Glasses'], ['しっぽ', 'Tail'], ['ブーツ', 'Boots'], ['ワンピース', 'Dress'], ['髪飾り', 'Hair Ornament'], ['ジャケット', 'Jacket']];
+const NOISE_PRE = ['【SALE】 ', '✦ On Sale ✦ ', '[Free distribution] ', '', '', ''];
+const NOISE_POST = [' Original 3D Model', ' [PhysBones compatible]', '', ' (PB compatible)', '', ''];
+const TAGS = ['VRChat', 'Quest', 'PhysBones', 'Modular Avatar', 'Female', 'Male', 'Cute', 'Cool', 'Fantasy', 'Winter', 'Summer', 'Lilium', 'Rurune', 'Manuka', 'Kikyo', 'Shinano'];
+const CATS = ['3D Characters', '3D Clothing', '3D Accessories', '3D Hair', '3D Textures'];
+
+const items = [];
+const dls = new Map(); // item id -> Downloadable[]
+let dlId = 90000;
+
+function makeDl(itemId, i, state) {
+  const size = range(4, 600) * 1024 * 1024;
+  const f = {
+    id: dlId++, label: pick(['Avatar_Package', 'Unitypackage_Main', 'Texture_Pack', 'PSD_Files', 'Readme_Manual', 'Quest_Version', 'Extra_Colors']) + '_v' + range(1, 4) + '.' + pick(['zip', 'unitypackage', 'zip']),
+    filename: null, size, bytes_done: 0, state, error: null, removed: false, is_new: false,
+    first_seen: now() - range(1, 400) * 86400, downloaded_at: null, url: null, item_id: itemId,
+  };
+  f.filename = f.label;
+  if (state === 'done') { f.bytes_done = size; f.downloaded_at = now() - range(1, 300) * 3600; f.url = `/media/${itemId}/Binary/${encodeURIComponent(f.filename)}`; }
+  if (state === 'downloading') f.bytes_done = Math.floor(size * rnd() * 0.8);
+  if (state === 'failed') { f.bytes_done = Math.floor(size * rnd() * 0.5); f.error = pick(['Connection reset by peer', 'HTTP 403: download link expired', 'Not enough disk space']); }
+  return f;
+}
+
+function build() {
+  if (P.get('empty') === '1') return;
+  const n = 60;
+  for (let i = 0; i < n; i++) {
+    const isAv = i % 5 < 2;
+    const [jp, en] = isAv ? AV_NAMES[i % AV_NAMES.length] : AS_NAMES[i % AS_NAMES.length];
+    const id = String(5000000 + i * 137);
+    const shop = SHOPS[i % SHOPS.length];
+    const jpName = isAv ? `オリジナル3Dモデル『${jp}』` : `${jp} for 各種アバター`;
+    const enName = rnd() < 0.8 ? pick(NOISE_PRE) + (isAv ? en : `${en} for various avatars`) + pick(NOISE_POST) : null;
+    const hue = (i * 47) % 360;
+    const it = {
+      id, booth_id: 5000000 + i * 137, source: i % 11 === 0 ? 'gift' : 'library', name: jpName, name_en: enName,
+      shop_name: shop, shop_name_en: SHOPS_EN[shop] || (/^[\x00-\x7f]*$/.test(shop) ? null : shop),
+      thumb_url: i % 17 === 5 ? null : svgArt(i, (isAv ? en : en.split(' ')[0]).slice(0, 14)),
+      accent: i % 17 === 5 ? null : hslHex(hue, 80, 60),
+      is_avatar: isAv, is_adult: i % 8 === 3, price: i % 9 === 4 ? 'FREE' : `${range(5, 90) * 100} JPY`,
+      wish_count: rnd() < 0.1 ? null : range(3, 4000),
+      published_at: new Date(Date.now() - range(10, 1200) * 86400000).toISOString().slice(0, 10),
+      added_at: now() - (n - i) * 86400, library_order: i, favorite: i % 13 === 2, delisted: i % 21 === 7,
+      description: `${jpName}\n\nご購入ありがとうございます。\nPurchase terms and manual: https://example.com/terms/${id}\nSee also: https://booth.pm/en/items/${5000000 + ((i + 3) % n) * 137} and https://booth.pm/ja/items/1234 (not in library).\n\nTwitter: https://x.com/example_${id}, thanks!`,
+      description_en: rnd() < 0.7 ? `${en} (translated description)\n\nThank you for your purchase.\nManual: https://example.com/terms/${id}\nRelated item: https://booth.pm/en/items/${5000000 + ((i + 5) % n) * 137}\n\nA <b>tag-like</b> text & ampersand to check escaping.` : null,
+      url: `https://booth.pm/en/items/${5000000 + i * 137}`, shop_url: `https://example-shop-${i % SHOPS.length}.booth.pm/`,
+      category: CATS[i % CATS.length], tags: [...new Set([pick(TAGS), pick(TAGS), pick(TAGS), pick(TAGS)])],
+      images: Array.from({ length: range(2, 6) }, (_, k) => svgArt(i * 7 + k + 1, `${en.slice(0, 10)} ${k + 1}`, k % 3 === 2 ? 'wide' : 'tall')),
+      vrc_avatar: isAv && i % 3 === 0 ? 'https://vrchat.com/home/avatar/avtr_00000000-0000-0000-0000-000000000000' : null,
+      vrc_world: null, features: { face_tracking: isAv && i % 4 === 0, quest: isAv && i % 3 === 1, mochi: !isAv && i % 5 === 1 },
+      note: i % 6 === 0 ? 'Bought during the winter sale.' : '', aliases: i % 7 === 0 ? ['alt name'] : [],
+      folder: `Assets/${id}`, rels: new Set(),
+    };
+    items.push(it);
+    let list = [];
+    const k = i % 10;
+    if (k === 0) list = [];
+    else if (k === 1) list = [makeDl(id, 0, 'available'), makeDl(id, 1, 'available')];
+    else if (k === 2) list = [makeDl(id, 0, 'downloading'), makeDl(id, 1, 'queued')];
+    else if (k === 3) list = [makeDl(id, 0, 'failed')];
+    else if (k === 4) { list = [makeDl(id, 0, 'done'), makeDl(id, 1, 'available')]; }
+    else if (k === 5) { list = [makeDl(id, 0, 'done'), makeDl(id, 1, 'done'), makeDl(id, 2, 'ignored')]; }
+    else list = Array.from({ length: range(1, 3) }, (_, j) => makeDl(id, j, 'done'));
+    if (i % 9 === 6 && list.length) { const nf = makeDl(id, 9, 'available'); nf.is_new = true; list.push(nf); it._hasUpdate = true; }
+    if (i % 12 === 8 && list.length) list[0].removed = true;
+    dls.set(id, list);
+  }
+  // relations: each asset designed for 1-2 avatars
+  const avs = items.filter((x) => x.is_avatar);
+  items.filter((x) => !x.is_avatar).forEach((a, i) => {
+    for (const av of [avs[i % avs.length], avs[(i * 3 + 1) % avs.length]].slice(0, 1 + (i % 2))) { a.rels.add(av.id); av.rels.add(a.id); }
+  });
+}
+build();
+
+/* ---------------- computed views ---------------- */
+function dlState(it) {
+  const l = (dls.get(it.id) || []).filter((d) => d.state !== 'ignored');
+  if (!l.length) return 'no_files';
+  if (l.some((d) => d.state === 'downloading')) return 'downloading';
+  const done = l.filter((d) => d.state === 'done').length;
+  return done === l.length ? 'complete' : done ? 'partial' : 'none';
+}
+const itemById = (id) => items.find((x) => x.id === String(id));
+function summary(it) {
+  const l = dls.get(it.id) || [];
+  return {
+    id: it.id, booth_id: it.booth_id, source: it.source, name: it.name, name_en: it.name_en, shop_name: it.shop_name,
+    shop_name_en: it.shop_name_en, thumb_url: it.thumb_url, accent: it.accent, is_avatar: it.is_avatar, is_adult: it.is_adult,
+    price: it.price, wish_count: it.wish_count, published_at: it.published_at, added_at: it.added_at, library_order: it.library_order,
+    size_bytes: l.filter((d) => d.state === 'done').reduce((s, d) => s + (d.size || 0), 0), file_count: l.length,
+    dl_state: dlState(it), has_update: !!it._hasUpdate, favorite: it.favorite, delisted: it.delisted, related_count: it.rels.size,
+  };
+}
+const mini = (x) => ({ id: x.id, name: x.name, name_en: x.name_en, thumb_url: x.thumb_url, is_adult: x.is_adult, is_avatar: x.is_avatar });
+function detail(it) {
+  const rel = [...it.rels].map(itemById).filter(Boolean);
+  return {
+    ...summary(it), description: it.description, description_en: it.description_en, url: it.url, shop_url: it.shop_url, category: it.category,
+    tags: it.tags, images: it.images, downloadables: (dls.get(it.id) || []).map(dlOut), local_files: it.id.endsWith('7') ? [{ name: 'my_edit.blend', path: 'Binary/my_edit.blend', size: 3145728, url: `/media/${it.id}/Binary/my_edit.blend` }] : [],
+    avatars: it.is_avatar ? [] : rel.filter((x) => x.is_avatar).map(mini), assets: it.is_avatar ? rel.filter((x) => !x.is_avatar).map(mini) : [],
+    more_by_shop: items.filter((x) => x.shop_name === it.shop_name && x.id !== it.id).slice(0, 24).map(mini),
+    vrc_avatar: it.vrc_avatar, vrc_world: it.vrc_world, features: it.features, note: it.note, aliases: it.aliases, folder: it.folder,
+  };
+}
+const dlOut = (d) => { const { item_id, ...rest } = d; return { ...rest }; };
+
+/* ---------------- search ---------------- */
+function parseQ(q) {
+  const out = [];
+  for (const m of (q || '').matchAll(/(-?)(?:(\w+):)?(?:"([^"]*)"|(\S+))/g)) out.push({ neg: !!m[1], key: m[2] ? m[2].toLowerCase() : null, val: (m[3] ?? m[4] ?? '').toLowerCase() });
+  return out;
+}
+function matches(it, t) {
+  const sm = summary(it);
+  const hay = [it.name, it.name_en, it.shop_name, it.shop_name_en, it.description, ...it.tags, ...it.aliases].join(' ').toLowerCase();
+  let ok;
+  switch (t.key) {
+    case 'shop': case 'author': ok = (it.shop_name + ' ' + (it.shop_name_en || '')).toLowerCase().includes(t.val); break;
+    case 'tag': ok = it.tags.some((x) => x.toLowerCase().includes(t.val)); break;
+    case 'id': ok = it.id === t.val; break;
+    case 'rel': ok = it.id === t.val || it.rels.has(t.val); break;
+    case 'is':
+      ok = { avatar: it.is_avatar, asset: !it.is_avatar, adult: it.is_adult, fav: it.favorite, update: sm.has_update, delisted: it.delisted, missing: sm.dl_state === 'none' || sm.dl_state === 'partial', custom: it.source === 'custom' }[t.val] ?? false;
+      break;
+    default: ok = hay.includes(t.val);
+  }
+  return t.neg ? !ok : ok;
+}
+function listItems(p) {
+  const terms = parseQ(p.get('q'));
+  const type = p.get('type') || 'all', status = p.get('status') || 'all', adult = p.get('adult') || 'show';
+  let rows = items.filter((it) => {
+    if (type === 'avatar' && !it.is_avatar) return false;
+    if (type === 'asset' && it.is_avatar) return false;
+    if (adult === 'hide' && it.is_adult) return false;
+    if (adult === 'only' && !it.is_adult) return false;
+    const s = summary(it);
+    if (status === 'downloaded' && s.dl_state !== 'complete') return false;
+    if (status === 'not_downloaded' && !(s.dl_state === 'none' || s.dl_state === 'partial')) return false;
+    if (status === 'updates' && !s.has_update) return false;
+    if (status === 'favorites' && !it.favorite) return false;
+    if (status === 'delisted' && !it.delisted) return false;
+    if (status === 'custom' && it.source !== 'custom') return false;
+    return terms.every((t) => matches(it, t));
+  }).map(summary);
+  const sort = p.get('sort') || 'library', dir = p.get('order') === 'asc' ? 1 : -1;
+  const key = { library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.name_en || x.name).toLowerCase(), published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0, wishes: (x) => x.wish_count || 0, shop: (x) => (x.shop_name || '').toLowerCase() }[sort] || ((x) => x.library_order);
+  rows.sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * dir);
+  return { total: rows.length, items: rows };
+}
+
+/* ---------------- state ---------------- */
+const settings = {
+  has_cookie: P.get('nologin') !== '1', cookie_hint: P.get('nologin') !== '1' ? '\u2026a1b2' : null, logged_in: P.get('nologin') !== '1' ? true : null,
+  auto_download: 'new_items', max_downloads: 3, sync_on_start: true, sync_interval_hours: 6,
+  translate: { enabled: true, provider: 'google', target_lang: 'EN', deepl_key_set: false, langbly_key_set: false },
+  adult_keywords: ['R18', 'NSFW', 'adult'], data_dir: 'C:\\BoothManager\\database', assets_dir: 'C:\\BoothManager\\Assets', port: 4170,
+};
+const sync = { running: false, phase: 'idle', message: '', done: 0, total: 0, last_finished: now() - 7200, last_error: null };
+let paused = false;
+const allDls = () => [...dls.entries()].flatMap(([id, l]) => l.map((d) => ({ d, it: itemById(id) })));
+function status() {
+  const a = allDls();
+  return {
+    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, sync: { ...sync },
+    downloads: { active: a.filter((x) => x.d.state === 'downloading').length, queued: a.filter((x) => x.d.state === 'queued').length, failed: a.filter((x) => x.d.state === 'failed').length, speed_bps: speedTotal(), paused },
+    counts: { items: items.length, updates: items.filter((x) => x._hasUpdate).length, not_downloaded: items.filter((x) => ['none', 'partial'].includes(dlState(x))).length },
+  };
+}
+const speeds = new Map();
+const speedTotal = () => [...speeds.values()].reduce((s, v) => s + v, 0);
+const dlRow = ({ d, it }) => ({ ...dlOut(d), item_id: it.id, item_name: it.name, item_name_en: it.name_en, thumb_url: it.thumb_url, speed_bps: speeds.get(d.id) || 0 });
+
+/* ---------------- SSE ---------------- */
+const bus = new Set();
+function emit(type, data) {
+  const ev = { type, data: JSON.stringify(data) };
+  for (const es of bus) es._fire(type, ev);
+}
+class FakeEventSource {
+  constructor(url) {
+    this.url = url; this.readyState = 0; this._l = {};
+    bus.add(this);
+    setTimeout(() => { if (this.readyState === 0) { this.readyState = 1; this._fire('open', { type: 'open' }); } }, 80);
+  }
+  addEventListener(t, f) { (this._l[t] ||= []).push(f); }
+  removeEventListener(t, f) { this._l[t] = (this._l[t] || []).filter((x) => x !== f); }
+  _fire(t, ev) { for (const f of this._l[t] || []) f(ev); const h = this['on' + t]; if (typeof h === 'function') h(ev); }
+  close() { this.readyState = 2; bus.delete(this); }
+}
+FakeEventSource.CONNECTING = 0; FakeEventSource.OPEN = 1; FakeEventSource.CLOSED = 2;
+window.EventSource = FakeEventSource;
+
+const pushStatus = () => emit('status', status());
+function startNext() {
+  if (paused) return;
+  const a = allDls();
+  let active = a.filter((x) => x.d.state === 'downloading').length;
+  for (const x of a) {
+    if (active >= settings.max_downloads) break;
+    if (x.d.state === 'queued') { x.d.state = 'downloading'; active++; emit('item', { id: x.it.id }); }
+  }
+}
+setInterval(() => {
+  let any = false;
+  for (const { d, it } of allDls()) {
+    if (d.state !== 'downloading' || paused) { speeds.delete(d.id); continue; }
+    any = true;
+    const sp = range(3, 14) * 1024 * 1024;
+    speeds.set(d.id, sp);
+    d.bytes_done = Math.min(d.size, d.bytes_done + sp / 2);
+    if (d.bytes_done >= d.size) {
+      d.state = 'done'; d.downloaded_at = now(); d.url = `/media/${it.id}/Binary/${encodeURIComponent(d.filename)}`; d.is_new = false;
+      speeds.delete(d.id);
+      emit('download', { id: d.id, item_id: it.id, state: 'done', bytes_done: d.size, size: d.size, filename: d.filename, error: null, speed_bps: 0 });
+      emit('item', { id: it.id });
+      emit('toast', { level: 'success', message: `Downloaded ${d.filename}` });
+      startNext();
+    } else emit('download', { id: d.id, item_id: it.id, state: 'downloading', bytes_done: d.bytes_done, size: d.size, filename: d.filename, error: null, speed_bps: sp });
+  }
+  startNext();
+  if (any) pushStatus();
+}, 500);
+
+// fake sync
+let syncTimer = null;
+function startSync() {
+  if (sync.running) return false;
+  Object.assign(sync, { running: true, phase: 'login', message: 'Checking login...', done: 0, total: 0, last_error: null });
+  const phases = [['login', 'Checking login...', 0], ['library', 'Reading library pages', 12], ['gifts', 'Reading gifts', 3], ['metadata', 'Fetching item details', 60], ['images', 'Downloading images', 60], ['scan', 'Scanning files', 20], ['relations', 'Linking items', 0]];
+  let pi = 0, step = 0;
+  pushStatus();
+  syncTimer = setInterval(() => {
+    const [ph, msg, total] = phases[pi];
+    sync.phase = ph; sync.message = msg; sync.total = total; sync.done = Math.min(total, step * Math.max(1, Math.ceil(total / 8)));
+    step++;
+    if (step > 9) { pi++; step = 0; }
+    if (pi >= phases.length) { stopSync(false); return; }
+    pushStatus();
+  }, 450);
+  return true;
+}
+function stopSync(cancelled) {
+  clearInterval(syncTimer);
+  Object.assign(sync, { running: false, phase: 'idle', message: '', done: 0, total: 0, last_finished: now() });
+  pushStatus();
+  emit('toast', { level: cancelled ? 'warn' : 'success', message: cancelled ? 'Sync cancelled.' : 'Sync finished.' });
+  emit('item', { id: '*' });
+}
+
+/* ---------------- routes ---------------- */
+const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+const err = (msg, status = 400) => json({ error: msg }, status);
+const findDl = (id) => { for (const [iid, l] of dls) { const d = l.find((x) => String(x.id) === String(id)); if (d) return { d, it: itemById(iid) }; } return null; };
+
+async function route(method, path, p, body) {
+  let m;
+  if (method === 'GET' && path === '/api/status') return json(status());
+  if (method === 'GET' && path === '/api/items') return json(listItems(p));
+  if ((m = path.match(/^\/api\/items\/([^/]+)$/))) {
+    const it = itemById(decodeURIComponent(m[1]));
+    if (!it) return err('Item not found', 404);
+    if (method === 'POST') {
+      if ('favorite' in body) it.favorite = !!body.favorite;
+      if ('note' in body) it.note = String(body.note);
+      if (Array.isArray(body.aliases)) it.aliases = body.aliases.map(String);
+      if (body.dismiss_update) { it._hasUpdate = false; (dls.get(it.id) || []).forEach((d) => { d.is_new = false; }); }
+    }
+    return json(detail(it));
+  }
+  if ((m = path.match(/^\/api\/items\/([^/]+)\/(download|refresh|open|relations)$/)) && method === 'POST') {
+    const it = itemById(decodeURIComponent(m[1]));
+    if (!it) return err('Item not found', 404);
+    if (m[2] === 'download') {
+      const ids = Array.isArray(body.ids) ? body.ids : null;
+      let n = 0;
+      for (const d of dls.get(it.id) || []) if ((d.state === 'available' || d.state === 'failed') && (!ids || ids.includes(d.id))) { d.state = 'queued'; d.error = null; d.bytes_done = 0; n++; }
+      startNext(); emit('item', { id: it.id }); pushStatus();
+      return json({ queued: n });
+    }
+    if (m[2] === 'relations') {
+      const t = itemById(body.target);
+      if (!t || t.id === it.id) return err('No such item to link: ' + body.target, 404);
+      if (body.action === 'add') { it.rels.add(t.id); t.rels.add(it.id); } else { it.rels.delete(t.id); t.rels.delete(it.id); }
+      return json(detail(it));
+    }
+    if (m[2] === 'refresh') setTimeout(() => emit('item', { id: it.id }), 800);
+    return json({ ok: true });
+  }
+  if ((m = path.match(/^\/api\/downloadables\/(\d+)\/(download|cancel|ignore|unignore|reveal|delete)$/)) && method === 'POST') {
+    const f = findDl(m[1]);
+    if (!f) return err('Download not found', 404);
+    const { d, it } = f;
+    switch (m[2]) {
+      case 'download': d.state = 'queued'; d.error = null; d.bytes_done = 0; break;
+      case 'cancel': d.state = 'available'; d.bytes_done = 0; speeds.delete(d.id); break;
+      case 'ignore': d.state = 'ignored'; break;
+      case 'unignore': d.state = 'available'; break;
+      case 'delete': d.state = 'available'; d.bytes_done = 0; d.url = null; d.downloaded_at = null; break;
+      default: break;
+    }
+    startNext(); emit('item', { id: it.id }); pushStatus();
+    return json(dlOut(d));
+  }
+  if (method === 'GET' && path === '/api/facets') {
+    const c = (list) => Object.entries(list.reduce((o, k) => ((o[k] = (o[k] || 0) + 1), o), {})).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
+    return json({ shops: c(items.map((x) => x.shop_name)), tags: c(items.flatMap((x) => x.tags)) });
+  }
+  if (method === 'GET' && path === '/api/stats') {
+    const c = (list) => Object.entries(list.reduce((o, k) => ((o[k] = (o[k] || 0) + 1), o), {})).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 10);
+    const all = allDls();
+    return json({
+      items: items.length, avatars: items.filter((x) => x.is_avatar).length, assets: items.filter((x) => !x.is_avatar).length, custom: 0,
+      total_bytes: all.filter((x) => x.d.state === 'done').reduce((s, x) => s + x.d.size, 0), image_bytes: 48 * 1024 * 1024 + items.length * 90000,
+      file_count: all.length, downloaded_files: all.filter((x) => x.d.state === 'done').length,
+      spent: { JPY: items.reduce((s, x) => s + (parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0), 0) }, shops: new Set(items.map((x) => x.shop_name)).size,
+      top_shops: c(items.map((x) => x.shop_name)), top_tags: c(items.flatMap((x) => x.tags)), oldest_purchase_order: items.length ? items.length - 1 : null,
+    });
+  }
+  if (method === 'GET' && path === '/api/downloads') {
+    const a = allDls();
+    const by = (s) => a.filter((x) => x.d.state === s).map(dlRow);
+    return json({ paused, active: by('downloading'), queued: by('queued'), failed: by('failed'), recent: a.filter((x) => x.d.state === 'done' && x.d.downloaded_at).sort((p1, p2) => p2.d.downloaded_at - p1.d.downloaded_at).slice(0, 50).map(dlRow) });
+  }
+  if (method === 'POST' && path.startsWith('/api/downloads/')) {
+    const act = path.slice('/api/downloads/'.length);
+    const a = allDls();
+    if (act === 'pause') paused = true;
+    else if (act === 'resume') { paused = false; startNext(); }
+    else if (act === 'retry-failed') a.filter((x) => x.d.state === 'failed').forEach((x) => { x.d.state = 'queued'; x.d.error = null; x.d.bytes_done = 0; });
+    else if (act === 'cancel-all') a.filter((x) => ['queued', 'downloading'].includes(x.d.state)).forEach((x) => { x.d.state = 'available'; x.d.bytes_done = 0; speeds.delete(x.d.id); });
+    else if (act === 'all') {
+      const av = a.filter((x) => x.d.state === 'available');
+      av.forEach((x) => { x.d.state = 'queued'; });
+      startNext(); pushStatus(); emit('item', { id: '*' });
+      return json({ queued: av.length });
+    } else return err('Unknown action', 404);
+    startNext(); pushStatus(); emit('item', { id: '*' });
+    return json({ ok: true });
+  }
+  if (method === 'POST' && path === '/api/sync') return json({ started: startSync() });
+  if (method === 'POST' && path === '/api/sync/cancel') { if (sync.running) stopSync(true); return json({ ok: true }); }
+  if (method === 'GET' && path === '/api/settings') return json(settings);
+  if (method === 'POST' && path === '/api/settings') {
+    const { deepl_key, langbly_key, translate, ...rest } = body;
+    for (const k of ['auto_download', 'max_downloads', 'sync_on_start', 'sync_interval_hours', 'adult_keywords']) if (k in rest) settings[k] = rest[k];
+    if (translate) Object.assign(settings.translate, translate);
+    if (deepl_key !== undefined) settings.translate.deepl_key_set = !!deepl_key;
+    if (langbly_key !== undefined) settings.translate.langbly_key_set = !!langbly_key;
+    return json(settings);
+  }
+  if (method === 'POST' && path === '/api/login') {
+    await delay(700);
+    const c = String(body.cookie || '').trim();
+    if (c.length < 12) return json({ ok: false, logged_in: false, error: 'Booth rejected this cookie (mock: use 12+ characters).' });
+    Object.assign(settings, { has_cookie: true, cookie_hint: '\u2026' + c.slice(-4), logged_in: true });
+    pushStatus();
+    return json({ ok: true, logged_in: true });
+  }
+  if (method === 'POST' && path === '/api/logout') {
+    Object.assign(settings, { has_cookie: false, cookie_hint: null, logged_in: null });
+    pushStatus();
+    return json({ ok: true });
+  }
+  return err('Not found: ' + method + ' ' + path, 404);
+}
+
+const realFetch = window.fetch.bind(window);
+window.fetch = async (input, init = {}) => {
+  const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+  if (!url.pathname.startsWith('/api/')) return realFetch(input, init);
+  const method = (init.method || 'GET').toUpperCase();
+  const abort = () => new DOMException('Aborted', 'AbortError');
+  if (init.signal?.aborted) throw abort();
+  await delay(30 + rnd() * 90);
+  if (init.signal?.aborted) throw abort();
+  if (method !== 'GET' && new Headers(init.headers || {}).get('x-bm') !== '1') return err('Missing X-BM header', 403);
+  let body = {};
+  if (init.body) { try { body = JSON.parse(init.body); } catch { return err('Bad JSON'); } }
+  try { return await route(method, url.pathname, url.searchParams, body); }
+  catch (e) { return err('Mock backend error: ' + e.message, 500); }
+};
+
+window.__mock = { items, dls, dropSSE() { for (const es of [...bus]) { es.readyState = 2; bus.delete(es); es._fire('error', { type: 'error' }); } }, emit };
+console.info('[BoothManager] mock backend active (?mock=1). Try __mock.dropSSE() to simulate a disconnect.');

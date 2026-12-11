@@ -1,0 +1,428 @@
+//! Background translation of Japanese names, shop names and descriptions (Google free endpoint, Langbly or DeepL).
+
+use crate::db::now;
+use crate::state::AppRef;
+use anyhow::{anyhow, bail, Result};
+use regex::Regex;
+use rusqlite::params;
+use serde_json::Value;
+use std::sync::atomic::Ordering;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+static JA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Hiragana}\p{Katakana}\p{Han}]").unwrap());
+
+pub fn needs_translation(s: &str) -> bool {
+    JA.is_match(s)
+}
+
+/// Translates everything that is missing for the configured target language. Safe to call any time:
+/// if a run is already busy, it starts over once more when done, so texts added meanwhile (sync,
+/// import, items added by link) are not skipped.
+pub fn spawn(app: &AppRef) {
+    if !app.cfg().translate_enabled {
+        return;
+    }
+    if app.translating.swap(true, Ordering::SeqCst) {
+        app.translate_again.store(true, Ordering::SeqCst);
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        {
+            let mut t = app.translate.lock().unwrap();
+            t.running = true;
+            t.last_error = None;
+        }
+        app.mark_status();
+        let mut count = 0u64;
+        let mut error = None;
+        loop {
+            app.translate_again.store(false, Ordering::SeqCst);
+            match run(&app).await {
+                Ok(n) => count += n,
+                Err(e) => {
+                    error = Some(format!("{e:#}"));
+                    // Do not start over right away after an error (e.g. a quota): wait for the next trigger.
+                    app.translate_again.store(false, Ordering::SeqCst);
+                }
+            }
+            if error.is_some() || !app.translate_again.load(Ordering::SeqCst) || !app.cfg().translate_enabled {
+                break;
+            }
+        }
+        {
+            let mut t = app.translate.lock().unwrap();
+            t.running = false;
+            t.phase.clear();
+            t.waiting = None;
+            t.last_finished = Some(now());
+            t.last_count = count;
+            t.last_error = error.clone();
+        }
+        match &error {
+            Some(e) => app.toast("warn", format!("Translation stopped: {e}")),
+            None if count > 0 => app.toast("success", format!("Translated {count} texts")),
+            None => {}
+        }
+        app.translating.store(false, Ordering::SeqCst);
+        app.mark_status();
+        app.emit("item", serde_json::json!({ "id": "*" }));
+        // A request that came in between the last check and the flag reset.
+        if error.is_none() && app.translate_again.swap(false, Ordering::SeqCst) {
+            spawn(&app);
+        }
+    });
+}
+
+/// Texts that still need a translation: (short names and shop names, long descriptions), each with an item id.
+type Pending = (Vec<(String, String)>, Vec<(String, String)>);
+
+fn pending(app: &AppRef, lang: &str) -> Result<Pending> {
+    let db = app.db();
+    let mut st = db.prepare("SELECT id, name, shop_name, description FROM items ORDER BY COALESCE(library_order, 1e9)")?;
+    let rows: Vec<(String, String, Option<String>, Option<String>)> =
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.filter_map(|r| r.ok()).collect();
+    let mut have = db.prepare("SELECT 1 FROM translations WHERE src=? AND lang=?")?;
+    let mut short = Vec::new();
+    let mut long = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, name, shop, desc) in rows {
+        for s in [Some(name), shop].into_iter().flatten() {
+            if needs_translation(&s) && seen.insert(s.clone()) && !have.exists(params![s, lang])? {
+                short.push((s, id.clone()));
+            }
+        }
+        if let Some(d) = desc {
+            if needs_translation(&d) && seen.insert(d.clone()) && !have.exists(params![d, lang])? {
+                long.push((d, id.clone()));
+            }
+        }
+    }
+    Ok((short, long))
+}
+
+/// How many names and descriptions are still untranslated (for Settings).
+pub fn missing(app: &AppRef) -> Result<(usize, usize)> {
+    let (s, l) = pending(app, &app.lang())?;
+    Ok((s.len(), l.len()))
+}
+
+fn progress(app: &AppRef, phase: &str, done: usize, total: usize, failed: u64) {
+    {
+        let mut t = app.translate.lock().unwrap();
+        t.phase = phase.into();
+        t.done = done as u64;
+        t.total = total as u64;
+        t.failed = failed;
+    }
+    app.mark_status();
+}
+
+/// One pass over everything missing. Returns how many texts were translated. Stops early (Ok) when
+/// another run was requested, so the caller starts over with the new texts, names first.
+async fn run(app: &AppRef) -> Result<u64> {
+    let cfg = app.cfg();
+    let lang = cfg.translate_target.clone();
+    match cfg.translate_provider.as_str() {
+        "langbly" if cfg.langbly_key.is_none() => bail!("Langbly is selected but no API key is set"),
+        "deepl" if cfg.deepl_key.is_none() => bail!("DeepL is selected but no API key is set"),
+        _ => {}
+    }
+    let (short, long) = pending(app, &lang)?;
+    let total = short.len() + long.len();
+    if total == 0 {
+        return Ok(0);
+    }
+    let mut done = 0usize;
+    let mut stored = 0u64;
+    let mut failed = 0u64;
+    progress(app, "names", 0, total, 0);
+
+    // Short strings in batches of lines.
+    for chunk in short.chunks(40) {
+        if !app.cfg().translate_enabled {
+            return Ok(stored);
+        }
+        let texts: Vec<String> = chunk.iter().map(|(s, _)| s.replace('\n', " ")).collect();
+        let out = translate_lines(app, &texts, &lang).await?;
+        {
+            let db = app.db();
+            for ((src, _), t) in chunk.iter().zip(out) {
+                if !t.trim().is_empty() {
+                    db.execute(
+                        "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
+                        params![src, lang, t.trim(), cfg.translate_provider, now()],
+                    )?;
+                    stored += 1;
+                }
+            }
+        }
+        done += chunk.len();
+        progress(app, "names", done, total, failed);
+        app.emit("item", serde_json::json!({ "id": "*" }));
+    }
+    if !short.is_empty() {
+        // Search and name-based relations use the translated names.
+        let db = app.db();
+        let _ = crate::db::reindex_all(&db, &lang);
+        let _ = crate::relations::recompute(&db, &lang);
+    }
+
+    // Descriptions one by one (split into paragraph-sized pieces). One that fails is skipped and
+    // retried next run; several failures in a row mean the provider is down, so stop.
+    let mut in_a_row = 0;
+    progress(app, "descriptions", done, total, failed);
+    for (src, id) in &long {
+        if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
+            break;
+        }
+        match translate_text(app, src, &lang).await {
+            Ok(out) if !out.trim().is_empty() => {
+                {
+                    let db = app.db();
+                    db.execute(
+                        "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
+                        params![src, lang, out, cfg.translate_provider, now()],
+                    )?;
+                    let _ = crate::db::reindex(&db, id, &lang);
+                }
+                stored += 1;
+                in_a_row = 0;
+                app.item_changed(id);
+            }
+            Ok(_) => failed += 1,
+            Err(e) => {
+                eprintln!("translate description of {id}: {e:#}");
+                failed += 1;
+                in_a_row += 1;
+                if in_a_row >= 3 {
+                    return Err(e);
+                }
+            }
+        }
+        done += 1;
+        progress(app, "descriptions", done, total, failed);
+        // Keyed APIs rate-limit per minute; a short pause keeps a big backlog from hitting it.
+        if cfg.translate_provider != "google" {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    Ok(stored)
+}
+
+async fn translate_text(app: &AppRef, src: &str, lang: &str) -> Result<String> {
+    let mut out = String::new();
+    for p in split_text(src, 1500) {
+        let t = translate_one(app, &p, lang).await?;
+        out.push_str(&t);
+        if !t.ends_with('\n') && p.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Waits out a rate limit (HTTP 429), honouring Retry-After, and shows the wait in the status.
+async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, attempt: u32) {
+    let secs = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(5u64 << attempt.min(5))
+        .clamp(1, 300);
+    app.translate.lock().unwrap().waiting = Some(format!("{provider} asks to slow down. Continuing in {secs} s."));
+    app.mark_status();
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    app.translate.lock().unwrap().waiting = None;
+    app.mark_status();
+}
+
+fn split_text(s: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in s.split_inclusive('\n') {
+        if cur.chars().count() + line.chars().count() > max && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        if line.chars().count() > max {
+            let chars: Vec<char> = line.chars().collect();
+            for c in chars.chunks(max) {
+                out.push(c.iter().collect());
+            }
+        } else {
+            cur.push_str(line);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+async fn translate_lines(app: &AppRef, lines: &[String], lang: &str) -> Result<Vec<String>> {
+    let cfg = app.cfg();
+    match cfg.translate_provider.as_str() {
+        "deepl" => return deepl(app, lines, lang).await,
+        "langbly" => return langbly(app, lines, lang).await,
+        _ => {}
+    }
+    let joined = lines.join("\n");
+    let t = google(app, &joined, lang).await?;
+    let out: Vec<String> = t.split('\n').map(str::to_string).collect();
+    if out.len() == lines.len() {
+        return Ok(out);
+    }
+    // Line count changed: fall back to one request per line.
+    let mut v = Vec::new();
+    for l in lines {
+        v.push(google(app, l, lang).await?);
+    }
+    Ok(v)
+}
+
+async fn translate_one(app: &AppRef, text: &str, lang: &str) -> Result<String> {
+    match app.cfg().translate_provider.as_str() {
+        "deepl" => return Ok(deepl(app, &[text.to_string()], lang).await?.pop().unwrap_or_default()),
+        "langbly" => return Ok(langbly(app, &[text.to_string()], lang).await?.pop().unwrap_or_default()),
+        _ => {}
+    }
+    google(app, text, lang).await
+}
+
+async fn google(app: &AppRef, text: &str, lang: &str) -> Result<String> {
+    for attempt in 0..8u32 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let resp = app
+            .booth
+            .anon
+            .post("https://translate.googleapis.com/translate_a/single")
+            .query(&[("client", "gtx"), ("sl", "auto"), ("tl", lang), ("dt", "t")])
+            .form(&[("q", text)])
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) if attempt < 4 => {
+                eprintln!("translate: {e}");
+                tokio::time::sleep(Duration::from_secs(3 << attempt)).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if resp.status().as_u16() == 429 {
+            rate_limited(app, "Google Translate", &resp, attempt).await;
+            continue;
+        }
+        if resp.status().is_server_error() {
+            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            continue;
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        let mut out = String::new();
+        for seg in v.get(0).and_then(Value::as_array).into_iter().flatten() {
+            if let Some(s) = seg.get(0).and_then(Value::as_str) {
+                out.push_str(s);
+            }
+        }
+        return Ok(out);
+    }
+    bail!("Google Translate keeps refusing requests (rate limited)")
+}
+
+/// Langbly (langbly.com): a Google Translate v2 compatible API with a free monthly quota.
+async fn langbly(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>> {
+    let key = app.cfg().langbly_key.ok_or_else(|| anyhow!("Langbly is selected but no API key is set"))?;
+    let body = serde_json::json!({ "q": texts, "target": lang, "format": "text" });
+    for attempt in 0..8u32 {
+        let resp = app
+            .booth
+            .anon
+            .post("https://api.langbly.com/language/translate/v2")
+            .header("Authorization", format!("Bearer {key}"))
+            .header("X-API-Key", &key)
+            .json(&body)
+            .send()
+            .await?;
+        let st = resp.status();
+        if st.as_u16() == 429 {
+            rate_limited(app, "Langbly", &resp, attempt).await;
+            continue;
+        }
+        if st.is_server_error() {
+            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            continue;
+        }
+        if st.as_u16() == 401 || st.as_u16() == 403 {
+            bail!("Langbly rejected the API key");
+        }
+        if !st.is_success() {
+            bail!("Langbly answered {st}");
+        }
+        let v: Value = resp.json().await?;
+        let out: Vec<String> = v
+            .pointer("/data/translations")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|t| unescape_html(t.get("translatedText").and_then(Value::as_str).unwrap_or(""))).collect())
+            .unwrap_or_default();
+        if out.len() != texts.len() {
+            bail!("Langbly returned {} translations for {} texts", out.len(), texts.len());
+        }
+        return Ok(out);
+    }
+    bail!("Langbly keeps refusing requests (rate limited)")
+}
+
+/// Google v2 style APIs HTML-escape their output unless format=text is honoured.
+fn unescape_html(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+}
+
+async fn deepl(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>> {
+    let key = app.cfg().deepl_key.ok_or_else(|| anyhow!("DeepL is selected but no API key is set"))?;
+    let host = if key.ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" };
+    let target = match lang.to_ascii_lowercase().as_str() {
+        "en" => "EN-US".to_string(),
+        "pt" => "PT-BR".to_string(),
+        "zh" | "zh-hans" => "ZH-HANS".to_string(),
+        "zh-hant" => "ZH-HANT".to_string(),
+        other => other.to_ascii_uppercase(),
+    };
+    let body = serde_json::json!({ "text": texts, "target_lang": target });
+    for attempt in 0..8u32 {
+        let resp = app
+            .booth
+            .anon
+            .post(format!("https://{host}/v2/translate"))
+            .header("Authorization", format!("DeepL-Auth-Key {key}"))
+            .json(&body)
+            .send()
+            .await?;
+        let st = resp.status();
+        if st.as_u16() == 429 {
+            rate_limited(app, "DeepL", &resp, attempt).await;
+            continue;
+        }
+        if st.is_server_error() {
+            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            continue;
+        }
+        if st.as_u16() == 456 {
+            bail!("DeepL quota exceeded");
+        }
+        if !st.is_success() {
+            bail!("DeepL answered {st}");
+        }
+        let v: Value = resp.json().await?;
+        return Ok(v
+            .get("translations")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().map(|t| t.get("text").and_then(Value::as_str).unwrap_or("").to_string()).collect())
+            .unwrap_or_default());
+    }
+    bail!("DeepL keeps refusing requests (rate limited)")
+}

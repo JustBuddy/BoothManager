@@ -1,0 +1,2624 @@
+// BoothManager web UI. Vanilla ES module, no build step.
+// All API data is untrusted: only DOM nodes / textContent are used, never innerHTML.
+
+const URLQ = new URLSearchParams(location.search);
+if (URLQ.get('mock') === '1') {
+  try { await import('./mock.js'); } catch (e) { console.error('mock.js failed to load', e); }
+}
+
+// Web font is optional: injected here so a missing network never blocks first paint.
+{
+  const l = document.createElement('link');
+  l.rel = 'stylesheet';
+  l.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap';
+  document.head.append(l);
+}
+
+/* ============================================================ utils */
+const $ = (s, r = document) => r.querySelector(s);
+const NS = 'http://www.w3.org/2000/svg';
+
+function add(el, kids) {
+  for (const c of kids.flat(Infinity)) {
+    if (c == null || c === false) continue;
+    el.append(c.nodeType ? c : String(c));
+  }
+}
+/** replaceChildren that skips null/false children (plain replaceChildren renders them as "null"). */
+function fill(el, ...kids) {
+  el.replaceChildren();
+  add(el, kids);
+  return el;
+}
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  let value;
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'text') el.textContent = v;
+      else if (k === 'value') value = v;
+      else if (k === 'checked' || k === 'disabled' || k === 'selected') el[k] = !!v;
+      else if (k === 'dataset') Object.assign(el.dataset, v);
+      else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (v === true) el.setAttribute(k, '');
+      else el.setAttribute(k, v);
+    }
+  }
+  add(el, kids);
+  if (value !== undefined) el.value = value;
+  return el;
+}
+
+const ICONS = {
+  search: 'M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M20 20l-4-4',
+  sync: 'M21 12a9 9 0 0 1-15.5 6.2L3 16 M3 12a9 9 0 0 1 15.5-6.2L21 8 M21 3v5h-5 M3 21v-5h5',
+  download: 'M12 3v12 M7 10l5 5 5-5 M5 21h14',
+  settings: 'M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 4v6 M9 14v6',
+  star: 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2l-5.6 3 1.1-6.2L3 9.6l6.2-.9z',
+  x: 'M6 6l12 12 M18 6L6 18',
+  chevL: 'M15 5l-7 7 7 7',
+  chevR: 'M9 5l7 7-7 7',
+  chevD: 'M6 9l6 6 6-6',
+  folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6',
+  help: 'M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18z M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 1-1 1.7 M12 17h.01',
+  pause: 'M8 5v14 M16 5v14',
+  play: 'M7 4l13 8-13 8z',
+  external: 'M14 4h6v6 M20 4l-9 9 M18 14v5H5V6h5',
+  check: 'M5 12l5 5 9-10',
+  image: 'M4 5h16v14H4z M4 16l5-5 4 4 3-3 4 4 M9 9h.01',
+  retry: 'M4 4v6h6 M4.5 15a8 8 0 1 0 2-8L4 10',
+  arrow: 'M12 5v14 M6 13l6 6 6-6',
+  eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z',
+  alert: 'M12 3l10 18H2z M12 10v5 M12 18h.01',
+  plus: 'M12 5v14 M5 12h14',
+  link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  unlink: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7 M4 4l16 16',
+  copy: 'M9 9h11v11H9z M5 15H4V4h11v1',
+  filter: 'M3 5h18 M6 12h12 M10 19h4',
+  shop: 'M4 9l1.5-5h13L20 9 M4 9v11h16V9 M4 9h16 M9 20v-6h6v6',
+  tag: 'M3 12V3h9l9 9-9 9z M7.5 7.5h.01',
+  open: 'M4 4h16v16H4z M4 9h16',
+  edit: 'M4 20h4L19 9l-4-4L4 16z M14 6l4 4',
+  minus: 'M5 12h14',
+};
+function icon(name, cls) {
+  const s = document.createElementNS(NS, 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.setAttribute('class', 'ic' + (cls ? ' ' + cls : ''));
+  s.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('d', ICONS[name] || '');
+  s.append(p);
+  return s;
+}
+
+const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+function throttleTrailing(fn, ms) {
+  let t = null;
+  return (...a) => { if (t) return; t = setTimeout(() => { t = null; fn(...a); }, ms); };
+}
+
+function fmtBytes(n) {
+  if (n == null || isNaN(n)) return '-';
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + ' ' + u[i];
+}
+function fmtSpeed(bps) { return bps > 0 ? fmtBytes(bps) + '/s' : ''; }
+function fmtEta(sec) {
+  if (!isFinite(sec) || sec <= 0) return '';
+  sec = Math.round(sec);
+  if (sec < 60) return sec + 's';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm ' + (sec % 60) + 's';
+  return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm';
+}
+function fmtDate(iso) {
+  if (!iso) return null;
+  const d = new Date(iso);
+  return isNaN(d) ? String(iso) : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+function fmtTime(ts) {
+  if (!ts) return '';
+  return new Date(ts * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+const plural = (n, a, b) => `${n.toLocaleString()} ${n === 1 ? a : b}`;
+const pct = (a, b) => (b > 0 ? Math.max(0, Math.min(100, Math.round((a / b) * 100))) : 0);
+
+// URL hygiene: only http(s) for links; only same-origin paths / http(s) / data:image for images.
+function safeUrl(u) {
+  if (!u || typeof u !== 'string') return null;
+  try {
+    const x = new URL(u, location.href);
+    return x.protocol === 'http:' || x.protocol === 'https:' ? x.href : null;
+  } catch { return null; }
+}
+function imgSrc(u) {
+  if (!u || typeof u !== 'string') return null;
+  if (u.startsWith('data:image/')) return u;
+  if (u.startsWith('//')) return null;
+  return safeUrl(u) ? u : null;
+}
+function extLink(href, children, cls) {
+  const u = safeUrl(href);
+  if (!u) return h('span', { class: cls }, children);
+  return h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', class: cls }, children);
+}
+const validAccent = (c) => (typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c) ? c : null);
+
+/* ---------- English title cleanup (cosmetic) ---------- */
+const NOISE = [
+  'Original 3D Model', 'Original 3D costume', 'Original 3D :', 'Original 3D', 'Original model',
+  '[Release sale]', 'Release commemorative sale', '[Free distribution]', '[PhysBones compatible]',
+  '(PB compatible)', '[PB compatible]', '【PB】', '[VRC assumption]', '[VRChat assumed]', '[VRChat]',
+  '[Modular Avatar Compatible]', '[Free for 48 hours only]', '[Free sales event]',
+  '[🎉On sale for a limited time🎉]', '✦ On Sale ✦', '✦On sale✦', '✨ Launch Sale ✨', '✨ On sale ✨',
+  '🎁 OPEN SALE 🎁', '⭐Sale⭐', '💝~On sale💝', '💙 Coming soon to release 🖤', '【SALE】', '[SALE]',
+  '【Sale】', '【Free】', ' - [Quest・Face Tracking Compatible]',
+];
+const NOISE_RE = new RegExp(
+  NOISE.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
+  '|[【\\[]\\s*(?:\\w+\\s){0,3}sale\\s*[】\\]]', 'gi');
+const cleanCache = new Map();
+function cleanTitle(s) {
+  if (!s) return s;
+  let c = cleanCache.get(s);
+  if (c !== undefined) return c;
+  c = s.replace(NOISE_RE, ' ').replace(/\[\s*\]|\(\s*\)|【\s*】/g, ' ')
+    .replace(/\s+/g, ' ').replace(/^[\s\-/:|・~]+|[\s\-/:|・~]+$/g, '');
+  if (c.length < 2) c = s;
+  if (cleanCache.size > 5000) cleanCache.clear();
+  cleanCache.set(s, c);
+  return c;
+}
+
+/* ============================================================ state */
+const PREF_KEY = 'bm.prefs.v1';
+const DEFAULT_PREFS = {
+  type: 'all', status: 'all', adult: 'show', sort: 'library', order: 'desc',
+  size: 220, english: false, tab: 'files', descEn: false,
+};
+function loadPrefs() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
+    if (p && typeof p === 'object') return { ...DEFAULT_PREFS, ...p };
+  } catch { /* ignore */ }
+  return { ...DEFAULT_PREFS };
+}
+const prefs = loadPrefs();
+function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch { /* ignore */ } }
+
+const S = {
+  q: URLQ.get('q') || '',
+  items: [], total: 0, loaded: false, loadError: null,
+  ids: new Set(),
+  status: null, settings: null,
+  openId: null, detail: null,
+  connected: false,
+};
+
+// The full Booth title in the chosen language.
+const fullName = (it) => (prefs.english && it.name_en ? cleanTitle(it.name_en) : it.name) || it.id || '';
+// The automatic name: avatars by just their name ("Lucifer"), everything else by its title.
+const autoName = (it) => (it.is_avatar && (prefs.english ? it.short_name : it.short_name_ja)) || fullName(it);
+// What items are called in the UI: the name the user gave it (Rename), else the automatic one.
+const itemName = (it) => it.display_name || autoName(it);
+const shopName = (it) => (prefs.english && it.shop_name_en ? it.shop_name_en : it.shop_name) || '';
+
+/* ============================================================ api + toasts */
+async function api(path, opts = {}) {
+  const { method = 'GET', body, signal, quiet } = opts;
+  const init = { method, headers: {}, signal };
+  if (method !== 'GET') {
+    init.headers['X-BM'] = '1';
+    if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
+  }
+  let res;
+  try { res = await fetch(path, init); }
+  catch (e) {
+    if (e.name !== 'AbortError' && !quiet) toast('error', 'Cannot reach the BoothManager backend.');
+    throw e;
+  }
+  let data = null;
+  try { const t = await res.text(); data = t ? JSON.parse(t) : null; } catch { /* non-JSON */ }
+  if (!res.ok) {
+    const msg = (data && data.error) || `Request failed (HTTP ${res.status})`;
+    if (!quiet) toast('error', msg);
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+const post = (path, body, opts) => api(path, { method: 'POST', body: body ?? {}, ...opts });
+const ipath = (id) => encodeURIComponent(String(id));
+
+const toastBox = h('div', { id: 'toasts', 'aria-live': 'polite' });
+document.body.append(toastBox);
+function toast(level, message) {
+  level = ['info', 'success', 'warn', 'error'].includes(level) ? level : 'info';
+  message = String(message ?? '');
+  for (const t of toastBox.children) if (t.dataset.msg === message) { t.classList.remove('out'); return; }
+  const el = h('div', { class: 'toast ' + level, role: level === 'error' ? 'alert' : 'status', dataset: { msg: message } },
+    h('span', { class: 't-dot' }), h('span', { class: 't-msg', text: message }));
+  const kill = () => { el.classList.add('out'); setTimeout(() => el.remove(), 220); };
+  el.addEventListener('click', kill);
+  toastBox.append(el);
+  while (toastBox.children.length > 5) toastBox.firstChild.remove();
+  setTimeout(kill, level === 'error' ? 8000 : 4500);
+}
+
+/* ============================================================ overlays / layers */
+const layers = [];
+function pushLayer(l) { layers.push(l); lockUpdate(); }
+function removeLayer(l) { const i = layers.indexOf(l); if (i >= 0) layers.splice(i, 1); lockUpdate(); }
+// Locking hides the page scrollbar. Its width is put back as padding so the page behind a dialog doesn't shift.
+function lockUpdate() {
+  const lock = layers.some((l) => l.lock), b = document.body;
+  if (lock === b.classList.contains('lock')) return;
+  const sbw = lock ? Math.max(0, window.innerWidth - document.documentElement.clientWidth) : 0;
+  b.style.setProperty('--sbw', sbw + 'px');
+  b.classList.toggle('lock', lock);
+}
+function makeOverlay(cls) {
+  const o = h('div', { class: 'overlay ' + cls, hidden: true });
+  document.body.append(o);
+  return o;
+}
+function showOv(o) {
+  o.hidden = false;
+  requestAnimationFrame(() => requestAnimationFrame(() => o.classList.add('open')));
+}
+function hideOv(o) {
+  o.classList.remove('open');
+  setTimeout(() => { if (!o.classList.contains('open')) o.hidden = true; }, 200);
+}
+// Closes an overlay only when the press started AND ended on the backdrop.
+function backdropClose(o, fn) {
+  let down = false;
+  o.addEventListener('pointerdown', (e) => { down = e.target === o; });
+  o.addEventListener('click', (e) => { if (down && e.target === o) fn(); down = false; });
+}
+
+function confirmDialog(title, message, okText = 'Confirm', danger = false) {
+  return new Promise((resolve) => {
+    const ov = makeOverlay('confirm-ov');
+    const layer = { lock: true, close: () => finish(false) };
+    function finish(v) {
+      removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); resolve(v);
+    }
+    const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', onclick: () => finish(true), text: okText });
+    ov.append(h('div', { class: 'dialog confirm', role: 'alertdialog', 'aria-modal': 'true' },
+      h('h3', { text: title }), h('p', { text: message }),
+      h('div', { class: 'row end' },
+        h('button', { class: 'btn', type: 'button', onclick: () => finish(false), text: 'Cancel' }), ok)));
+    backdropClose(ov, () => finish(false));
+    pushLayer(layer); showOv(ov);
+    setTimeout(() => ok.focus(), 30);
+  });
+}
+
+// Simple popover anchored below a trigger inside a position:relative wrapper.
+let openPop = null;
+function togglePop(pop, trigger, onClose) {
+  if (openPop && openPop.pop === pop) { closePop(); return; }
+  closePop();
+  pop.hidden = false;
+  openPop = { pop, trigger, onClose };
+  trigger?.setAttribute('aria-expanded', 'true');
+}
+function closePop() {
+  if (!openPop) return;
+  const o = openPop;
+  openPop = null;
+  o.pop.hidden = true;
+  o.trigger?.setAttribute('aria-expanded', 'false');
+  o.onClose?.();
+}
+document.addEventListener('pointerdown', (e) => {
+  if (openPop && !openPop.pop.contains(e.target) && !openPop.trigger?.contains(e.target)) closePop();
+});
+
+/* ============================================================ context menus */
+// items: { label, icon, run, danger, disabled, hint } or '-' (separator); falsy entries are skipped.
+let ctxMenu = null;
+function closeMenu() {
+  if (!ctxMenu) return;
+  const m = ctxMenu;
+  ctxMenu = null;
+  m.el.remove();
+  m.target?.classList.remove('ctx-on');
+}
+function showMenu(e, items, { title, target } = {}) {
+  e.preventDefault(); e.stopPropagation();
+  closeMenu(); closePop();
+  const list = [];
+  for (const it of items) {
+    if (!it) continue;
+    if (it === '-') { if (list.length && list[list.length - 1] !== '-') list.push('-'); continue; }
+    list.push(it);
+  }
+  while (list[list.length - 1] === '-') list.pop();
+  if (!list.length) return;
+  const menu = h('div', { class: 'ctx', role: 'menu' },
+    title ? h('div', { class: 'ctx-title', text: title }) : null,
+    list.map((it) => it === '-' ? h('div', { class: 'ctx-sep', role: 'separator' })
+      : h('button', { type: 'button', role: 'menuitem', class: 'ctx-i' + (it.danger ? ' danger' : ''), disabled: !!it.disabled, title: it.hint || '',
+        onclick: () => { closeMenu(); it.run(); } }, it.icon ? icon(it.icon) : h('span', { class: 'ic' }), h('span', { text: it.label }))));
+  document.body.append(menu);
+  // Keyboard-opened menus (context-menu key) have no pointer position: use the element instead.
+  let x = e.clientX, y = e.clientY;
+  if (!x && !y && (target || e.target)?.getBoundingClientRect) { const r = (target || e.target).getBoundingClientRect(); x = r.left + 12; y = r.top + 12; }
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = Math.max(6, Math.min(x, innerWidth - mw - 6)) + 'px';
+  menu.style.top = Math.max(6, y + mh > innerHeight - 6 ? y - mh : y) + 'px';
+  target?.classList.add('ctx-on');
+  ctxMenu = { el: menu, target };
+  menu.addEventListener('keydown', (k) => {
+    const btns = [...menu.querySelectorAll('.ctx-i:not(:disabled)')];
+    const i = btns.indexOf(document.activeElement);
+    if (k.key === 'ArrowDown' || k.key === 'ArrowUp') {
+      k.preventDefault();
+      btns[(i + (k.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length]?.focus();
+    } else if (k.key === 'Escape' || k.key === 'Tab') { k.preventDefault(); k.stopPropagation(); closeMenu(); }
+  });
+  if (!e.clientX && !e.clientY) menu.querySelector('.ctx-i:not(:disabled)')?.focus();
+}
+document.addEventListener('pointerdown', (e) => { if (ctxMenu && !ctxMenu.el.contains(e.target)) closeMenu(); }, true);
+window.addEventListener('blur', closeMenu);
+window.addEventListener('resize', closeMenu);
+document.addEventListener('scroll', closeMenu, true);
+// The browser's own menu only where it is useful: text fields, links and selected text.
+document.addEventListener('contextmenu', (e) => {
+  if (e.defaultPrevented) return;
+  if (e.target.closest?.('input, textarea, select, [contenteditable], .desc a')) return;
+  if (String(getSelection() || '').trim()) return;
+  e.preventDefault();
+});
+
+async function copyText(text, msg = 'Copied.') {
+  try { await navigator.clipboard.writeText(text); toast('success', msg); }
+  catch { toast('error', 'Could not copy to the clipboard.'); }
+}
+function openExternal(url) { if (safeUrl(url)) window.open(url, '_blank', 'noopener,noreferrer'); }
+
+/* reusable bits */
+function bar(done, total, cls) {
+  const i = h('i');
+  const b = h('div', { class: 'bar' + (cls ? ' ' + cls : '') }, i);
+  setBar(b, done, total);
+  return b;
+}
+function setBar(b, done, total) {
+  if (!total) { b.classList.add('indet'); b.firstChild.style.width = ''; }
+  else { b.classList.remove('indet'); b.firstChild.style.width = pct(done, total) + '%'; }
+}
+function placeholder() { return h('div', { class: 'ph' }, icon('image')); }
+function thumbImg(url, cls = 'mini-th') {
+  const src = imgSrc(url);
+  if (!src) return h('div', { class: cls + ' ph' }, icon('image'));
+  const img = h('img', { class: cls, src, alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' });
+  img.addEventListener('error', () => img.replaceWith(h('div', { class: cls + ' ph' }, icon('image'))), { once: true });
+  return img;
+}
+function chipEditor({ values, onChange, placeholder, tagMode }) {
+  let list = [...values];
+  const wrap = h('div', { class: 'chips' });
+  const input = h('input', { type: 'text', class: 'chip-in', placeholder, autocomplete: 'off', spellcheck: 'false' });
+  function commit() {
+    const v = input.value.trim().replace(/,$/, '').trim();
+    input.value = '';
+    if (v && !list.includes(v)) { list.push(v); draw(); onChange([...list]); }
+  }
+  function draw() {
+    fill(wrap, ...list.map((v, i) => h('span', { class: 'chip' }, h('span', { text: v }),
+      h('button', { type: 'button', class: 'chip-x', 'aria-label': 'Remove ' + v, onclick: () => { list.splice(i, 1); draw(); onChange([...list]); } }, icon('x')))), input);
+  }
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); commit(); }
+    else if (e.key === 'Backspace' && !input.value && list.length) { list.pop(); draw(); onChange([...list]); input.focus(); }
+    if (e.key !== 'Escape') e.stopPropagation();
+  });
+  input.addEventListener('blur', commit);
+  wrap.addEventListener('click', () => input.focus());
+  draw();
+  return wrap;
+}
+
+/* ============================================================ top bar */
+const el = {
+  top: $('#top'), q: $('#q'), qClear: $('#qClear'), qHelpBtn: $('#qHelpBtn'), qHelp: $('#qHelp'),
+  searchIc: $('#searchIc'), conn: $('#conn'),
+  syncBtn: $('#syncBtn'), syncMenuBtn: $('#syncMenuBtn'), syncMenu: $('#syncMenu'), syncStrip: $('#syncStrip'),
+  dlBtn: $('#dlBtn'), setBtn: $('#setBtn'), banner: $('#banner'), addBtn: $('#addBtn'),
+  filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
+  filters: $('#filters'), empty: $('#empty'), grid: $('#grid'),
+};
+document.documentElement.style.setProperty('--card-size', prefs.size + 'px');
+document.body.classList.toggle('adult-blur', prefs.adult === 'blur');
+new ResizeObserver(() => document.documentElement.style.setProperty('--head-h', el.top.offsetHeight + 'px')).observe(el.top);
+
+el.searchIc.append(icon('search'));
+el.qClear.append(icon('x'));
+el.qHelpBtn.append(icon('help'));
+el.q.value = S.q;
+el.qClear.hidden = !S.q;
+
+function setUrl(changes, mode) {
+  const p = new URLSearchParams(location.search);
+  if ('q' in changes) { changes.q ? p.set('q', changes.q) : p.delete('q'); }
+  if ('id' in changes) { changes.id ? p.set('id', changes.id) : p.delete('id'); }
+  const s = p.toString();
+  const url = location.pathname + (s ? '?' + s : '') + location.hash;
+  if (mode === 'push') history.pushState({ bmModal: 1 }, '', url);
+  else history.replaceState(mode === 'clear' ? null : history.state, '', url);
+}
+
+function runSearch() {
+  const v = el.q.value.trim();
+  if (v === S.q) return;
+  S.q = v;
+  setUrl({ q: v }, 'replace');
+  loadItems();
+}
+const runSearchDebounced = debounce(runSearch, 250);
+el.q.addEventListener('input', () => { el.qClear.hidden = !el.q.value; runSearchDebounced(); });
+el.q.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { runSearch(); el.q.blur(); }
+  else if (e.key === 'Escape') { if (el.q.value) { setQuery(''); } else el.q.blur(); e.stopPropagation(); }
+});
+el.qClear.addEventListener('click', () => { setQuery(''); el.q.focus(); });
+function setQuery(v) {
+  el.q.value = v; el.qClear.hidden = !v;
+  S.q = v.trim();
+  setUrl({ q: S.q }, 'replace');
+  loadItems();
+}
+
+// Search help popover
+{
+  const ops = [
+    ['shop:<text>', 'Items from a shop (alias author:)', 'shop:'],
+    ['tag:<text>', 'Items with a tag', 'tag:'],
+    ['rel:<id>', 'An item plus its related items', 'rel:'],
+    ['id:<id>', 'A specific item id', 'id:'],
+    ['is:avatar', 'Avatars only', 'is:avatar'],
+    ['is:asset', 'Assets only', 'is:asset'],
+    ['is:adult', 'Adult items', 'is:adult'],
+    ['is:fav', 'Favorites', 'is:fav'],
+    ['is:update', 'Items with an update', 'is:update'],
+    ['is:delisted', 'No longer on Booth', 'is:delisted'],
+    ['is:missing', 'Not fully downloaded', 'is:missing'],
+    ['is:downloaded', 'Fully downloaded', 'is:downloaded'],
+    ['is:gift', 'Received as a gift', 'is:gift'],
+    ['is:free', 'Free downloads', 'is:free'],
+    ['is:manual', 'Added by link', 'is:manual'],
+    ['is:custom', 'Custom (non-Booth) items', 'is:custom'],
+  ];
+  el.qHelp.append(
+    h('div', { class: 'lbl', text: 'Search operators' }),
+    h('p', { class: 'muted small', text: 'Free text searches names, translations, shops, tags, descriptions and aliases. Click an operator to insert it.' }),
+    h('div', { class: 'ops' }, ops.map(([code, desc, ins]) =>
+      h('button', {
+        type: 'button', class: 'op', onclick: () => {
+          const v = el.q.value;
+          el.q.value = (v && !v.endsWith(' ') ? v + ' ' : v) + ins;
+          el.qClear.hidden = false; closePop(); el.q.focus();
+        },
+      }, h('code', { text: code }), h('span', { text: desc })))),
+    h('p', { class: 'muted small' }, 'Quote values with spaces: ', h('code', { text: 'shop:"foo bar"' }),
+      '. Prefix a term with ', h('code', { text: '-' }), ' to exclude it.'));
+  el.qHelpBtn.addEventListener('click', () => togglePop(el.qHelp, el.qHelpBtn));
+}
+
+/* ---------- sync + downloads + settings buttons ---------- */
+el.syncBtn.append(icon('sync'), h('span', { class: 'lbl-t', text: 'Sync' }), h('span', { class: 'sync-pct' }));
+el.syncMenuBtn.append(icon('chevD'));
+el.syncMenu.append(
+  h('button', { type: 'button', class: 'pop-item', onclick: () => { closePop(); startSync(true); } },
+    h('b', { text: 'Full sync' }), h('span', { class: 'muted small', text: 'Refetch metadata for every item' })));
+el.syncMenuBtn.addEventListener('click', () => togglePop(el.syncMenu, el.syncMenuBtn));
+el.dlBtn.append(icon('download'), h('span', { class: 'lbl-t', text: 'Downloads' }), h('span', { class: 'badge', hidden: true }));
+el.setBtn.append(icon('settings'), h('span', { class: 'lbl-t', text: 'Settings' }));
+el.addBtn.append(icon('plus'), h('span', { class: 'lbl-t', text: 'Add item' }));
+el.addBtn.title = 'Add a Booth item by its link (e.g. a free download)';
+el.filtBtn.append(icon('filter'), h('span', { class: 'lbl-t', text: 'Filters' }), h('span', { class: 'badge', hidden: true }));
+el.conn.append(h('span', { class: 'dot' }), h('span', { class: 'lbl-t', text: 'Disconnected' }));
+el.conn.title = 'Lost connection to BoothManager. Reconnecting...';
+
+async function startSync(full) {
+  const s = S.status;
+  if (s && !s.has_cookie) { openSettings('account'); return; }
+  try {
+    const r = await post('/api/sync', full ? { full: true } : {});
+    if (r && r.started === false) toast('info', 'A sync is already running.');
+  } catch { /* toasted */ }
+}
+el.syncBtn.addEventListener('click', async () => {
+  if (S.status?.sync?.running) { try { await post('/api/sync/cancel'); } catch { /* toasted */ } }
+  else startSync(false);
+});
+el.dlBtn.addEventListener('click', () => toggleDownloads());
+el.setBtn.addEventListener('click', () => openSettings());
+el.addBtn.addEventListener('click', () => openAddItem());
+
+/* ---------- add an item by link ---------- */
+function openAddItem() {
+  const ov = makeOverlay('confirm-ov');
+  const layer = { lock: true, close: () => finish() };
+  let busy = false;
+  function finish() { if (busy) return; removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
+  const input = h('input', { type: 'text', class: 'in', placeholder: 'https://booth.pm/en/items/1234567', 'aria-label': 'Booth item link', autocomplete: 'off', spellcheck: 'false' });
+  const msg = h('div', { class: 'form-msg' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: () => submit() }, icon('plus'), h('span', { text: 'Add' }));
+  const cancel = h('button', { class: 'btn', type: 'button', onclick: () => finish(), text: 'Cancel' });
+  const say = (text, err) => { msg.className = 'form-msg' + (err ? ' err' : ''); msg.textContent = text; };
+  async function submit() {
+    const v = input.value.trim();
+    if (!v) { input.focus(); return; }
+    if (!/^\d+$/.test(v) && !BOOTH_ITEM_RE.test(v)) { say('That is not a Booth item link.', true); input.focus(); return; }
+    busy = true; go.disabled = input.disabled = cancel.disabled = true;
+    say('Fetching the item from Booth...');
+    try {
+      const r = await post('/api/items/add', { url: v }, { quiet: true });
+      busy = false; finish();
+      if (r.existing) toast('info', 'That item is already in your library.');
+      else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
+      openItem(r.id);
+    } catch (e) {
+      busy = false; go.disabled = input.disabled = cancel.disabled = false;
+      say(e.message, true); input.focus();
+    }
+  }
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  const custom = () => { if (busy) return; finish(); openCustomWizard(); };
+  ov.append(h('div', { class: 'dialog confirm add-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add an item' },
+    h('h3', { text: 'Add an item' }),
+    h('div', { class: 'seg add-mode', role: 'tablist' },
+      h('button', { type: 'button', class: 'seg-b on', role: 'tab', 'aria-selected': 'true' }, icon('link'), h('span', { text: 'Booth link' })),
+      h('button', { type: 'button', class: 'seg-b', role: 'tab', 'aria-selected': 'false', onclick: custom }, icon('edit'), h('span', { text: 'Custom item' }))),
+    h('p', { text: 'Paste a link to any Booth item. Handy for free items, which do not show up in your purchase library. BoothManager fetches the details and images, and downloads the files when your account is connected.' }),
+    input, msg,
+    h('p', { class: 'muted small', text: 'Not from Booth? Choose Custom item to add something with your own name, images and files.' }),
+    h('div', { class: 'row end' }, cancel, go)));
+  backdropClose(ov, () => finish());
+  pushLayer(layer); showOv(ov);
+  setTimeout(() => input.focus(), 30);
+}
+
+/* ---------- custom items: create / edit wizard ---------- */
+const IMG_EXT = /\.(jpe?g|png|webp|gif)$/i;
+// Sends one file to a custom item with upload progress (fetch has none). Resolves with the server's answer.
+function uploadToItem(id, kind, file, index, onProgress) {
+  const xhr = new XMLHttpRequest();
+  const p = new Promise((resolve, reject) => {
+    const qs = new URLSearchParams({ kind, name: file.name });
+    if (index != null) qs.set('index', String(index));
+    xhr.open('POST', `/api/items/${ipath(id)}/upload?${qs}`);
+    xhr.setRequestHeader('X-BM', '1');
+    xhr.upload.onprogress = (e) => onProgress?.(e.loaded);
+    xhr.onload = () => {
+      let r = null;
+      try { r = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(r);
+      else reject(new Error(r?.error || `Upload of ${file.name} failed (${xhr.status}).`));
+    };
+    xhr.onerror = () => reject(new Error(`Upload of ${file.name} failed.`));
+    xhr.onabort = () => reject(Object.assign(new Error('Cancelled.'), { cancelled: true }));
+    xhr.send(file);
+  });
+  p.abort = () => xhr.abort();
+  return p;
+}
+// Drop zone + hidden file input. onFiles gets an array of File.
+function dropZone({ accept, label, hint, onFiles }) {
+  const input = h('input', { type: 'file', multiple: true, accept: accept || '', hidden: true });
+  input.addEventListener('change', () => { onFiles([...input.files]); input.value = ''; });
+  const zone = h('div', { class: 'drop', tabindex: '0', role: 'button', 'aria-label': label },
+    icon('plus'), h('b', { text: label }), h('span', { class: 'muted small', text: hint }), input);
+  zone.addEventListener('click', () => input.click());
+  zone.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => { e.preventDefault(); zone.classList.remove('over'); onFiles([...(e.dataTransfer?.files || [])]); });
+  return zone;
+}
+const mediaName = (url) => { try { return decodeURIComponent(String(url).split('?')[0].split('/').pop()); } catch { return ''; } };
+
+// Create (no argument) or edit (an item detail or id) a custom item.
+async function openCustomWizard(edit = null) {
+  if (edit && typeof edit !== 'object') edit = await api('/api/items/' + ipath(edit)).catch(() => null);
+  if (edit && edit.source !== 'custom') { toast('error', 'Only custom items can be edited.'); return; }
+  const isEdit = !!edit;
+  const f = {
+    name: edit?.name || '', author: edit?.shop_name || '', description: edit?.description || '', tags: [...(edit?.tags || [])],
+    is_avatar: !!edit?.is_avatar, is_adult: !!edit?.is_adult, url: edit?.url || '', price: edit?.price || '',
+  };
+  // Images: existing ones ({name, src}) and new ones ({file, src: blob url}). Files: existing ({name, size}) and new ({file}).
+  const imgs = (edit?.images || []).filter((u) => String(u).startsWith('/media/')).map((u) => ({ name: mediaName(u), src: u }));
+  const files = (edit?.local_files || []).map((x) => ({ name: x.path || x.name, size: x.size }));
+  const removed = { images: [], files: [] };
+  let createdId = null; // set once the item exists, so a retry after a failed upload updates it instead
+  const blobs = [];
+
+  const ov = makeOverlay('confirm-ov');
+  let busy = false;
+  let current = null; // running upload (abortable)
+  let cancelled = false;
+  const layer = { lock: true, close: () => close() };
+  function close(force) {
+    if (busy && !force) return;
+    removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260);
+    blobs.forEach((u) => URL.revokeObjectURL(u));
+  }
+  const steps = ['Details', 'Images', 'Files', isEdit ? 'Save' : 'Review'];
+  let step = 0;
+  const stepper = h('ol', { class: 'wiz-steps' });
+  const body = h('div', { class: 'wiz-body' });
+  const msg = h('div', { class: 'form-msg' });
+  const back = h('button', { class: 'btn', type: 'button', onclick: () => go(step - 1) }, h('span', { text: 'Back' }));
+  const next = h('button', { class: 'btn primary', type: 'button', onclick: () => (step < steps.length - 1 ? go(step + 1) : submit()) });
+  const cancel = h('button', { class: 'btn ghost', type: 'button', onclick: () => {
+    if (busy) { cancelled = true; current?.abort?.(); } else close();
+  }, text: 'Cancel' });
+  const say = (text, err) => { msg.className = 'form-msg' + (err ? ' err' : ''); msg.textContent = text || ''; };
+
+  // ---- step 1: details
+  const nameIn = h('input', { type: 'text', class: 'in', value: f.name, maxlength: 300, placeholder: 'e.g. Winter Coat for Manuka', 'aria-label': 'Name' });
+  nameIn.addEventListener('input', () => { f.name = nameIn.value; say(''); });
+  const authorIn = h('input', { type: 'text', class: 'in', value: f.author, maxlength: 200, placeholder: 'Shop or creator', 'aria-label': 'Creator' });
+  authorIn.addEventListener('input', () => { f.author = authorIn.value; });
+  const urlIn = h('input', { type: 'url', class: 'in', value: f.url, placeholder: 'https://...', 'aria-label': 'Link', spellcheck: 'false' });
+  urlIn.addEventListener('input', () => { f.url = urlIn.value; say(''); });
+  const priceIn = h('input', { type: 'text', class: 'in narrow', value: f.price, maxlength: 40, placeholder: 'e.g. 1500 JPY', 'aria-label': 'Price' });
+  priceIn.addEventListener('input', () => { f.price = priceIn.value; });
+  const descIn = h('textarea', { class: 'in', rows: 5, placeholder: 'Optional. Notes, setup instructions, what is included...', 'aria-label': 'Description' });
+  descIn.value = f.description;
+  descIn.addEventListener('input', () => { f.description = descIn.value; });
+  const typeSeg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Type' });
+  const drawType = () => fill(typeSeg, ...[[false, 'Asset'], [true, 'Avatar']].map(([v, l]) =>
+    h('button', { type: 'button', class: 'seg-b' + (f.is_avatar === v ? ' on' : ''), role: 'radio', 'aria-checked': String(f.is_avatar === v), onclick: () => { f.is_avatar = v; drawType(); } }, h('span', { text: l }))));
+  drawType();
+  const tagsEd = chipEditor({ values: f.tags, placeholder: 'Add a tag, press Enter', onChange: (l) => { f.tags = l; } });
+  const detailsPane = h('div', { class: 'wiz-form' },
+    h('label', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Name' }), nameIn),
+    h('div', { class: 'wiz-row' },
+      h('label', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Creator' }), authorIn),
+      h('div', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Type' }), typeSeg)),
+    h('div', { class: 'wiz-row' },
+      h('label', { class: 'wiz-f grow' }, h('span', { class: 'lbl', text: 'Link (store page, optional)' }), urlIn),
+      h('label', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Price' }), priceIn)),
+    h('div', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Tags' }), tagsEd),
+    h('label', { class: 'wiz-f' }, h('span', { class: 'lbl', text: 'Description' }), descIn),
+    h('div', { class: 'wiz-f' }, field('Adult content (18+)', 'Flags the item for the adult filter.', switchEl(f.is_adult, (v) => { f.is_adult = v; }, 'Adult content'))));
+
+  // ---- step 2: images
+  const imgGrid = h('div', { class: 'wiz-imgs' });
+  const addImages = (list) => {
+    const ok = list.filter((x) => IMG_EXT.test(x.name));
+    if (ok.length < list.length) toast('warn', 'Only JPG, PNG, WebP and GIF images can be added.');
+    for (const file of ok) { const src = URL.createObjectURL(file); blobs.push(src); imgs.push({ file, src, name: file.name }); }
+    drawImgs();
+  };
+  function drawImgs() {
+    fill(imgGrid, ...imgs.map((im, i) => h('div', { class: 'wiz-img' + (i === 0 ? ' cover' : '') },
+      h('img', { src: im.src, alt: '', draggable: 'false' }),
+      i === 0 ? h('span', { class: 'wiz-cover', text: 'Cover' }) : null,
+      h('div', { class: 'wiz-img-a' },
+        // New images can be reordered (they are named by position). Existing ones keep their file names.
+        !isEdit && i > 0 ? h('button', { type: 'button', class: 'icon-btn', title: 'Make cover', 'aria-label': 'Make cover', onclick: () => { imgs.unshift(...imgs.splice(i, 1)); drawImgs(); } }, icon('star')) : null,
+        h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove image', onclick: () => { const [x] = imgs.splice(i, 1); if (!x.file) removed.images.push(x.name); drawImgs(); } }, icon('x'))))));
+  }
+  drawImgs();
+  const imagesPane = h('div', {},
+    h('p', { class: 'muted small', text: isEdit ? 'Remove images or add new ones. New images are added after the existing ones.' : 'The first image is the cover shown in the grid. Images are optional.' }),
+    dropZone({ accept: 'image/png,image/jpeg,image/webp,image/gif', label: 'Add images', hint: 'Click to choose, or drop images here', onFiles: addImages }),
+    imgGrid);
+
+  // ---- step 3: files
+  const fileList = h('ul', { class: 'wiz-files' });
+  const addFiles = (list) => {
+    for (const file of list) {
+      if (files.some((x) => (x.file?.name || x.name) === file.name)) { toast('info', `${file.name} is already in the list.`); continue; }
+      files.push({ file, name: file.name, size: file.size });
+    }
+    drawFiles();
+  };
+  const totalNew = () => files.filter((x) => x.file).reduce((a, x) => a + x.size, 0);
+  function drawFiles() {
+    fill(fileList, ...(files.length ? files.map((x, i) => h('li', {},
+      icon('folder'), h('span', { class: 'wf-name', text: x.name, title: x.name }),
+      h('span', { class: 'muted small', text: fmtBytes(x.size) + (x.file && isEdit ? ' · new' : '') }),
+      h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove ' + x.name, onclick: () => { const [y] = files.splice(i, 1); if (!y.file) removed.files.push(y.name); drawFiles(); } }, icon('x'))))
+      : [h('li', { class: 'muted small empty', text: 'No files yet.' })]));
+  }
+  drawFiles();
+  const filesPane = h('div', {},
+    h('p', { class: 'muted small', text: 'The files that belong to this item, like .unitypackage or .zip. They are copied into the item\'s folder in Assets, and the originals stay where they are.' }),
+    dropZone({ label: 'Add files', hint: 'Click to choose, or drop files here', onFiles: addFiles }),
+    fileList);
+
+  // ---- step 4: review / progress
+  const reviewPane = h('div', { class: 'wiz-review' });
+  const progBar = bar(0, 0);
+  const progText = h('div', { class: 'muted small' });
+  function drawReview() {
+    const row = (k, v) => h('div', { class: 'wr' }, h('span', { class: 'muted', text: k }), h('span', { text: v || '-' }));
+    const newImgs = imgs.filter((x) => x.file).length;
+    const newFiles = files.filter((x) => x.file);
+    fill(reviewPane,
+      h('div', { class: 'wiz-sum' },
+        imgs[0] ? h('img', { src: imgs[0].src, alt: '' }) : h('div', { class: 'ph' }, icon('image')),
+        h('div', { class: 'wiz-sum-t' },
+          h('b', { text: f.name.trim() || '(no name)' }),
+          row('Creator', f.author.trim()), row('Type', f.is_avatar ? 'Avatar' : 'Asset'),
+          row('Tags', f.tags.join(', ')), row('Link', f.url.trim()), f.is_adult ? row('Adult', 'Yes') : null)),
+      h('div', { class: 'wr' }, h('span', { class: 'muted', text: 'Images' }), h('span', { text: String(imgs.length) + (isEdit && (newImgs || removed.images.length) ? ` (${newImgs} new, ${removed.images.length} removed)` : '') })),
+      h('div', { class: 'wr' }, h('span', { class: 'muted', text: 'Files' }), h('span', { text: `${files.length}` + (newFiles.length ? `, ${fmtBytes(totalNew())} to copy` : '') + (isEdit && removed.files.length ? `, ${removed.files.length} removed` : '') })),
+      isEdit && (removed.images.length || removed.files.length) ? h('p', { class: 'muted small', text: 'Removed images and files go to the Recycle Bin.' }) : null,
+      h('div', { class: 'wiz-prog', hidden: !busy }, progBar, progText));
+  }
+
+  function validDetails() {
+    if (!f.name.trim()) { go(0, true); say('Give the item a name.', true); nameIn.focus(); return false; }
+    const u = f.url.trim();
+    if (u && !/^https?:\/\//i.test(u)) { go(0, true); say('The link has to start with https:// or http://', true); urlIn.focus(); return false; }
+    return true;
+  }
+  function go(i, skipCheck) {
+    if (i < 0 || i >= steps.length || busy) return;
+    if (!skipCheck && i > 0 && !validDetails()) return;
+    step = i;
+    say('');
+    fill(stepper, ...steps.map((s, k) => h('li', { class: (k === step ? 'on' : '') + (k < step ? ' done' : '') },
+      h('button', { type: 'button', disabled: busy, onclick: () => go(k), 'aria-current': k === step ? 'step' : null }, h('i', { text: String(k + 1) }), h('span', { text: s })))));
+    if (step === 3) drawReview();
+    fill(body, [detailsPane, imagesPane, filesPane, reviewPane][step]);
+    back.hidden = step === 0;
+    fill(next, step < steps.length - 1 ? h('span', { text: 'Next' }) : [icon(isEdit ? 'check' : 'plus'), h('span', { text: isEdit ? 'Save changes' : 'Create item' })]);
+    if (step === 0) setTimeout(() => nameIn.focus(), 30);
+  }
+
+  async function submit() {
+    if (!validDetails()) return;
+    busy = true; cancelled = false;
+    back.disabled = next.disabled = true; cancel.textContent = 'Stop';
+    drawReview();
+    const payload = { name: f.name.trim(), author: f.author.trim(), description: f.description.trim(), tags: f.tags,
+      is_avatar: f.is_avatar, is_adult: f.is_adult, url: f.url.trim(), price: f.price.trim() };
+    const newImgs = imgs.filter((x) => x.file);
+    const newFiles = files.filter((x) => x.file);
+    const total = newImgs.reduce((a, x) => a + x.file.size, 0) + totalNew();
+    let sent = 0;
+    const status = (t) => { progText.textContent = t; setBar(progBar, sent, total); };
+    let id = edit?.id || createdId;
+    try {
+      status(id ? 'Saving details...' : 'Creating the item...');
+      const r = id ? await post(`/api/custom/${ipath(id)}`, payload, { quiet: true }) : await post('/api/custom', payload, { quiet: true });
+      id = r.id;
+      if (!isEdit) createdId = id;
+      // New images are numbered after the highest imageN, removed ones included: reusing a removed
+      // image's name would show the old picture from the browser cache.
+      const num = (n) => +(/^image(\d+)\./i.exec(n)?.[1] || 0);
+      let idx = Math.max(0, ...imgs.filter((x) => !x.file).map((x) => num(x.name)), ...removed.images.map(num));
+      while (removed.images.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'image', name: removed.images[0] }, { quiet: true }); removed.images.shift(); }
+      while (removed.files.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'file', name: removed.files[0] }, { quiet: true }); removed.files.shift(); }
+      const jobs = [...newImgs.map((x) => ['image', x, ++idx]), ...newFiles.map((x) => ['file', x, null])];
+      for (const [kind, entry, index] of jobs) {
+        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
+        const base = sent;
+        const file = entry.file;
+        status(`Copying ${file.name} (${fmtBytes(file.size)})...`);
+        current = uploadToItem(id, kind, file, index, (n) => { sent = base + n; setBar(progBar, sent, total); });
+        const up = await current;
+        // Arrived: from now on it counts as an existing image/file (a retry won't send it again).
+        delete entry.file;
+        entry.name = up?.name || entry.name;
+        sent = base + file.size;
+      }
+      current = null;
+      status('Finishing...');
+      await post(`/api/items/${ipath(id)}/scan`, {}, { quiet: true });
+      busy = false; close(true);
+      toast('success', isEdit ? 'Changes saved.' : `Created "${payload.name}".`);
+      if (!isEdit && createdId && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) setDetail(d); }
+      else if (isEdit && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) { setDetail(d); patchCard(d); } }
+      else openItem(id);
+    } catch (e) {
+      current = null; busy = false;
+      back.disabled = next.disabled = false; cancel.textContent = 'Cancel';
+      if (id) post(`/api/items/${ipath(id)}/scan`, {}, { quiet: true }).catch(() => {});
+      const partial = createdId ? ' The item exists with everything copied so far. Press the button again to copy the rest.' : '';
+      say((e.cancelled ? 'Stopped.' : e.message || 'Something went wrong.') + partial, true);
+      if (createdId) { cancel.textContent = 'Close'; fill(next, icon('retry'), h('span', { text: 'Continue' })); }
+      drawReview();
+    }
+  }
+
+  ov.append(h('div', { class: 'dialog wiz', role: 'dialog', 'aria-modal': 'true', 'aria-label': isEdit ? 'Edit custom item' : 'New custom item' },
+    h('h3', { text: isEdit ? 'Edit custom item' : 'New custom item' }),
+    stepper, body, msg,
+    h('div', { class: 'row end' }, cancel, h('span', { class: 'grow' }), back, next)));
+  backdropClose(ov, () => close());
+  pushLayer(layer); showOv(ov);
+  go(0, true);
+}
+
+const PHASES = {
+  idle: 'Idle', login: 'Checking login', library: 'Reading library', gifts: 'Reading gifts', free: 'Reading free items',
+  metadata: 'Fetching details', images: 'Fetching images', scan: 'Scanning files',
+  relations: 'Linking items', downloads: 'Downloading', translate: 'Translating', import: 'Importing',
+};
+let dismissedSyncError = null;
+function renderSync() {
+  const s = S.status?.sync;
+  const running = !!s?.running;
+  el.syncBtn.classList.toggle('running', running);
+  el.syncBtn.querySelector('.lbl-t').textContent = running ? 'Cancel' : 'Sync';
+  el.syncBtn.querySelector('.sync-pct').textContent = running && s.total ? pct(s.done, s.total) + '%' : '';
+  el.syncBtn.title = running ? 'Cancel the running sync' : 'Sync your Booth library';
+  const showErr = !running && s?.last_error && s.last_error !== dismissedSyncError;
+  if (!running && !showErr) { el.syncStrip.hidden = true; fill(el.syncStrip); return; }
+  el.syncStrip.hidden = false;
+  el.syncStrip.classList.toggle('err', !!showErr);
+  if (running) {
+    let st = el.syncStrip._live;
+    if (!st) {
+      st = el.syncStrip._live = {
+        phase: h('b', { class: 'ss-phase' }), msg: h('span', { class: 'ss-msg' }), n: h('span', { class: 'ss-n' }),
+        bar: bar(0, 0),
+      };
+      fill(el.syncStrip, h('div', { class: 'ss-line' }, st.phase, st.msg, st.n), st.bar);
+    }
+    st.phase.textContent = PHASES[s.phase] || s.phase || 'Working';
+    st.msg.textContent = s.message || '';
+    st.n.textContent = s.total ? `${s.done.toLocaleString()} / ${s.total.toLocaleString()}` : '';
+    setBar(st.bar, s.done, s.total);
+  } else {
+    el.syncStrip._live = null;
+    fill(el.syncStrip, h('div', { class: 'ss-line' }, icon('alert'), h('b', { text: 'Last sync failed' }),
+      h('span', { class: 'ss-msg', text: s.last_error }),
+      h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => { dismissedSyncError = s.last_error; renderSync(); } }, icon('x'))));
+  }
+}
+
+function renderDlBadge() {
+  const d = S.status?.downloads;
+  const badge = el.dlBtn.querySelector('.badge');
+  if (!d) { badge.hidden = true; return; }
+  const busy = d.active + d.queued;
+  const n = busy || d.failed;
+  badge.hidden = !n;
+  badge.textContent = n > 99 ? '99+' : String(n);
+  badge.classList.toggle('red', d.failed > 0);
+  badge.classList.toggle('busy', busy > 0);
+  el.dlBtn.title = `${d.active} active, ${d.queued} queued, ${d.failed} failed` + (d.paused ? ' (paused)' : '');
+}
+
+function renderBanner() {
+  const s = S.status;
+  let dismissed = false;
+  try { dismissed = sessionStorage.getItem('bm.bannerDismissed') === '1'; } catch { /* ignore */ }
+  const show = s && (!s.has_cookie || s.logged_in === false) && !dismissed;
+  el.banner.hidden = !show;
+  if (!show) { fill(el.banner); return; }
+  const msg = !s.has_cookie
+    ? 'Connect your Booth account to start syncing your purchases.'
+    : 'Your Booth session is no longer valid. Paste a fresh session cookie to keep syncing.';
+  fill(el.banner, 
+    icon('alert'), h('span', { class: 'bn-msg' }, h('b', { text: !s.has_cookie ? 'Not connected. ' : 'Logged out. ' }), msg),
+    h('button', { class: 'btn primary sm', type: 'button', onclick: () => openSettings('account'), text: 'Open account settings' }),
+    h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => {
+      try { sessionStorage.setItem('bm.bannerDismissed', '1'); } catch { /* ignore */ }
+      renderBanner();
+    } }, icon('x')));
+}
+
+function setConnected(v) {
+  S.connected = v;
+  el.conn.hidden = v;
+  document.body.classList.toggle('offline', !v);
+}
+
+/* ============================================================ filter bar */
+function segmented(label, opts, key, onChange) {
+  const wrap = h('div', { class: 'seg', role: 'group', 'aria-label': label });
+  const btns = {};
+  for (const [v, l] of opts) {
+    btns[v] = h('button', { type: 'button', class: 'seg-b', onclick: () => { if (prefs[key] === v) return; prefs[key] = v; savePrefs(); sync(); onChange(v); } },
+      h('span', { text: l }), h('span', { class: 'cnt' }));
+    wrap.append(btns[v]);
+  }
+  function sync() { for (const [v, b] of Object.entries(btns)) { b.classList.toggle('on', v === prefs[key]); b.setAttribute('aria-pressed', String(v === prefs[key])); } }
+  sync();
+  wrap.btns = btns;
+  return wrap;
+}
+const apiAdult = (a) => (a === 'blur' ? 'show' : a);
+const segType = segmented('Type', [['all', 'All'], ['avatar', 'Avatars'], ['asset', 'Assets']], 'type', () => loadItems());
+const segStatus = segmented('Status', [['all', 'All'], ['downloaded', 'Downloaded'], ['not_downloaded', 'Not downloaded'],
+  ['updates', 'Updates'], ['favorites', 'Favorites'], ['delisted', 'Delisted'], ['custom', 'Custom']], 'status', () => loadItems());
+let prevAdult = prefs.adult;
+const segAdult = segmented('Adult content', [['show', 'Show'], ['blur', 'Blur'], ['hide', 'Hide'], ['only', 'Only']], 'adult', (v) => {
+  document.body.classList.toggle('adult-blur', v === 'blur');
+  if (apiAdult(prevAdult) !== apiAdult(v)) loadItems();
+  prevAdult = v;
+});
+const SORTS = [['library', 'Purchase order'], ['added', 'Date added'], ['name', 'Name'], ['published', 'Published'],
+  ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop']];
+const selSort = h('select', { class: 'sel', 'aria-label': 'Sort by', onchange: () => { prefs.sort = selSort.value; savePrefs(); loadItems(); } },
+  SORTS.map(([v, l]) => h('option', { value: v, text: l })));
+selSort.value = prefs.sort;
+const btnOrder = h('button', { type: 'button', class: 'icon-btn bordered', onclick: () => {
+  prefs.order = prefs.order === 'desc' ? 'asc' : 'desc'; savePrefs(); syncOrder(); loadItems();
+} }, icon('arrow'));
+function syncOrder() {
+  btnOrder.classList.toggle('asc', prefs.order === 'asc');
+  btnOrder.title = prefs.order === 'asc' ? 'Ascending' : 'Descending';
+  btnOrder.setAttribute('aria-label', btnOrder.title + ' (toggle)');
+}
+syncOrder();
+const sizeOut = h('span', { class: 'muted small tnum', text: prefs.size + 'px' });
+const sizeRange = h('input', { type: 'range', min: 160, max: 400, step: 10, value: prefs.size, 'aria-label': 'Card size',
+  oninput: () => {
+    prefs.size = +sizeRange.value; sizeOut.textContent = prefs.size + 'px';
+    document.documentElement.style.setProperty('--card-size', prefs.size + 'px');
+    savePrefs();
+  } });
+const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => {
+  prefs.english = !prefs.english; savePrefs(); tglEn.setAttribute('aria-checked', String(prefs.english));
+  refreshNames();
+} }, h('span', { class: 'knob' }), h('span', { class: 'sw-l', text: 'English titles' }));
+const countEl = h('div', { class: 'count', 'aria-live': 'polite' });
+const fgroup = (label, ...kids) => h('div', { class: 'fg' }, h('span', { class: 'lbl', text: label }), h('div', { class: 'fg-c' }, kids));
+el.filters.append(
+  fgroup('Type', segType), fgroup('Status', segStatus), fgroup('Adult', segAdult),
+  fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), h('div', { class: 'fg' }, tglEn), countEl);
+
+// Filters stay reachable after scrolling: once they leave the screen, a header button shows
+// them in a popover. A placeholder keeps the page from jumping while they are borrowed.
+const filtersHome = h('div', { class: 'filters-home' });
+el.filters.replaceWith(filtersHome);
+filtersHome.append(el.filters);
+const filtersOut = () => el.filters.parentNode === el.filtPop;
+el.filtBtn.addEventListener('click', () => {
+  if (filtersOut()) { closePop(); return; }
+  filtersHome.style.height = filtersHome.offsetHeight + 'px';
+  el.filtPop.append(el.filters);
+  togglePop(el.filtPop, el.filtBtn, () => { filtersHome.append(el.filters); filtersHome.style.height = ''; });
+});
+new IntersectionObserver(([e]) => {
+  const above = !e.isIntersecting && e.boundingClientRect.top < 100;
+  if (!above && filtersOut()) closePop();
+  el.filtBtn.hidden = !above;
+}, { rootMargin: '-90px 0px 0px 0px' }).observe(filtersHome);
+function updateFiltBadge() {
+  const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show');
+  const b = el.filtBtn.querySelector('.badge');
+  b.hidden = !n; b.textContent = String(n);
+  el.filtBtn.classList.toggle('on', !!n);
+}
+
+function updateFilterCounts() {
+  const c = S.status?.counts;
+  const set = (b, n) => { b.querySelector('.cnt').textContent = n ? ` (${n.toLocaleString()})` : ''; };
+  set(segStatus.btns.updates, c?.updates);
+  set(segStatus.btns.not_downloaded, c?.not_downloaded);
+  segStatus.btns.updates.classList.toggle('hot', !!c?.updates);
+}
+function updateCount() {
+  countEl.textContent = !S.loaded ? 'Loading...' : S.loadError ? '' : plural(S.total, 'item', 'items');
+}
+
+/* ============================================================ grid */
+const cells = [];
+let renderToken = 0;
+const io = new IntersectionObserver((entries) => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    const img = e.target;
+    io.unobserve(img);
+    img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+    img.addEventListener('error', () => img.replaceWith(placeholder()), { once: true });
+    img.src = img.dataset.src;
+  }
+}, { rootMargin: '600px 0px' });
+
+function badge(cls, kids, title) { return h('span', { class: 'bdg ' + cls, title }, kids); }
+function makeCell(it, idx) {
+  const thumb = h('div', { class: 'thumb' });
+  const src = imgSrc(it.thumb_url);
+  if (src) {
+    const img = h('img', { class: 'th', alt: '', decoding: 'async', draggable: 'false', dataset: { src } });
+    thumb.append(img); io.observe(img);
+  } else thumb.append(placeholder());
+  const tl = h('div', { class: 'bdgs tl' });
+  const tr = h('div', { class: 'bdgs tr' });
+  if (it.dl_state === 'complete') tl.append(badge('ok', icon('check'), 'Downloaded'));
+  else if (it.dl_state === 'partial') tl.append(badge('part', 'PARTIAL', 'Partially downloaded'));
+  else if (it.dl_state === 'downloading') tl.append(badge('busy', h('span', { class: 'spin' }), 'Downloading'));
+  if (it.has_update) tl.append(badge('upd', 'UPDATE', 'A new file is available'));
+  if (it.favorite) tr.append(badge('fav', icon('star'), 'Favorite'));
+  if (it.delisted) tr.append(badge('del', 'DELISTED', 'No longer available on Booth'));
+  if (it.is_adult) tr.append(badge('adult', '18+', 'Adult content'));
+  thumb.append(tl, tr);
+
+  const files = it.dl_state === 'no_files' || !it.file_count ? 'No files'
+    : (it.size_bytes > 0 ? fmtBytes(it.size_bytes) + ' · ' : '') + plural(it.file_count, 'file', 'files');
+  const name = itemName(it);
+  const card = h('article', { class: 'card', title: fullName(it) },
+    thumb,
+    h('div', { class: 'meta' },
+      h('div', { class: 'name', text: name }),
+      h('div', { class: 'shop', text: shopName(it) || ' ' }),
+      h('div', { class: 'stat', text: files })));
+  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
+  const ac = validAccent(it.accent);
+  if (ac) li.style.setProperty('--accent', ac);
+  return li;
+}
+function ensureGlow(cell) {
+  if (cell._glow) return;
+  cell._glow = true;
+  const it = S.items[+cell.dataset.idx];
+  const src = it && imgSrc(it.thumb_url);
+  if (src) cell.prepend(h('img', { class: 'glow', src, alt: '', draggable: 'false', 'aria-hidden': 'true' }));
+}
+function replaceCell(idx) {
+  const n = makeCell(S.items[idx], idx);
+  const old = cells[idx];
+  if (old) { if (old.classList.contains('sel')) n.classList.add('sel'); old.replaceWith(n); }
+  cells[idx] = n;
+}
+function refreshNames() {
+  S.items.forEach((it, i) => {
+    const c = cells[i]; if (!c) return;
+    const n = itemName(it);
+    c.querySelector('.name').textContent = n;
+    c.querySelector('.card').title = n;
+    c.querySelector('.shop').textContent = shopName(it) || ' ';
+  });
+  if (S.detail) renderHead();
+}
+
+function renderGrid() {
+  const token = ++renderToken;
+  const grid = el.grid;
+  const keepH = grid.offsetHeight;
+  io.disconnect();
+  cells.length = 0; selIdx = -1;
+  if (keepH) grid.style.minHeight = keepH + 'px';
+  fill(grid);
+  const items = S.items;
+  let i = 0;
+  const step = () => {
+    if (token !== renderToken) return;
+    const frag = document.createDocumentFragment();
+    const end = Math.min(i + (i === 0 ? 60 : 120), items.length);
+    for (; i < end; i++) { const c = makeCell(items[i], i); cells.push(c); frag.append(c); }
+    grid.append(frag);
+    if (i < items.length) requestAnimationFrame(step);
+    else grid.style.minHeight = '';
+  };
+  step();
+}
+const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
+  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'delisted', 'related_count', 'display_name'];
+// Left out of the JSON when empty, so a missing key means "none".
+const OPTIONAL_KEYS = ['short_name', 'short_name_ja'];
+function patchCard(d) {
+  const i = S.items.findIndex((x) => x.id === d.id);
+  if (i < 0) return;
+  for (const k of SUMMARY_KEYS) if (k in d) S.items[i][k] = d[k];
+  if ('name' in d) for (const k of OPTIONAL_KEYS) S.items[i][k] = d[k];
+  if (cells[i]) replaceCell(i);
+}
+
+let listCtl = null;
+async function loadItems({ silent = false } = {}) {
+  updateFiltBadge();
+  listCtl?.abort();
+  const ctl = (listCtl = new AbortController());
+  const p = new URLSearchParams();
+  if (S.q) p.set('q', S.q);
+  if (prefs.type !== 'all') p.set('type', prefs.type);
+  if (prefs.status !== 'all') p.set('status', prefs.status);
+  p.set('adult', apiAdult(prefs.adult));
+  p.set('sort', prefs.sort);
+  p.set('order', prefs.order);
+  let r;
+  try { r = await api('/api/items?' + p, { signal: ctl.signal, quiet: silent }); }
+  catch (e) {
+    if (e.name === 'AbortError') return;
+    S.loadError = e.message; S.loaded = true; S.items = []; S.total = 0;
+    renderGrid(); renderEmpty(); updateCount();
+    return;
+  }
+  const items = Array.isArray(r?.items) ? r.items : [];
+  const same = silent && S.loaded && items.length === S.items.length && items.every((x, i) => x.id === S.items[i].id);
+  S.loadError = null;
+  for (const x of items) S.ids.add(x.id);
+  if (same) {
+    items.forEach((x, i) => { if (JSON.stringify(x) !== JSON.stringify(S.items[i])) { S.items[i] = x; replaceCell(i); } });
+  } else {
+    S.items = items;
+    S.loaded = true;
+    renderGrid();
+  }
+  S.total = r?.total ?? items.length;
+  S.loaded = true;
+  renderEmpty(); updateCount();
+  if (!S.idsFull) collectAllIds();
+}
+// Knowing every library id lets descriptions link to in-app items.
+async function collectAllIds() {
+  S.idsFull = true;
+  try {
+    const r = await api('/api/items?adult=show', { quiet: true });
+    for (const x of r?.items || []) S.ids.add(x.id);
+  } catch { S.idsFull = false; }
+}
+const scheduleListReload = (() => { let t = null; return (ms = 800) => { if (t) return; t = setTimeout(() => { t = null; loadItems({ silent: true }); }, ms); }; })();
+
+function isFiltered() {
+  return !!S.q || prefs.type !== 'all' || prefs.status !== 'all' || prefs.adult === 'hide' || prefs.adult === 'only';
+}
+function renderEmpty() {
+  const box = el.empty;
+  if (!S.loaded || S.items.length) { box.hidden = true; fill(box); return; }
+  box.hidden = false;
+  if (S.loadError) {
+    fill(box, h('div', { class: 'card-msg' }, h('h2', { text: 'Could not load your library' }), h('p', { class: 'muted', text: S.loadError }),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => loadItems(), text: 'Try again' })));
+    return;
+  }
+  if (isFiltered()) {
+    fill(box, h('div', { class: 'card-msg' }, h('h2', { text: 'Nothing matches' }),
+      h('p', { class: 'muted', text: 'No items fit the current search and filters.' }),
+      h('button', { class: 'btn', type: 'button', text: 'Clear search and filters', onclick: () => {
+        Object.assign(prefs, { type: 'all', status: 'all', adult: 'show' }); savePrefs();
+        for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => b.classList.remove('on'));
+        segType.btns.all.classList.add('on'); segStatus.btns.all.classList.add('on'); segAdult.btns.show.classList.add('on');
+        prevAdult = 'show'; document.body.classList.remove('adult-blur');
+        setQuery('');
+      } })));
+    return;
+  }
+  const st = S.status;
+  const connected = st?.logged_in === true;
+  const running = !!st?.sync?.running;
+  fill(box, h('div', { class: 'card-msg onboard' },
+    h('img', { src: 'icon.svg', alt: '', width: 56, height: 56 }),
+    h('h2', { text: 'Welcome to BoothManager' }),
+    h('p', { class: 'muted', text: 'Your library is empty. Two quick steps and your Booth purchases show up here.' }),
+    h('ol', { class: 'steps' },
+      h('li', { class: connected ? 'done' : '' }, h('span', { class: 'n' }, connected ? icon('check') : '1'),
+        h('div', {}, h('b', { text: 'Connect your Booth account' }),
+          h('span', { class: 'muted small', text: connected ? 'Connected.' : 'Paste your session cookie in the settings.' }),
+          connected ? null : h('button', { class: 'btn primary sm', type: 'button', onclick: () => openSettings('account'), text: 'Open account settings' }))),
+      h('li', {}, h('span', { class: 'n', text: '2' }),
+        h('div', {}, h('b', { text: 'Press Sync' }),
+          h('span', { class: 'muted small', text: running ? 'Sync is running, items will appear shortly...' : 'BoothManager reads your purchases and gifts, then fetches details and images.' }),
+          h('button', { class: 'btn sm' + (connected ? ' primary' : ''), type: 'button', disabled: running, onclick: () => startSync(false), text: running ? 'Syncing...' : 'Sync now' }))))));
+}
+
+/* ---------- grid interaction ---------- */
+let selIdx = -1;
+el.grid.addEventListener('click', (e) => {
+  const c = e.target.closest('.cell');
+  if (!c) return;
+  const it = S.items[+c.dataset.idx];
+  // A click only remembers the position for the arrow keys; the visible highlight
+  // is for keyboard use, otherwise it stays stuck on the card after the item closes.
+  if (it) { selectCell(+c.dataset.idx, false, false); openItem(it.id); }
+});
+el.grid.addEventListener('mouseover', (e) => { const c = e.target.closest('.cell'); if (c) ensureGlow(c); });
+el.grid.addEventListener('contextmenu', (e) => {
+  const c = e.target.closest('.cell');
+  const it = c && S.items[+c.dataset.idx];
+  if (it) showMenu(e, itemMenu(it), { title: itemName(it), target: c });
+});
+
+/* ---------- item actions (grid cards, linked tiles, item header) ---------- */
+function searchFor(q) {
+  if (S.openId !== null) { searchFromModal(q); return; }
+  setQuery(q); window.scrollTo({ top: 0 });
+}
+function boothUrl(it) {
+  if (it.source === 'custom') return null;
+  return it.url || (it.booth_id ? `https://booth.pm/items/${it.booth_id}` : null);
+}
+function itemMenu(it, { open = true, extra = [] } = {}) {
+  const id = it.id;
+  const connected = S.status?.logged_in === true;
+  const url = boothUrl(it);
+  const canDl = it.file_count > 0 && (it.dl_state === 'none' || it.dl_state === 'partial');
+  return [
+    open && { label: 'Open', icon: 'open', run: () => openItem(id) },
+    canDl && { label: it.dl_state === 'partial' ? 'Download missing files' : 'Download files', icon: 'download', disabled: !connected,
+      hint: connected ? '' : 'Connect your Booth account in Settings first.', run: () => itemDownload(id) },
+    { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(id)}/open`).catch(() => {}) },
+    '-',
+    { label: it.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', run: () => toggleFavorite(it) },
+    it.has_update && { label: 'Dismiss update', icon: 'check', run: () => dismissUpdate(id) },
+    '-',
+    it.related_count > 0 && { label: 'Show linked items', icon: 'link', run: () => searchFor('rel:' + id) },
+    it.shop_name && { label: 'More from this shop', icon: 'shop', run: () => searchFor('shop:' + quoteVal(it.shop_name)) },
+    '-',
+    url && { label: 'Open on Booth', icon: 'external', run: () => openExternal(url) },
+    url && { label: 'Copy Booth link', icon: 'copy', run: () => copyText(url, 'Link copied.') },
+    { label: 'Rename...', icon: 'edit', run: () => renameDialog(it) },
+    { label: 'Copy name', icon: 'copy', run: () => copyText(itemName(it), 'Name copied.') },
+    fullName(it) !== itemName(it) && { label: 'Copy full title', icon: 'copy', run: () => copyText(fullName(it), 'Title copied.') },
+    it.booth_id && it.source !== 'custom' && { label: 'Refresh from Booth', icon: 'sync', run: () => refreshItem(id) },
+    it.source === 'custom' && { label: 'Edit item', icon: 'edit', run: () => openCustomWizard(it.id) },
+    ...extra,
+    (it.source === 'manual' || it.source === 'custom') && '-',
+    it.source === 'manual' && { label: 'Remove from library', icon: 'trash', danger: true, run: () => removeItem(it) },
+    it.source === 'custom' && { label: 'Delete item', icon: 'trash', danger: true, run: () => removeItem(it) },
+  ];
+}
+/* ---------- rename ---------- */
+// A user-given name replaces the title in the grid, the item view and downloads. It is searchable and
+// counts for linking, like an alias. Saving the automatic name (or nothing) goes back to automatic.
+async function saveName(it, value) {
+  const v = String(value || '').trim().replace(/\s+/g, ' ');
+  const name = !v || v === autoName(it) ? null : v;
+  if (name === (it.display_name || null)) return true;
+  try {
+    const r = await post('/api/items/' + ipath(it.id), { display_name: name });
+    it.display_name = r.display_name;
+    patchCard(r);
+    if (S.detail && S.detail.id === r.id) { S.detail.display_name = r.display_name; renderHead(); }
+    toast('success', name ? `Renamed to "${name}".` : 'Back to the automatic name.');
+    return true;
+  } catch { return false; }
+}
+function renameHint(it) {
+  return it.is_avatar
+    ? 'Shown instead of the Booth title. Assets that mention this name are linked to the avatar.'
+    : 'Shown instead of the Booth title. It also counts for linking this item to avatars.';
+}
+function renameDialog(it) {
+  const ov = makeOverlay('confirm-ov');
+  const layer = { lock: true, close: () => finish() };
+  function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
+  const input = h('input', { type: 'text', class: 'in', value: itemName(it), maxlength: 200, 'aria-label': 'Name', spellcheck: 'false', autocomplete: 'off' });
+  const save = async () => { save.btn.disabled = true; if (await saveName(it, input.value)) finish(); else save.btn.disabled = false; };
+  save.btn = h('button', { class: 'btn primary', type: 'button', onclick: save, text: 'Save' });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+  const auto = autoName(it);
+  ov.append(h('div', { class: 'dialog confirm rename', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Rename' },
+    h('h3', { text: 'Rename' }),
+    input,
+    h('p', { class: 'muted small', text: renameHint(it) }),
+    it.display_name ? h('p', { class: 'muted small' }, 'Automatic name: ', h('b', { text: auto })) : null,
+    h('div', { class: 'row end' },
+      it.display_name ? h('button', { class: 'btn', type: 'button', text: 'Use automatic name', onclick: async () => { if (await saveName(it, '')) finish(); } }) : null,
+      h('button', { class: 'btn', type: 'button', onclick: finish, text: 'Cancel' }), save.btn)));
+  backdropClose(ov, finish);
+  pushLayer(layer); showOv(ov);
+  setTimeout(() => { input.focus(); input.select(); }, 30);
+}
+// Click on the title in the item view: edit it in place. Enter or leaving the field saves, Escape cancels.
+function editTitleInline(h2) {
+  const d = S.detail;
+  if (!d || d._stub || h2.querySelector('input')) return;
+  const input = h('input', { type: 'text', class: 'in title-in', value: itemName(d), maxlength: 200, 'aria-label': 'Name', spellcheck: 'false', autocomplete: 'off' });
+  let done = false;
+  const end = async (keep) => {
+    if (done) return;
+    done = true;
+    if (keep) await saveName(d, input.value);
+    if (S.detail?.id === d.id) renderHead();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); end(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); end(false); }
+  });
+  input.addEventListener('blur', () => end(true));
+  h2.replaceWith(input);
+  input.focus(); input.select();
+}
+async function itemDownload(id) {
+  try { const r = await post(`/api/items/${ipath(id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); }
+  catch { /* toasted */ }
+  if (S.openId === String(id)) refreshOpen();
+}
+async function toggleFavorite(it) {
+  try {
+    const r = await post('/api/items/' + ipath(it.id), { favorite: !it.favorite });
+    it.favorite = r.favorite;
+    patchCard(r);
+    if (S.detail && S.detail.id === r.id) { S.detail.favorite = r.favorite; renderHead(); }
+    else if (S.detail) refreshOpen();
+  } catch { /* toasted */ }
+}
+async function dismissUpdate(id) {
+  try { const r = await post('/api/items/' + ipath(id), { dismiss_update: true }); patchCard(r); if (S.openId === r.id) setDetail(r); } catch { /* toasted */ }
+}
+async function refreshItem(id) {
+  try { await post(`/api/items/${ipath(id)}/refresh`); toast('info', 'Refreshing from Booth...'); } catch { /* toasted */ }
+}
+async function removeItem(it) {
+  const custom = it.source === 'custom';
+  const ok = custom
+    ? await confirmDialog('Delete this custom item?', `"${itemName(it)}" is removed from BoothManager. Its folder in Assets, with all its images and files, goes to the Recycle Bin, so you can still restore it from there.`, 'Delete', true)
+    : await confirmDialog('Remove from library?', `"${itemName(it)}" is removed from BoothManager and its folder in Assets (downloaded files and images) goes to the Recycle Bin. You can add it again by its link.`, 'Remove', true);
+  if (!ok) return;
+  try {
+    await post(`/api/items/${ipath(it.id)}/remove`);
+    if (S.openId === it.id) closeItem();
+    toast('success', custom ? 'Deleted. The folder is in the Recycle Bin.' : 'Removed.');
+  } catch { /* toasted */ }
+}
+el.grid.addEventListener('mousemove', () => { cells[selIdx]?.classList.remove('sel'); });
+function selectCell(i, scroll = true, mark = true) {
+  i = Math.max(0, Math.min(cells.length - 1, i));
+  if (!cells[i]) return;
+  cells[selIdx]?.classList.remove('sel');
+  selIdx = i;
+  const c = cells[i];
+  if (!mark) { c.focus({ preventScroll: true }); return; }
+  c.classList.add('sel');
+  ensureGlow(c);
+  if (scroll) c.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+  c.focus({ preventScroll: true });
+}
+function gridKey(e) {
+  if (!cells.length) return false;
+  const cols = Math.max(1, getComputedStyle(el.grid).gridTemplateColumns.split(' ').length);
+  let n = selIdx < 0 ? 0 : selIdx;
+  switch (e.key) {
+    case 'ArrowRight': n = selIdx < 0 ? 0 : n + 1; break;
+    case 'ArrowLeft': n = selIdx < 0 ? 0 : n - 1; break;
+    case 'ArrowDown': n = selIdx < 0 ? 0 : n + cols; break;
+    case 'ArrowUp': n = selIdx < 0 ? 0 : n - cols; break;
+    case 'Home': n = 0; break;
+    case 'End': n = cells.length - 1; break;
+    case 'Enter':
+      if (selIdx >= 0 && S.items[selIdx]) { openItem(S.items[selIdx].id); return true; }
+      return false;
+    default: return false;
+  }
+  selectCell(n);
+  return true;
+}
+
+/* ============================================================ carousel + fullscreen viewer */
+function openViewer(images, start, onClose) {
+  const ov = makeOverlay('viewer-ov');
+  let i = start;
+  const img = h('img', { alt: '', draggable: 'false' });
+  const counter = h('div', { class: 'v-count' });
+  const show = () => { img.src = images[i]; counter.textContent = images.length > 1 ? `${i + 1} / ${images.length}` : ''; };
+  const go = (d) => { i = (i + d + images.length) % images.length; show(); };
+  const layer = {
+    lock: true, close: finish,
+    key(e) { if (images.length < 2) return false; if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'ArrowRight') go(1); else return false; return true; },
+  };
+  function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); onClose?.(i); }
+  const nav = (cls, ic, d, label) => h('button', { class: 'v-btn ' + cls, type: 'button', 'aria-label': label, onclick: (e) => { e.stopPropagation(); go(d); } }, icon(ic));
+  ov.append(img, counter,
+    h('button', { class: 'v-close icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x')),
+    images.length > 1 ? [nav('prev', 'chevL', -1, 'Previous image'), nav('next', 'chevR', 1, 'Next image')] : null);
+  ov.addEventListener('click', (e) => { if (e.target === ov || e.target === img) finish(); });
+  ov.addEventListener('wheel', (e) => { e.preventDefault(); if (images.length > 1) go(e.deltaY > 0 || e.deltaX > 0 ? 1 : -1); }, { passive: false });
+  show(); pushLayer(layer); showOv(ov);
+}
+
+function makeCarousel() {
+  const root = h('div', { class: 'car' });
+  const bg = h('img', { class: 'car-bg', alt: '', draggable: 'false', 'aria-hidden': 'true' });
+  const track = h('div', { class: 'car-track' });
+  const prev = h('button', { class: 'car-btn prev', type: 'button', 'aria-label': 'Previous image', onclick: () => go(-1) }, icon('chevL'));
+  const next = h('button', { class: 'car-btn next', type: 'button', 'aria-label': 'Next image', onclick: () => go(1) }, icon('chevR'));
+  const dots = h('div', { class: 'car-dots' });
+  const empty = h('div', { class: 'car-empty' }, icon('image'), h('span', { text: 'No images' }));
+  root.append(bg, track, prev, next, dots, empty);
+  let imgs = [], idx = 0, drag = null, lastWheel = 0;
+
+  function set(list) {
+    // Keep showing the previous first image (e.g. the thumbnail) until the new one has loaded.
+    const prevSrc = track.children[idx]?.firstChild?.getAttribute('src');
+    imgs = (list || []).map(imgSrc).filter(Boolean);
+    idx = 0;
+    fill(track, ...imgs.map(() => h('div', { class: 'slide' }, h('img', { alt: '', draggable: 'false', decoding: 'async' }))));
+    if (prevSrc && track.firstChild) track.firstChild.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
+    render();
+  }
+  // Neighbouring slides are only visible while the track moves; at rest a sliver of the next
+  // image could show at the edge (e.g. while the dialog scales in).
+  let moveTimer = 0;
+  function moving() {
+    track.classList.add('moving');
+    clearTimeout(moveTimer);
+    moveTimer = setTimeout(() => track.classList.remove('moving'), 450);
+  }
+  function render() {
+    root.classList.toggle('none', !imgs.length);
+    root.classList.toggle('single', imgs.length < 2);
+    track.style.transition = '';
+    track.style.transform = `translate3d(${-idx * 100}%,0,0)`;
+    [...track.children].forEach((sl, i) => sl.classList.toggle('cur', i === idx));
+    for (let i = Math.max(0, idx - 1); i <= Math.min(imgs.length - 1, idx + 1); i++) {
+      const im = track.children[i].firstChild;
+      if (!im.getAttribute('src')) im.src = imgs[i];
+    }
+    if (imgs[idx]) bg.src = imgs[idx]; else bg.removeAttribute('src');
+    if (imgs.length <= 14) {
+      fill(dots, ...imgs.map((_, i) => h('button', { type: 'button', class: 'dot' + (i === idx ? ' on' : ''), 'aria-label': 'Image ' + (i + 1), onclick: () => goto(i) })));
+    } else fill(dots, h('span', { class: 'dot-n', text: `${idx + 1} / ${imgs.length}` }));
+  }
+  function goto(i) { if (!imgs.length) return; const n = ((i % imgs.length) + imgs.length) % imgs.length; if (n !== idx) moving(); idx = n; render(); }
+  function go(d) { goto(idx + d); }
+
+  root.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !imgs.length || e.target.closest('button')) return;
+    drag = { x: e.clientX, y: e.clientY, t: performance.now(), dx: 0, cap: false };
+  });
+  root.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    drag.dx = e.clientX - drag.x;
+    if (!drag.cap && Math.abs(drag.dx) > 6 && imgs.length > 1) { drag.cap = true; root.setPointerCapture(e.pointerId); moving(); }
+    if (drag.cap) moving();
+    if (drag.cap) {
+      track.style.transition = 'none';
+      track.style.transform = `translate3d(calc(${-idx * 100}% + ${drag.dx}px),0,0)`;
+    }
+  });
+  const end = (e, cancel) => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    if (d.cap) {
+      try { root.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      const v = d.dx / Math.max(1, performance.now() - d.t);
+      moving();
+      if (!cancel && (Math.abs(d.dx) > root.clientWidth * 0.18 || Math.abs(v) > 0.5)) go(d.dx < 0 ? 1 : -1);
+      else render();
+    } else if (!cancel && Math.abs(e.clientX - d.x) < 6 && Math.abs(e.clientY - d.y) < 6) {
+      openViewer(imgs, idx, (i) => goto(i));
+    }
+  };
+  root.addEventListener('pointerup', (e) => end(e, false));
+  root.addEventListener('pointercancel', (e) => end(e, true));
+  root.addEventListener('wheel', (e) => {
+    if (imgs.length < 2) return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - lastWheel < 320) return;
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (Math.abs(d) < 4) return;
+    lastWheel = now;
+    go(d > 0 ? 1 : -1);
+  }, { passive: false });
+
+  root.addEventListener('contextmenu', (e) => {
+    if (!imgs.length) return;
+    showMenu(e, [
+      { label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i)) },
+      { label: 'Open image', icon: 'external', run: () => window.open(imgs[idx], '_blank', 'noopener') },
+      imgs.length > 1 && '-',
+      imgs.length > 1 && { label: 'Next image', icon: 'chevR', run: () => go(1) },
+      imgs.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
+    ]);
+  });
+  return { el: root, set, go, goto, setAdult: (b) => root.classList.toggle('adult', !!b) };
+}
+
+/* ============================================================ item modal */
+const M = {};
+const STATE_L = { available: 'Not downloaded', queued: 'Queued', downloading: 'Downloading', done: 'Downloaded', failed: 'Failed', ignored: 'Ignored' };
+const quoteVal = (v) => (/[\s"]/.test(v) ? '"' + v.replace(/"/g, '') + '"' : v);
+const TABS = [['files', 'Files'], ['details', 'Details'], ['desc', 'Description']];
+
+function buildItemModal() {
+  if (M.ov) return;
+  M.ov = makeOverlay('item-ov');
+  M.car = makeCarousel();
+  M.head = h('div', { class: 'info-head' });
+  M.head.addEventListener('contextmenu', (e) => {
+    if (!S.detail || S.detail._stub || e.target.closest('a')) return;
+    showMenu(e, itemMenu(S.detail, { open: false }), { title: itemName(S.detail) });
+  });
+  M.tabBtns = {};
+  const tabs = h('div', { class: 'tabs', role: 'tablist' }, TABS.map(([k, l]) => (M.tabBtns[k] = h('button', {
+    type: 'button', role: 'tab', class: 'tab', onclick: () => setTab(k), dataset: { k } }, h('span', { text: l }), h('span', { class: 'tc' })))));
+  M.pFiles = h('div', { class: 'pane', role: 'tabpanel' });
+  M.pDetails = h('div', { class: 'pane', role: 'tabpanel' });
+  M.pDesc = h('div', { class: 'pane', role: 'tabpanel' });
+  M.body = h('div', { class: 'info-body' }, M.pFiles, M.pDetails, M.pDesc);
+  M.dialog = h('div', { class: 'dialog item-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Item details' },
+    h('div', { class: 'car-wrap' }, M.car.el),
+    h('div', { class: 'info' }, M.head, tabs, M.body),
+    h('button', { class: 'icon-btn close', type: 'button', 'aria-label': 'Close', onclick: closeItem }, icon('x')));
+  M.ov.append(M.dialog);
+  backdropClose(M.ov, closeItem);
+  M.layer = {
+    lock: true, close: closeItem,
+    key(e) { if (e.key === 'ArrowLeft') M.car.go(-1); else if (e.key === 'ArrowRight') M.car.go(1); else return false; return true; },
+  };
+  M.rows = new Map();
+}
+function setTab(k) {
+  prefs.tab = k; savePrefs();
+  for (const [kk, b] of Object.entries(M.tabBtns)) { b.classList.toggle('on', kk === k); b.setAttribute('aria-selected', String(kk === k)); }
+  M.pFiles.hidden = k !== 'files'; M.pDetails.hidden = k !== 'details'; M.pDesc.hidden = k !== 'desc';
+  M.body.scrollTop = 0;
+}
+
+function stubDetail(id) {
+  const s = S.items.find((x) => x.id === id);
+  return {
+    ...(s || { id, name: 'Loading...', is_adult: false, favorite: false, delisted: false, has_update: false }),
+    _stub: true, description: null, description_en: null, tags: [], images: s?.thumb_url ? [s.thumb_url] : [],
+    downloadables: [], local_files: [], avatars: [], assets: [], more_by_shop: [], features: {}, note: '', aliases: [],
+  };
+}
+
+async function openItem(id, { fromUrl = false } = {}) {
+  id = String(id);
+  buildItemModal();
+  const wasOpen = S.openId !== null;
+  S.openId = id;
+  if (!fromUrl) setUrl({ id }, wasOpen ? 'replace' : 'push');
+  if (!wasOpen) { pushLayer(M.layer); showOv(M.ov); }
+  S.detail = stubDetail(id);
+  M.imgKey = null;
+  M.dialog.classList.add('loading');
+  renderModal(true);
+  M.body.scrollTop = 0;
+  try {
+    const d = await api('/api/items/' + ipath(id));
+    if (S.openId !== id) return;
+    S.detail = d;
+    M.dialog.classList.remove('loading');
+    renderModal(true);
+    patchCard(d);
+  } catch {
+    if (S.openId === id) closeItem();
+  }
+}
+function closeItem() {
+  if (S.openId === null) return;
+  if (history.state && history.state.bmModal) history.back();
+  else { hideItem(); setUrl({ id: '' }, 'clear'); }
+}
+function hideItem() {
+  if (S.openId === null) return;
+  S.openId = null; S.detail = null;
+  removeLayer(M.layer); hideOv(M.ov);
+}
+
+const refreshOpen = debounce(async () => {
+  const id = S.openId;
+  if (id === null) return;
+  try {
+    const d = await api('/api/items/' + ipath(id), { quiet: true });
+    if (S.openId !== id) return;
+    S.detail = d; renderModal(false); patchCard(d);
+  } catch { /* ignore transient */ }
+}, 250);
+
+function setDetail(d, rerender = true) {
+  S.detail = d;
+  if (rerender) renderModal(true);
+  patchCard(d);
+}
+
+function renderModal(full) {
+  const d = S.detail;
+  if (!d || !M.ov) return;
+  renderHead();
+  const key = d.id + '|' + (d.images || []).join('|');
+  if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images); }
+  M.car.setAdult(d.is_adult);
+  renderFiles();
+  const editing = M.pDetails.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+  if (full || !editing) renderDetails();
+  renderDesc();
+  { const n = (d.downloadables?.length || 0) + (d.local_files?.length || 0); M.tabBtns.files.querySelector('.tc').textContent = n ? String(n) : ''; }
+  setTab(prefs.tab in M.tabBtns ? prefs.tab : 'files');
+  if (!full) { /* keep scroll positions on live updates */ }
+}
+
+function renderHead() {
+  const d = S.detail;
+  if (!d || !M.head) return;
+  const main = itemName(d);
+  // Under a short avatar name: the full title, then the title in the other language.
+  const otherLang = prefs.english ? d.name : (d.name_en ? cleanTitle(d.name_en) : null);
+  const subs = [...new Set([fullName(d), otherLang])].filter((t) => t && t !== main);
+  const shop = shopName(d);
+  const pills = [];
+  if (d.price) pills.push(h('span', { class: 'pill price', text: d.price }));
+  if (d.category) pills.push(h('span', { class: 'pill', text: d.category }));
+  const pub = fmtDate(d.published_at);
+  if (pub) pills.push(h('span', { class: 'pill', title: 'Published', text: pub }));
+  if (d.wish_count != null) pills.push(h('span', { class: 'pill', text: plural(d.wish_count, 'wish', 'wishes') }));
+  const feats = [];
+  const f = d.features || {};
+  if (f.face_tracking) feats.push(h('span', { class: 'feat', text: 'Face tracking' }));
+  if (f.quest) feats.push(h('span', { class: 'feat', text: 'Quest' }));
+  if (f.mochi) feats.push(h('span', { class: 'feat', text: 'MochiFitter' }));
+  if (d.vrc_avatar) feats.push(extLink(d.vrc_avatar, ['VRChat avatar', icon('external')], 'feat link'));
+  if (d.vrc_world) feats.push(extLink(d.vrc_world, ['VRChat world', icon('external')], 'feat link'));
+  if (d.url) feats.push(extLink(d.url, [d.source === 'custom' ? 'Website' : 'Booth page', icon('external')], 'feat link'));
+
+  const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
+    title: d.favorite ? 'Remove from favorites' : 'Add to favorites', disabled: d._stub, onclick: async () => {
+      try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
+    } }, icon('star'));
+
+  fill(M.head, 
+    h('div', { class: 'title-row' },
+      d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', text: main, title: 'Click to rename', tabindex: 0,
+        onclick: (e) => editTitleInline(e.currentTarget),
+        onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); e.stopPropagation(); editTitleInline(e.currentTarget); } } }),
+      d.source === 'custom' && !d._stub ? h('button', { type: 'button', class: 'icon-btn', title: 'Edit item', 'aria-label': 'Edit item', onclick: () => openCustomWizard(d) }, icon('edit')) : null,
+      favBtn),
+    subs.map((t) => h('div', { class: 'subtitle', text: t })),
+    h('div', { class: 'shop-row' },
+      shop ? h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })) : null,
+      d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null,
+      h('span', { class: 'idtag', text: '#' + d.id })),
+    pills.length ? h('div', { class: 'pills' }, pills) : null,
+    feats.length ? h('div', { class: 'feats' }, feats) : null,
+    d.delisted ? h('div', { class: 'warn-box' }, icon('alert'), h('span', {}, h('b', { text: 'Delisted. ' }), 'This item is no longer available on Booth. Keep your local files safe, they may be impossible to download again.')) : null);
+}
+
+function searchFromModal(q) {
+  hideItem();
+  S.q = q; el.q.value = q; el.qClear.hidden = !q;
+  setUrl({ q, id: '' }, 'clear');
+  loadItems();
+  window.scrollTo({ top: 0 });
+}
+
+/* ---------- Files tab ---------- */
+function fileRow(d) {
+  const name = d.label || d.filename || 'File ' + d.id;
+  const nameEl = d.state === 'done' && d.url && safeUrl(d.url)
+    ? h('a', { class: 'f-name', href: d.url, target: '_blank', rel: 'noopener noreferrer', text: name })
+    : h('span', { class: 'f-name', text: name });
+  const sub = h('div', { class: 'f-sub' });
+  const barEl = bar(d.bytes_done, d.size);
+  barEl.hidden = !(d.state === 'downloading' || d.state === 'queued');
+  const row = h('div', { class: 'file st-' + d.state + (d.removed ? ' removed' : ''), dataset: { did: d.id } },
+    h('div', { class: 'f-main' },
+      h('div', { class: 'f-top' }, nameEl,
+        d.is_new ? h('span', { class: 'tag new', text: 'NEW' }) : null,
+        d.removed ? h('span', { class: 'tag rm', text: 'removed from Booth' }) : null),
+      sub, barEl,
+      d.state === 'failed' && d.error ? h('div', { class: 'f-err', text: d.error }) : null),
+    h('div', { class: 'f-act' }, fileActions(d)));
+  M.rows.set(d.id, { sub, bar: barEl, d });
+  fillSub(sub, d, 0);
+  row.addEventListener('contextmenu', (e) => showMenu(e, fileMenu(d), { title: name, target: row }));
+  return row;
+}
+function fillSub(sub, d, speed) {
+  const parts = [];
+  parts.push(h('span', { class: 'st-pill ' + d.state, text: STATE_L[d.state] || d.state }));
+  if (d.state === 'downloading') {
+    parts.push(d.size ? `${fmtBytes(d.bytes_done)} / ${fmtBytes(d.size)} (${pct(d.bytes_done, d.size)}%)` : fmtBytes(d.bytes_done));
+    if (speed > 0) { parts.push(fmtSpeed(speed)); const eta = d.size ? fmtEta((d.size - d.bytes_done) / speed) : ''; if (eta) parts.push(eta + ' left'); }
+  } else parts.push(d.size != null ? fmtBytes(d.size) : 'size unknown');
+  if (d.filename && d.label && d.filename !== d.label) parts.push(d.filename);
+  fill(sub, ...parts.flatMap((p, i) => (i ? [h('span', { class: 'sep', text: '·' }), p] : [p])));
+}
+/** Downloads need a Booth login; disable the button (with a hint) while not connected. */
+function needLogin(b) {
+  if (S.status?.logged_in !== true) { b.disabled = true; b.title = 'Connect your Booth account in Settings first.'; }
+  return b;
+}
+function fileActions(d) {
+  const btn = (label, ic, fn, cls = '') => h('button', { type: 'button', class: 'btn sm ' + cls, onclick: fn }, icon(ic), h('span', { text: label }));
+  const act = (a) => () => fileAction(d, a);
+  switch (d.state) {
+    case 'available': return [needLogin(btn('Download', 'download', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'queued': case 'downloading': return [btn('Cancel', 'x', act('cancel'))];
+    case 'failed': return [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'ignored': return [btn('Unignore', 'eye', act('unignore'))];
+    case 'done': return [btn('Show in folder', 'folder', act('reveal')), btn('Delete local copy', 'trash', async () => {
+      if (await confirmDialog('Delete local copy?', `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`, 'Delete', true)) fileAction(d, 'delete');
+    }, 'ghost danger-t')];
+    default: return [];
+  }
+}
+function fileMenu(d) {
+  const act = (a) => () => fileAction(d, a);
+  const connected = S.status?.logged_in === true;
+  const need = connected ? {} : { disabled: true, hint: 'Connect your Booth account in Settings first.' };
+  const name = d.filename || d.label;
+  return [
+    d.state === 'available' && { label: 'Download', icon: 'download', run: act('download'), ...need },
+    d.state === 'failed' && { label: 'Retry', icon: 'retry', run: act('download'), ...need },
+    (d.state === 'queued' || d.state === 'downloading') && { label: 'Cancel download', icon: 'x', run: act('cancel') },
+    d.state === 'done' && d.url && { label: 'Open file', icon: 'external', run: () => window.open(d.url, '_blank', 'noopener') },
+    d.state === 'done' && { label: 'Show in folder', icon: 'folder', run: act('reveal') },
+    '-',
+    (d.state === 'available' || d.state === 'failed') && { label: 'Ignore', icon: 'eye', run: act('ignore') },
+    d.state === 'ignored' && { label: 'Unignore', icon: 'eye', run: act('unignore') },
+    name && { label: 'Copy file name', icon: 'copy', run: () => copyText(name, 'File name copied.') },
+    d.state === 'done' && '-',
+    d.state === 'done' && { label: 'Delete local copy', icon: 'trash', danger: true, run: async () => {
+      if (await confirmDialog('Delete local copy?', `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`, 'Delete', true)) fileAction(d, 'delete');
+    } },
+  ];
+}
+async function fileAction(d, action) {
+  try {
+    const r = await post(`/api/downloadables/${ipath(d.id)}/${action}`);
+    const det = S.detail;
+    if (det && det.downloadables) {
+      const i = det.downloadables.findIndex((x) => x.id === d.id);
+      if (i >= 0 && r) det.downloadables[i] = { ...det.downloadables[i], ...r };
+      renderFiles();
+    }
+    if (action !== 'reveal') refreshOpen();
+  } catch { /* toasted */ }
+}
+
+function renderFiles() {
+  const d = S.detail;
+  const pane = M.pFiles;
+  M.rows = new Map();
+  if (!d) return;
+  const dls = d.downloadables || [];
+  const custom = d.source === 'custom';
+  const canAll = dls.some((x) => x.state === 'available' || x.state === 'failed');
+  // Custom items have no Booth downloads: just their own files, plus a way to edit them.
+  const tb = custom ? h('div', { class: 'toolbar' },
+    h('button', { class: 'btn primary sm', type: 'button', disabled: d._stub, onclick: () => openCustomWizard(d) }, icon('edit'), h('span', { text: 'Edit item' })),
+    h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })))
+  : h('div', { class: 'toolbar' },
+    needLogin(h('button', { class: 'btn primary sm', type: 'button', disabled: !canAll || d._stub, onclick: async () => {
+      try { const r = await post(`/api/items/${ipath(d.id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); refreshOpen(); } catch { /* toasted */ }
+    } }, icon('download'), h('span', { text: 'Download all' }))),
+    h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })),
+    h('button', { class: 'btn sm', type: 'button', disabled: d._stub || d.source === 'custom', title: 'Refetch metadata and images from Booth', onclick: async () => {
+      try { await post(`/api/items/${ipath(d.id)}/refresh`); toast('info', 'Refreshing from Booth...'); } catch { /* toasted */ }
+    } }, icon('sync'), h('span', { text: 'Refresh from Booth' })));
+  const upd = d.has_update ? h('div', { class: 'upd-box' }, icon('alert'),
+    h('span', {}, h('b', { text: 'Update available. ' }), 'New files were added after you first downloaded this item (marked NEW).'),
+    h('button', { class: 'btn sm', type: 'button', onclick: async () => {
+      try { const r = await post('/api/items/' + ipath(d.id), { dismiss_update: true }); setDetail(r); } catch { /* toasted */ }
+    }, text: 'Dismiss update' })) : null;
+
+  const list = dls.length
+    ? h('div', { class: 'files' }, dls.map(fileRow))
+    : h('p', { class: 'muted empty-note', text: d._stub ? 'Loading...' : 'No downloadable files are listed for this item.' });
+  const locals = (d.local_files || []);
+  const localBox = locals.length ? h('div', {},
+    h('div', { class: 'lbl sec', text: custom ? 'Files' : 'Local extra files' }),
+    h('div', { class: 'files' }, locals.map((f) => h('div', { class: 'file st-done', oncontextmenu: (e) => showMenu(e, [
+      safeUrl(f.url) && { label: 'Open file', icon: 'external', run: () => window.open(f.url, '_blank', 'noopener') },
+      { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) },
+      '-',
+      { label: 'Copy file name', icon: 'copy', run: () => copyText(f.name, 'File name copied.') },
+    ], { title: f.name, target: e.currentTarget }) },
+      h('div', { class: 'f-main' }, h('div', { class: 'f-top' },
+        safeUrl(f.url) ? h('a', { class: 'f-name', href: f.url, target: '_blank', rel: 'noopener noreferrer', text: f.name }) : h('span', { class: 'f-name', text: f.name })),
+      h('div', { class: 'f-sub' }, fmtBytes(f.size), f.path && f.path !== f.name ? [h('span', { class: 'sep', text: '·' }), h('span', { class: 'mono', text: f.path })] : null)))))) : null;
+  const folder = d.folder ? h('div', { class: 'muted small mono folder-path', text: d.folder }) : null;
+  if (custom) {
+    fill(pane, tb, localBox || h('p', { class: 'muted empty-note', text: 'This item has no files yet. Use Edit item to add some.' }), folder);
+    return;
+  }
+  fill(pane, tb, upd, h('div', { class: 'lbl sec', text: 'Downloadable files' }), list, localBox, folder);
+}
+function onModalDownload(e) {
+  const d = S.detail;
+  if (!d || S.openId !== String(e.item_id)) return;
+  const f = (d.downloadables || []).find((x) => x.id === e.id);
+  if (!f) { refreshOpen(); return; }
+  const changed = f.state !== e.state;
+  f.state = e.state; f.bytes_done = e.bytes_done ?? f.bytes_done;
+  if (e.size != null) f.size = e.size;
+  if (e.filename) f.filename = e.filename;
+  f.error = e.error ?? null;
+  if (changed) { renderFiles(); if (e.state === 'done' || e.state === 'failed') refreshOpen(); return; }
+  const r = M.rows.get(f.id);
+  if (r) { fillSub(r.sub, f, e.speed_bps || 0); setBar(r.bar, f.bytes_done, f.size); }
+}
+
+/* ---------- Details tab ---------- */
+function relTile(m, extra) {
+  const t = h('button', { class: 'rel' + (m.is_adult ? ' adult' : ''), type: 'button', title: fullName(m), onclick: () => openItem(m.id) },
+    thumbImg(m.thumb_url, 'rel-th'),
+    h('span', { class: 'rel-t' }, h('span', { class: 'rel-name', text: itemName(m) }), shopName(m) ? h('span', { class: 'rel-shop', text: shopName(m) }) : null));
+  t.addEventListener('contextmenu', (e) => showMenu(e, itemMenu(m, { extra }), { title: itemName(m), target: t }));
+  return t;
+}
+// One details section: a header (title, count, actions on the right) above its content.
+function dsec(title, opts, ...kids) {
+  const { count, action } = opts || {};
+  return h('section', { class: 'dsec' },
+    h('header', { class: 'dsec-h' }, h('h3', { text: title }), count ? h('span', { class: 'count-pill', text: String(count) }) : null,
+      action ? h('div', { class: 'dsec-a' }, action) : null),
+    kids);
+}
+// Search-as-you-type picker to link another library item (by name, id or Booth link).
+function linkPicker(d) {
+  const linked = new Set([...(d.avatars || []), ...(d.assets || [])].map((m) => m.id));
+  const input = h('input', { type: 'text', class: 'in', placeholder: 'Link an item: search by name, or paste an id or Booth link',
+    'aria-label': 'Link an item', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list' });
+  const list = h('div', { class: 'picker-list', role: 'listbox', hidden: true });
+  let results = [], active = -1, ctl = null, done = false;
+  const open = (v) => { list.hidden = !v; input.setAttribute('aria-expanded', String(v)); };
+  function draw() {
+    if (!input.value.trim()) { open(false); return; }
+    fill(list, results.length ? results.map((m, i) => h('button', {
+      type: 'button', role: 'option', class: 'picker-opt' + (i === active ? ' on' : ''), disabled: linked.has(m.id),
+      'aria-selected': String(i === active), onpointerdown: (e) => e.preventDefault(), onclick: () => pick(m),
+    }, thumbImg(m.thumb_url, 'mini-th'), h('span', { class: 'po-t' }, h('span', { class: 'po-n', text: itemName(m) }),
+      h('span', { class: 'po-s', text: [shopName(m), m.is_avatar ? 'Avatar' : 'Asset'].filter(Boolean).join(' · ') })),
+      linked.has(m.id) ? h('span', { class: 'tag', text: 'linked' }) : null))
+      : h('div', { class: 'picker-empty', text: done ? 'No matching item in your library.' : 'Searching...' }));
+    open(true);
+  }
+  async function pick(m) {
+    if (!m || linked.has(m.id)) return;
+    try {
+      const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'add', target: m.id });
+      setDetail(r); toast('success', `Linked "${itemName(m)}".`);
+    } catch { /* toasted */ }
+  }
+  const lookup = debounce(async () => {
+    const v = input.value.trim();
+    ctl?.abort();
+    if (!v) { results = []; draw(); return; }
+    const idm = v.match(BOOTH_ITEM_RE);
+    const id = idm ? idm[1] : (/^\d+$/.test(v) ? v : null);
+    const p = new URLSearchParams({ q: id ? 'id:' + id : v, adult: 'show', sort: 'name', order: 'asc' });
+    ctl = new AbortController();
+    let r;
+    try { r = await api('/api/items?' + p, { signal: ctl.signal, quiet: true }); } catch { return; }
+    // Name matches first, then shop matches, then the rest (tags, descriptions, aliases).
+    const lv = v.toLowerCase();
+    const has = (x) => (x || '').toLowerCase().includes(lv);
+    const rank = (m) => (has(m.name) || has(m.name_en) ? 0 : has(m.shop_name) || has(m.shop_name_en) ? 1 : 2);
+    results = (r?.items || []).filter((m) => m.id !== d.id).map((m, i) => [rank(m), i, m])
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(0, 8).map((x) => x[2]);
+    active = results.findIndex((m) => !linked.has(m.id));
+    done = true; draw();
+  }, 150);
+  input.addEventListener('input', () => { done = false; results = []; active = -1; draw(); lookup(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (!results.length) return;
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      for (let k = 0, i = active; k < results.length; k++) { i = (i + step + results.length) % results.length; if (!linked.has(results[i].id)) { active = i; break; } }
+      draw();
+    } else if (e.key === 'Enter') { e.preventDefault(); pick(results[active]); }
+    else if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); open(false); }
+  });
+  input.addEventListener('blur', () => open(false));
+  input.addEventListener('focus', () => { if (input.value.trim()) draw(); });
+  return h('div', { class: 'picker' }, h('span', { class: 'picker-ic' }, icon('link')), input, list);
+}
+function renderDetails() {
+  const d = S.detail;
+  const pane = M.pDetails;
+  if (!d) return;
+
+  // Linked items (relations), with the picker to add more.
+  const unlinkItem = (m) => ['-', { label: 'Unlink from this item', icon: 'unlink', danger: true, run: async () => {
+    try { const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'remove', target: m.id }); setDetail(r); toast('success', 'Unlinked.'); } catch { /* toasted */ }
+  } }];
+  const av = d.avatars || [], as = d.assets || [];
+  const group = (label, list) => (list.length ? h('div', { class: 'rel-group' }, label ? h('div', { class: 'sublbl', text: label }) : null,
+    h('div', { class: 'rel-grid' }, list.map((m) => relTile(m, unlinkItem(m))))) : null);
+  const both = av.length && as.length;
+  const relTitle = both ? 'Linked items' : av.length ? 'Designed for' : as.length ? 'Compatible assets' : (d.is_avatar ? 'Compatible assets' : 'Designed for');
+  const linkedSec = dsec(relTitle, { count: av.length + as.length },
+    both ? [group('Designed for', av), group('Compatible assets', as)] : [group(null, av), group(null, as)],
+    !av.length && !as.length ? h('p', { class: 'muted small', text: d.is_avatar ? 'No assets are linked to this avatar yet.' : 'Not linked to an avatar yet.' }) : null,
+    d._stub ? null : linkPicker(d),
+    h('p', { class: 'muted small hint', text: 'Links are found from item names and descriptions. Add missing ones above; right-click a linked item to unlink it.' }));
+
+  const tags = d.tags || [];
+  const tagsSec = dsec('Tags', { count: tags.length }, tags.length
+    ? h('div', { class: 'tagrow' }, tags.map((t) => h('button', { type: 'button', class: 'tagpill', text: t, onclick: () => searchFromModal('tag:' + quoteVal(t)),
+      oncontextmenu: (e) => showMenu(e, [
+        { label: 'Show items with this tag', icon: 'tag', run: () => searchFromModal('tag:' + quoteVal(t)) },
+        { label: 'Hide items with this tag', icon: 'minus', run: () => searchFromModal('-tag:' + quoteVal(t)) },
+        '-',
+        { label: 'Copy tag', icon: 'copy', run: () => copyText(t, 'Tag copied.') },
+      ], { title: t, target: e.currentTarget }) })))
+    : h('p', { class: 'muted small', text: 'No tags.' }));
+
+  const noteSaved = h('span', { class: 'muted small saved', text: '' });
+  const note = h('textarea', { class: 'note', rows: 3, maxlength: 20000, placeholder: 'Private notes about this item...', 'aria-label': 'Note', value: d.note || '' });
+  note.addEventListener('blur', async () => {
+    const det = S.detail;
+    if (!det || det.id !== d.id || note.value === (det.note || '')) return;
+    try {
+      const r = await post('/api/items/' + ipath(d.id), { note: note.value });
+      if (S.detail && S.detail.id === d.id) S.detail.note = r?.note ?? note.value;
+      noteSaved.textContent = 'Saved'; setTimeout(() => { noteSaved.textContent = ''; }, 1500);
+    } catch { /* toasted */ }
+  });
+  const aliases = chipEditor({
+    values: d.aliases || [], placeholder: 'Add an alias, press Enter', onChange: async (list) => {
+      try { const r = await post('/api/items/' + ipath(d.id), { aliases: list }); if (S.detail && S.detail.id === d.id) S.detail.aliases = r?.aliases ?? list; } catch { /* toasted */ }
+    },
+  });
+  const notesSec = dsec('Your notes', { action: noteSaved }, note,
+    h('div', { class: 'sublbl', text: 'Aliases' }), aliases,
+    h('p', { class: 'muted small hint', text: 'Alternative names that make this item easier to find in search.' }));
+
+  const more = d.more_by_shop || [];
+  const moreSec = more.length ? dsec('More from ' + (shopName(d) || 'this shop'), {
+    action: d.shop_name ? h('button', { type: 'button', class: 'btn sm ghost', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name)) }, 'Show all') : null,
+  }, h('div', { class: 'rel-grid' }, more.map((m) => relTile(m)))) : null;
+
+  fill(pane, linkedSec, tagsSec, notesSec, moreSec);
+}
+
+/* ---------- Description tab ---------- */
+const URL_RE = /https?:\/\/[^\s<>"'`「」『』（）【】、。]+/g;
+const BOOTH_ITEM_RE = /^https?:\/\/(?:[\w-]+\.)?booth\.pm\/(?:[a-z]{2}(?:-[a-z]+)?\/)?items\/(\d+)/i;
+function linkify(text) {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(URL_RE)) {
+    let url = m[0];
+    const trail = url.match(/[.,;:!?)\]}]+$/);
+    if (trail) url = url.slice(0, -trail[0].length);
+    if (m.index > last) frag.append(text.slice(last, m.index));
+    const bm = url.match(BOOTH_ITEM_RE);
+    if (bm && S.ids.has(bm[1])) {
+      const id = bm[1];
+      const a = h('a', { class: 'inapp', href: '?id=' + encodeURIComponent(id), title: 'Open in BoothManager', text: url });
+      a.addEventListener('click', (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button) return; e.preventDefault(); openItem(id); });
+      frag.append(a);
+    } else if (safeUrl(url)) {
+      frag.append(h('a', { href: safeUrl(url), target: '_blank', rel: 'noopener noreferrer', text: url }));
+    } else frag.append(url);
+    last = m.index + url.length;
+  }
+  if (last < text.length) frag.append(text.slice(last));
+  return frag;
+}
+function renderDesc() {
+  const d = S.detail;
+  if (!d) return;
+  const hasEn = !!d.description_en;
+  const useEn = hasEn && (prefs.descEn || (!d.description && hasEn));
+  const text = (useEn ? d.description_en : d.description) || '';
+  const body = h('div', { class: 'desc' });
+  if (text) body.append(linkify(text)); else body.append(h('span', { class: 'muted', text: d._stub ? 'Loading...' : 'No description.' }));
+  fill(M.pDesc, 
+    hasEn && d.description ? h('div', { class: 'toolbar' }, h('button', { class: 'btn sm', type: 'button', onclick: () => { prefs.descEn = !useEn; savePrefs(); renderDesc(); } },
+      useEn ? 'Show original' : 'Show translation'), h('span', { class: 'muted small', text: useEn ? 'Showing the translated description' : 'Showing the original description' })) : null,
+    body);
+}
+
+/* ============================================================ downloads panel */
+const DP = { open: false, data: null, rows: new Map() };
+function buildPanel() {
+  if (DP.ov) return;
+  DP.ov = makeOverlay('panel-ov');
+  DP.pause = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
+    try { await post(DP.data?.paused ? '/api/downloads/resume' : '/api/downloads/pause'); loadDownloads(); } catch { /* toasted */ }
+  } });
+  DP.summary = h('div', { class: 'muted small tnum' });
+  DP.body = h('div', { class: 'panel-body' });
+  DP.retry = h('button', { type: 'button', class: 'btn sm', onclick: async () => { try { await post('/api/downloads/retry-failed'); loadDownloads(); } catch { /* toasted */ } } }, icon('retry'), h('span', { text: 'Retry failed' }));
+  DP.cancelAll = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
+      if (await confirmDialog('Cancel all downloads?', 'Every active and queued download will be stopped.', 'Cancel all', true)) { try { await post('/api/downloads/cancel-all'); loadDownloads(); } catch { /* toasted */ } }
+    } }, icon('x'), h('span', { text: 'Cancel all' }));
+  const tb = h('div', { class: 'toolbar' },
+    DP.pause, DP.retry, DP.cancelAll,
+    DP.all = h('button', { type: 'button', class: 'btn sm primary', onclick: async () => {
+      if (await confirmDialog('Download everything missing?', 'This queues every file in your library that is not downloaded yet. That can be a lot of data.', 'Download everything')) {
+        try { const r = await post('/api/downloads/all'); toast('success', `Queued ${plural(r?.queued ?? 0, 'file', 'files')}.`); loadDownloads(); } catch { /* toasted */ }
+      }
+    } }, icon('download'), h('span', { text: 'Download everything missing' })));
+  DP.panel = h('aside', { class: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Downloads' },
+    h('div', { class: 'panel-head' }, h('div', {}, h('h2', { text: 'Downloads' }), DP.summary),
+      h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: closeDownloads }, icon('x'))),
+    tb, DP.body);
+  DP.ov.append(DP.panel);
+  backdropClose(DP.ov, closeDownloads);
+  DP.layer = { lock: false, close: closeDownloads };
+}
+function toggleDownloads() { DP.open ? closeDownloads() : openDownloads(); }
+function openDownloads() {
+  buildPanel();
+  if (DP.open) return;
+  DP.open = true;
+  pushLayer(DP.layer); showOv(DP.ov);
+  el.dlBtn.classList.add('on');
+  loadDownloads();
+}
+function closeDownloads() {
+  if (!DP.open) return;
+  DP.open = false;
+  removeLayer(DP.layer); hideOv(DP.ov);
+  el.dlBtn.classList.remove('on');
+}
+async function loadDownloads() {
+  try { DP.data = await api('/api/downloads', { quiet: true }); } catch { return; }
+  if (DP.open) renderDownloads();
+}
+const loadDownloadsThrottled = throttleTrailing(loadDownloads, 1200);
+
+function dlRow(r, kind) {
+  const name = r.item_display_name || (prefs.english && r.item_name_en ? cleanTitle(r.item_name_en) : r.item_name);
+  const sub = h('div', { class: 'f-sub' });
+  const b = (kind === 'active' || kind === 'queued') ? bar(r.bytes_done, r.size) : null;
+  const entry = { r, kind, sub, bar: b };
+  DP.rows.set(r.id, entry);
+  fillDlSub(entry, r.speed_bps);
+  const act = [];
+  if (kind === 'active' || kind === 'queued') act.push(h('button', { class: 'btn sm', type: 'button', onclick: () => dlAct(r, 'cancel') }, icon('x'), h('span', { text: 'Cancel' })));
+  if (kind === 'failed') act.push(h('button', { class: 'btn sm primary', type: 'button', onclick: () => dlAct(r, 'download') }, icon('retry'), h('span', { text: 'Retry' })));
+  const menu = (e) => showMenu(e, [
+    { label: 'Open item', icon: 'open', run: () => openItem(r.item_id) },
+    '-',
+    (kind === 'active' || kind === 'queued') && { label: 'Cancel download', icon: 'x', run: () => dlAct(r, 'cancel') },
+    kind === 'failed' && { label: 'Retry', icon: 'retry', run: () => dlAct(r, 'download') },
+    kind === 'recent' && { label: 'Show in folder', icon: 'folder', run: () => dlAct(r, 'reveal') },
+    '-',
+    (r.filename || r.label) && { label: 'Copy file name', icon: 'copy', run: () => copyText(r.filename || r.label, 'File name copied.') },
+  ], { title: r.label || r.filename || name, target: e.currentTarget });
+  return h('div', { class: 'dl-row ' + kind, dataset: { did: r.id }, oncontextmenu: menu },
+    h('button', { class: 'dl-th', type: 'button', 'aria-label': 'Open item', onclick: () => openItem(r.item_id) }, thumbImg(r.thumb_url, 'dl-img')),
+    h('div', { class: 'dl-main' },
+      h('button', { class: 'dl-item', type: 'button', title: name, onclick: () => openItem(r.item_id), text: name || r.item_id }),
+      h('div', { class: 'dl-file', text: r.label || r.filename || 'File ' + r.id }),
+      b, sub,
+      kind === 'failed' && r.error ? h('div', { class: 'f-err', text: r.error }) : null),
+    h('div', { class: 'dl-act' }, act));
+}
+function fillDlSub(entry, speed) {
+  const { r, kind, sub } = entry;
+  const parts = [];
+  if (kind === 'active') {
+    parts.push(r.size ? `${fmtBytes(r.bytes_done)} / ${fmtBytes(r.size)} (${pct(r.bytes_done, r.size)}%)` : fmtBytes(r.bytes_done));
+    if (speed > 0) { parts.push(fmtSpeed(speed)); const eta = r.size ? fmtEta((r.size - r.bytes_done) / speed) : ''; if (eta) parts.push(eta + ' left'); }
+  } else if (kind === 'queued') parts.push('Waiting' + (r.size ? ' · ' + fmtBytes(r.size) : ''));
+  else if (kind === 'recent') { if (r.size != null) parts.push(fmtBytes(r.size)); if (r.downloaded_at) parts.push(fmtTime(r.downloaded_at)); }
+  else if (kind === 'failed') parts.push('Failed');
+  fill(sub, parts.join(' · '));
+}
+async function dlAct(r, action) {
+  try { await post(`/api/downloadables/${ipath(r.id)}/${action}`); loadDownloads(); } catch { /* toasted */ }
+}
+function renderDownloads() {
+  const d = DP.data;
+  if (!d) return;
+  DP.rows = new Map();
+  fill(DP.pause, icon(d.paused ? 'play' : 'pause'), h('span', { text: d.paused ? 'Resume' : 'Pause' }));
+  const sec = (title, kind, list, emptyText) => h('section', { class: 'dl-sec' },
+    h('div', { class: 'lbl sec' }, title, h('span', { class: 'count-pill', text: String(list.length) })),
+    list.length ? h('div', { class: 'dl-list' }, list.map((r) => dlRow(r, kind))) : (emptyText ? h('p', { class: 'muted small', text: emptyText }) : null));
+  fill(DP.body, 
+    d.paused ? h('div', { class: 'warn-box soft' }, icon('pause'), h('span', { text: 'Downloads are paused.' })) : null,
+    sec('Active', 'active', d.active || [], 'Nothing is downloading.'),
+    sec('Queued', 'queued', d.queued || []),
+    sec('Failed', 'failed', d.failed || []),
+    sec('Recently completed', 'recent', d.recent || [], 'No completed downloads yet.'));
+  renderDlSummary();
+}
+function renderDlSummary() {
+  const s = S.status?.downloads;
+  if (!DP.summary) return;
+  const d = DP.data;
+  const nFailed = s ? s.failed : (d?.failed || []).length;
+  const nBusy = s ? s.active + s.queued : (d?.active || []).length + (d?.queued || []).length;
+  DP.retry.disabled = !nFailed;
+  DP.cancelAll.disabled = !nBusy;
+  const connected = S.status?.logged_in === true;
+  DP.all.disabled = !connected;
+  DP.all.title = connected ? '' : 'Connect your Booth account in Settings first.';
+  DP.summary.textContent = s ? `${s.active} active · ${s.queued} queued · ${s.failed} failed` + (s.speed_bps > 0 ? ' · ' + fmtSpeed(s.speed_bps) : '') : '';
+}
+function onPanelDownload(e) {
+  if (!DP.open) return;
+  const row = DP.rows.get(e.id);
+  if (row && row.kind === 'active' && e.state === 'downloading') {
+    row.r.bytes_done = e.bytes_done ?? row.r.bytes_done;
+    if (e.size != null) row.r.size = e.size;
+    fillDlSub(row, e.speed_bps || 0);
+    if (row.bar) setBar(row.bar, row.r.bytes_done, row.r.size);
+  } else loadDownloadsThrottled();
+}
+
+/* ============================================================ settings */
+const ST = { cur: 'account' };
+const SECTIONS = [
+  ['account', 'Account'], ['downloads', 'Downloads'], ['sync', 'Sync'], ['import', 'Import'], ['translation', 'Translation'],
+  ['adult', 'Adult filter'], ['library', 'Library stats'], ['paths', 'Paths'], ['about', 'About'],
+];
+function buildSettings() {
+  if (ST.ov) return;
+  ST.ov = makeOverlay('settings-ov');
+  ST.saved = h('span', { class: 'saved-note', 'aria-live': 'polite' });
+  ST.nav = h('nav', { class: 'set-nav', 'aria-label': 'Settings sections' }, SECTIONS.map(([k, l]) => h('button', { type: 'button', class: 'set-tab', dataset: { k }, onclick: () => showSection(k), text: l })));
+  ST.pane = h('div', { class: 'set-pane' });
+  ST.dialog = h('div', { class: 'dialog settings-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Settings' },
+    h('div', { class: 'set-head' }, h('h2', { text: 'Settings' }), ST.saved, h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: closeSettings }, icon('x'))),
+    h('div', { class: 'set-body' }, ST.nav, ST.pane));
+  ST.ov.append(ST.dialog);
+  backdropClose(ST.ov, closeSettings);
+  ST.layer = { lock: true, close: closeSettings };
+}
+async function openSettings(section = 'account') {
+  buildSettings();
+  closePop();
+  if (!ST.open) { ST.open = true; pushLayer(ST.layer); showOv(ST.ov); }
+  showSection(section);
+  try { S.settings = await api('/api/settings'); } catch { /* toasted */ }
+  if (ST.open && ST.cur === section) showSection(section);
+}
+function closeSettings() {
+  adultRevealed = false;
+  if (!ST.open) return;
+  ST.open = false; removeLayer(ST.layer); hideOv(ST.ov);
+}
+function showSection(k) {
+  ST.cur = k;
+  for (const b of ST.nav.children) { const on = b.dataset.k === k; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); }
+  fill(ST.pane, SECTION_FN[k]());
+  ST.pane.scrollTop = 0;
+}
+let savedTimer = 0;
+function flashSaved() {
+  ST.saved.textContent = 'Saved';
+  clearTimeout(savedTimer);
+  savedTimer = setTimeout(() => { ST.saved.textContent = ''; }, 1600);
+}
+async function saveSetting(patch) {
+  try { S.settings = await post('/api/settings', patch); flashSaved(); return true; }
+  catch { try { S.settings = await api('/api/settings', { quiet: true }); } catch { /* ignore */ } if (ST.open) showSection(ST.cur); return false; }
+}
+const saveTranslate = (changes) => {
+  const t = S.settings?.translate || {};
+  return saveSetting({ translate: { enabled: !!t.enabled, provider: t.provider || 'google', target_lang: t.target_lang || 'EN', ...changes } });
+};
+function field(label, desc, control) {
+  return h('div', { class: 'field' }, h('div', { class: 'f-l' }, h('div', { class: 'f-t', text: label }), desc ? h('div', { class: 'muted small', text: desc }) : null), h('div', { class: 'f-c' }, control));
+}
+function switchEl(checked, onChange, label) {
+  const b = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!checked), 'aria-label': label }, h('span', { class: 'knob' }));
+  b.addEventListener('click', () => { checked = !checked; b.setAttribute('aria-checked', String(checked)); onChange(checked); });
+  return b;
+}
+const secTitle = (t, sub) => [h('h3', { class: 'set-title', text: t }), sub ? h('p', { class: 'muted set-sub', text: sub }) : null];
+
+function secAccount() {
+  const s = S.settings || {};
+  const st = S.status || {};
+  const hasCookie = s.has_cookie ?? st.has_cookie;
+  const logged = s.logged_in ?? st.logged_in;
+  let cls = 'bad', label = 'Not connected';
+  if (hasCookie && logged === true) { cls = 'ok'; label = 'Connected to Booth'; }
+  else if (hasCookie && logged === false) { cls = 'bad'; label = 'Session invalid or expired'; }
+  else if (hasCookie) { cls = 'neutral'; label = 'Cookie saved, not verified yet'; }
+  const input = h('input', { type: 'password', class: 'in', placeholder: 'Paste the _plaza_session_nktz7u value', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Session cookie' });
+  const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
+  const save = h('button', { type: 'button', class: 'btn primary', text: 'Validate & save' });
+  const submit = async () => {
+    const v = input.value.trim();
+    if (!v) { msg.className = 'form-msg err'; msg.textContent = 'Paste your session cookie first.'; return; }
+    save.disabled = true; msg.className = 'form-msg'; msg.textContent = 'Validating with Booth...';
+    try {
+      const r = await post('/api/login', { cookie: v }, { quiet: true });
+      if (r?.ok && r.logged_in) {
+        input.value = ''; toast('success', 'Logged in to Booth.');
+        try { S.settings = await api('/api/settings', { quiet: true }); } catch { /* ignore */ }
+        loadStatus();
+        if (ST.open && ST.cur === 'account') showSection('account');
+        return;
+      }
+      msg.className = 'form-msg err'; msg.textContent = r?.error || 'Booth did not accept this cookie. Make sure you are logged in and copied the full value.';
+    } catch (e) { msg.className = 'form-msg err'; msg.textContent = e.message || 'Request failed.'; }
+    finally { save.disabled = false; }
+  };
+  save.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  return h('div', {},
+    secTitle('Account', 'BoothManager reads your library using your own Booth login session.'),
+    h('div', { class: 'status-line' }, h('span', { class: 'dotp ' + cls }), h('b', { text: label }),
+      hasCookie && s.cookie_hint ? h('span', { class: 'muted small mono', text: 'cookie ' + s.cookie_hint }) : null,
+      hasCookie ? h('button', { type: 'button', class: 'btn sm ghost danger-t', onclick: async () => {
+        if (!await confirmDialog('Log out?', 'The stored session cookie will be removed from this PC. Your downloaded files stay.', 'Log out', true)) return;
+        try { await post('/api/logout'); S.settings = await api('/api/settings', { quiet: true }); loadStatus(); showSection('account'); } catch { /* toasted */ }
+      }, text: 'Log out' }) : null),
+    h('div', { class: 'lbl sec', text: 'Session cookie' }),
+    h('div', { class: 'row' }, input, save), msg,
+    h('div', { class: 'lbl sec', text: 'How to get your cookie' }),
+    h('ol', { class: 'howto' },
+      h('li', {}, 'Log in at ', extLink('https://booth.pm', 'booth.pm'), ' in your browser.'),
+      h('li', {}, 'Open the developer tools with ', h('kbd', { text: 'F12' }), '.'),
+      h('li', {}, 'Go to ', h('b', { text: 'Application' }), ' (Chrome / Edge) or ', h('b', { text: 'Storage' }), ' (Firefox), then ', h('b', { text: 'Cookies' }),
+        ' and pick ', h('code', { text: 'https://accounts.booth.pm' }), ' (or ', h('code', { text: 'https://booth.pm' }), ').'),
+      h('li', {}, 'Copy the value of ', h('code', { text: '_plaza_session_nktz7u' }), ' and paste it above.')),
+    h('p', { class: 'note-box' }, icon('check'), h('span', { text: 'The cookie stays on this PC, inside the database folder next to BoothManager. It is only ever sent to booth.pm.' })));
+}
+
+function secDownloads() {
+  const s = S.settings || {};
+  const opts = [
+    ['all', 'All missing files', 'After every sync, download everything that is not on disk yet.'],
+    ['new_items', 'New items only', 'Only download items you have never downloaded anything from. Updates to old items wait for you.'],
+    ['off', 'Off', 'Never download automatically. You pick what to download.'],
+  ];
+  const radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': 'Automatic downloads' }, opts.map(([v, l, d]) => {
+    const inp = h('input', { type: 'radio', name: 'auto_dl', value: v, checked: s.auto_download === v });
+    inp.addEventListener('change', () => saveSetting({ auto_download: v }));
+    return h('label', { class: 'radio' }, inp, h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })));
+  }));
+  const out = h('span', { class: 'tnum range-out', text: String(s.max_downloads ?? 3) });
+  const range = h('input', { type: 'range', min: 1, max: 8, step: 1, value: s.max_downloads ?? 3, 'aria-label': 'Maximum parallel downloads' });
+  const commit = debounce(() => saveSetting({ max_downloads: +range.value }), 400);
+  range.addEventListener('input', () => { out.textContent = range.value; commit(); });
+  return h('div', {}, secTitle('Downloads'),
+    h('div', { class: 'lbl sec', text: 'Automatic downloads' }), radios,
+    h('div', { class: 'lbl sec', text: 'Parallel downloads' }), h('div', { class: 'row range-row' }, range, out),
+    h('p', { class: 'muted small', text: 'How many files are downloaded at the same time (1 to 8).' }));
+}
+
+function secSync() {
+  const s = S.settings || {};
+  const num = h('input', { type: 'number', class: 'in narrow', min: 0, max: 720, step: 1, value: s.sync_interval_hours ?? 0, 'aria-label': 'Sync interval in hours' });
+  num.addEventListener('change', () => { const v = Math.max(0, Math.min(720, Math.floor(+num.value || 0))); num.value = v; saveSetting({ sync_interval_hours: v }); });
+  return h('div', {}, secTitle('Sync', 'A sync reads your Booth library, gifts and free downloads, then fetches details and images for new items.'),
+    field('Sync on start', 'Run a sync whenever BoothManager launches.', switchEl(s.sync_on_start, (v) => saveSetting({ sync_on_start: v }), 'Sync on start')),
+    field('Sync interval', 'Hours between automatic syncs while the app is running. 0 turns it off.', h('div', { class: 'row' }, num, h('span', { class: 'muted', text: 'hours' }))),
+    h('div', { class: 'row sec' },
+      h('button', { type: 'button', class: 'btn', onclick: () => { closeSettings(); startSync(false); }, text: 'Sync now' }),
+      h('button', { type: 'button', class: 'btn', onclick: () => { closeSettings(); startSync(true); }, text: 'Full sync' })),
+    h('p', { class: 'muted small', text: 'A full sync refetches metadata for every item and can take a while.' }));
+}
+
+function secImport() {
+  const st = { info: null, mode: 'move' };
+  const input = h('input', { type: 'text', class: 'in mono', placeholder: 'e.g. D:\\BoothDownloader or D:\\BoothDownloader\\BoothDownloaderOut', spellcheck: 'false', 'aria-label': 'BoothDownloader folder' });
+  const checkBtn = h('button', { type: 'button', class: 'btn', text: 'Check folder' });
+  // Opens the Windows folder picker (on this PC, through the local server) and checks the pick right away.
+  const browseBtn = h('button', { type: 'button', class: 'btn', title: 'Choose the folder in a file browser' }, icon('folder'), h('span', { text: 'Browse...' }));
+  browseBtn.addEventListener('click', async () => {
+    browseBtn.disabled = true;
+    try {
+      const r = await post('/api/pick-folder', { title: 'Choose your BoothDownloader folder', start: input.value.trim().replace(/^"|"$/g, '') });
+      if (r?.path) { input.value = r.path; check(); }
+    } catch { /* toasted */ }
+    finally { browseBtn.disabled = false; }
+  });
+  const result = h('div', { class: 'import-result', 'aria-live': 'polite' });
+  const goBtn = h('button', { type: 'button', class: 'btn primary', text: 'Import', disabled: true });
+  const modes = [
+    ['move', 'Move (recommended)', 'Moves the item folders into Assets. Instant when the folder is on the same drive as BoothManager, otherwise files are copied and then removed.'],
+    ['copy', 'Copy', 'Leaves the BoothDownloader folder untouched. Needs enough free space for a second copy.'],
+  ];
+  const radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': 'Import mode' }, modes.map(([v, l, d]) => {
+    const inp = h('input', { type: 'radio', name: 'imp_mode', value: v, checked: v === 'move' });
+    inp.addEventListener('change', () => { st.mode = v; });
+    return h('label', { class: 'radio' }, inp, h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })));
+  }));
+  const check = async () => {
+    const p = input.value.trim().replace(/^"|"$/g, '');
+    if (!p) { fill(result, h('div', { class: 'form-msg err', text: 'Choose a folder with Browse, or paste its path.' })); return; }
+    checkBtn.disabled = true; goBtn.disabled = true;
+    fill(result, h('div', { class: 'form-msg', text: 'Checking...' }));
+    try {
+      const r = await api('/api/import/inspect?path=' + encodeURIComponent(p), { quiet: true });
+      st.info = r;
+      if (!r?.ok) { fill(result, h('div', { class: 'form-msg err', text: r?.error || 'Not a BoothDownloader folder.' })); return; }
+      const count = (r.folders || 0) + (r.zips || 0);
+      const li = (t) => h('li', { text: t });
+      fill(result, h('ul', { class: 'howto' },
+        li(`Folder: ${r.folder}`),
+        li(`${r.folders} item folder${r.folders === 1 ? '' : 's'}` + (r.zips ? `, ${r.zips} zipped item${r.zips === 1 ? '' : 's'} (will be extracted)` : '')),
+        r.existing ? li(`${r.existing} already exist in Assets: missing files are merged in, nothing is overwritten.`) : null,
+        li(r.has_cache ? 'BoothDownloader cache found: files are matched to their Booth downloads.' : 'No BoothDownloader cache: files are matched by name on the next sync.'),
+        r.has_web_data ? li('BoothDownloader-web data found: English translations and aliases are imported too.') : null,
+        st.mode === 'move' && !r.same_drive ? li('This folder is on a different drive, so "Move" copies every file first. That can take a long time for big libraries.') : null));
+      goBtn.disabled = count === 0;
+      if (!count) result.append(h('div', { class: 'form-msg err', text: 'No item folders found in this folder.' }));
+    } catch (e) { fill(result, h('div', { class: 'form-msg err', text: e.message || 'Request failed.' })); }
+    finally { checkBtn.disabled = false; }
+  };
+  checkBtn.addEventListener('click', check);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') check(); });
+  input.addEventListener('input', () => { goBtn.disabled = true; });
+  goBtn.addEventListener('click', async () => {
+    const r = st.info; if (!r?.ok) return;
+    const verb = st.mode === 'move' ? 'Move' : 'Copy';
+    const ok = await confirmDialog(`${verb} ${(r.folders || 0) + (r.zips || 0)} items?`,
+      st.mode === 'move' ? 'The items are moved out of the BoothDownloader folder into BoothManager\'s Assets folder. Existing files in Assets are never overwritten.' : 'The items are copied into BoothManager\'s Assets folder. The original folder is not changed.',
+      verb, false);
+    if (!ok) return;
+    try { await post('/api/import', { path: r.folder, mode: st.mode }); closeSettings(); toast('info', 'Import started. Progress is shown in the top bar.'); loadStatus(); }
+    catch { /* toasted */ }
+  });
+  return h('div', {}, secTitle('Import from BoothDownloader', 'Bring an existing BoothDownloader output folder into BoothManager. Zipped items (AutoZip) are extracted.'),
+    h('div', { class: 'lbl sec', text: 'BoothDownloader folder' }),
+    h('div', { class: 'row' }, input, browseBtn, checkBtn), result,
+    h('div', { class: 'lbl sec', text: 'Mode' }), radios,
+    h('div', { class: 'row sec' }, goBtn),
+    h('p', { class: 'muted small', text: 'After importing, connect your account and run a sync so BoothManager can check for updates and files you have not downloaded yet.' }));
+}
+
+const KEYED = {
+  deepl: { name: 'DeepL', field: 'deepl_key', set: 'deepl_key_set', hint: 'Free keys end in :fx and use the free API automatically.' },
+  langbly: { name: 'Langbly', field: 'langbly_key', set: 'langbly_key_set', hint: 'Get a key at langbly.com (500,000 characters a month free).' },
+};
+// Live translation status card (Settings -> Translation). TR.info holds GET /api/translate.
+const TR = { el: null, info: null };
+async function loadTrInfo() {
+  try { TR.info = await api('/api/translate', { quiet: true }); } catch { /* keep the last one */ }
+  renderTrStatus();
+}
+function renderTrStatus() {
+  if (!TR.el || !TR.el.isConnected) return;
+  const on = !!((S.settings || {}).translate || {}).enabled;
+  const st = S.status?.translate || TR.info?.status || {};
+  const miss = TR.info?.missing;
+  const missText = miss ? [miss.names && plural(miss.names, 'name', 'names'), miss.descriptions && plural(miss.descriptions, 'description', 'descriptions')].filter(Boolean).join(' and ') : '';
+  const start = h('button', { type: 'button', class: 'btn', disabled: !on || st.running, onclick: async () => {
+    try { await post('/api/translate/start'); } catch { /* toasted */ }
+  } }, icon('sync'), h('span', { text: st.running ? 'Translating...' : 'Translate now' }));
+  let head, sub = null, prog = null, cls = '';
+  if (st.running) {
+    head = st.phase === 'descriptions' ? 'Translating descriptions' : 'Translating names';
+    prog = bar(st.done, st.total);
+    sub = st.waiting || `${(st.done || 0).toLocaleString()} of ${(st.total || 0).toLocaleString()} texts` + (st.failed ? ` (${st.failed} failed, retried next run)` : '');
+    cls = ' busy';
+  } else if (!on) {
+    head = 'Translation is off';
+    sub = missText ? `Untranslated: ${missText}.` : null;
+  } else if (st.last_error) {
+    head = 'Translation stopped';
+    sub = st.last_error + (missText ? `. Still untranslated: ${missText}.` : '');
+    cls = ' err';
+  } else if (miss && !miss.names && !miss.descriptions) {
+    head = 'Everything is translated';
+    cls = ' ok';
+  } else {
+    head = miss ? `Not translated yet: ${missText}` : 'Checking...';
+    sub = miss ? 'Translation runs after each sync and import, or right now with Translate now.' : null;
+  }
+  const when = !st.running && st.last_finished ? `Last run ${fmtTime(st.last_finished)}` + (st.last_count ? `, ${plural(st.last_count, 'text', 'texts')} translated` : '') + '.' : null;
+  fill(TR.el, h('div', { class: 'tr-card' + cls },
+    h('div', { class: 'tr-main' }, h('b', { text: head }), sub && h('span', { class: 'muted small', text: sub }), when && h('span', { class: 'muted small', text: when })),
+    start), prog);
+}
+
+function secTranslation() {
+  const t = (S.settings || {}).translate || {};
+  TR.el = h('div', { class: 'tr-status', 'aria-live': 'polite' });
+  loadTrInfo();
+  const prov = h('select', { class: 'sel', 'aria-label': 'Translation provider', onchange: async () => {
+    await saveTranslate({ provider: prov.value });
+    if (ST.open) showSection('translation');
+  } },
+    h('option', { value: 'google', text: 'Google (free, no key)' }),
+    h('option', { value: 'langbly', text: 'Langbly' }),
+    h('option', { value: 'deepl', text: 'DeepL' }));
+  prov.value = t.provider || 'google';
+  const lang = h('input', { type: 'text', class: 'in narrow', value: (t.target_lang || 'en').toUpperCase(), maxlength: 12, 'aria-label': 'Target language code', spellcheck: 'false' });
+  lang.addEventListener('change', () => { const v = lang.value.trim().toUpperCase() || 'EN'; lang.value = v; saveTranslate({ target_lang: v }); });
+  const k = KEYED[prov.value];
+  let keyBox = null;
+  if (k) {
+    const isSet = !!t[k.set];
+    const key = h('input', { type: 'password', class: 'in', placeholder: isSet ? 'A key is saved (hidden)' : `${k.name} API key`, autocomplete: 'off', 'aria-label': `${k.name} API key` });
+    const keyBtn = h('button', { type: 'button', class: 'btn', text: 'Save key', onclick: async () => {
+      if (!key.value.trim()) return;
+      if (await saveSetting({ [k.field]: key.value.trim() }) && ST.open) showSection('translation');
+    } });
+    key.addEventListener('keydown', (e) => { if (e.key === 'Enter') keyBtn.click(); });
+    const keyClear = isSet ? h('button', { type: 'button', class: 'btn ghost danger-t', text: 'Remove key', onclick: async () => {
+      if (await saveSetting({ [k.field]: '' }) && ST.open) showSection('translation');
+    } }) : null;
+    keyBox = [
+      h('div', { class: 'lbl sec', text: `${k.name} key` }),
+      h('div', { class: 'row' }, key, keyBtn, keyClear),
+      h('p', { class: 'muted small', text: (isSet ? `A ${k.name} key is stored. ` : `No ${k.name} key stored yet; translation stays paused until you add one. `) + 'The key is write-only and never shown again. ' + k.hint }),
+    ];
+  }
+  return h('div', {}, secTitle('Translation', 'Translates item names, shop names and descriptions so you can browse in your own language.'),
+    TR.el,
+    field('Enable translation', 'Translations run in the background after each sync and import, and when items are added.', switchEl(t.enabled, (v) => saveTranslate({ enabled: v }), 'Enable translation')),
+    field('Provider', 'Only new texts use a newly chosen provider; existing translations are kept.', prov),
+    field('Target language', 'A language code such as EN, DE or FR.', lang),
+    keyBox);
+}
+
+let adultRevealed = false;
+function secAdult() {
+  const s = S.settings || {};
+  const n = (s.adult_keywords || []).length;
+  // Like a spoiler: the explicit words stay hidden until asked for.
+  const editor = chipEditor({ values: s.adult_keywords || [], placeholder: 'Add keyword, press Enter', onChange: (list) => saveSetting({ adult_keywords: list }) });
+  // While covered, keep the words out of Tab order and screen readers too.
+  editor.inert = !adultRevealed;
+  const box = h('div', { class: 'spoiler' + (adultRevealed ? ' shown' : '') },
+    editor,
+    h('button', { type: 'button', class: 'spoiler-cover', onclick: () => { adultRevealed = true; editor.inert = false; box.classList.add('shown'); box.querySelector('.chip-in')?.focus(); } },
+      icon('eye'), h('span', { text: `${plural(n, 'keyword', 'keywords')} hidden. Click to show.` })));
+  return h('div', {}, secTitle('Adult filter keywords', 'Items matching these keywords are flagged as adult (18+). The adult filter in the main bar can then show, blur, hide or isolate them.'),
+    box,
+    h('p', { class: 'muted small', text: 'Changes apply right away.' }));
+}
+
+function fmtMoney(n, cur) {
+  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency: cur, maximumFractionDigits: 0 }).format(n); }
+  catch { return `${Math.round(n).toLocaleString()} ${cur}`; }
+}
+function secLibrary() {
+  const box = h('div', { class: 'stats' }, h('p', { class: 'muted', text: 'Loading...' }));
+  api('/api/stats', { quiet: true }).then((st) => {
+    if (!st) return;
+    const tile = (l, v, sub) => h('div', { class: 'tile' }, h('div', { class: 'tile-v', text: v }), h('div', { class: 'lbl', text: l }), sub ? h('div', { class: 'muted small', text: sub }) : null);
+    const spent = Object.entries(st.spent || {});
+    const maxBar = (list) => Math.max(1, ...(list || []).map((x) => x.count));
+    const rank = (title, list, onPick) => h('div', { class: 'rank' }, h('div', { class: 'lbl', text: title }),
+      (list || []).length ? (list || []).slice(0, 10).map((x) => h('button', { type: 'button', class: 'rank-row', onclick: () => onPick(x.name) },
+        h('span', { class: 'rk-n', text: x.name }), h('span', { class: 'rk-c tnum', text: String(x.count) }),
+        h('span', { class: 'rk-bar' }, h('i', { style: `width:${Math.round((x.count / maxBar(list)) * 100)}%` })))) : h('p', { class: 'muted small', text: 'No data yet.' }));
+    fill(box, 
+      h('div', { class: 'tiles' },
+        tile('Items', (st.items ?? 0).toLocaleString(), `${st.avatars ?? 0} avatars · ${st.assets ?? 0} assets · ${st.custom ?? 0} custom`),
+        tile('Downloaded', fmtBytes(st.total_bytes), `${(st.downloaded_files ?? 0).toLocaleString()} of ${(st.file_count ?? 0).toLocaleString()} files`),
+        tile('Images', fmtBytes(st.image_bytes)),
+        tile('Shops', (st.shops ?? 0).toLocaleString())),
+      h('div', { class: 'lbl sec', text: 'Estimated spend' }),
+      spent.length ? h('div', { class: 'spend' }, spent.map(([c, n]) => h('div', { class: 'spend-i' }, h('b', { text: fmtMoney(n, c) })))) : h('p', { class: 'muted small', text: 'No price data yet.' }),
+      h('p', { class: 'muted small', text: 'Estimated from the current prices on item pages. Free items and items no longer for sale are left out; gifts, sales and variations may differ.' }),
+      h('div', { class: 'rank-grid' },
+        rank('Top shops', st.top_shops, (n) => { closeSettings(); setQuery('shop:' + quoteVal(n)); }),
+        rank('Top tags', st.top_tags, (n) => { closeSettings(); setQuery('tag:' + quoteVal(n)); })));
+  }).catch(() => fill(box, h('p', { class: 'muted', text: 'Could not load statistics.' })));
+  return h('div', {}, secTitle('Library stats'), box);
+}
+
+function secPaths() {
+  const s = S.settings || {};
+  const row = (label, value) => {
+    const inp = h('input', { type: 'text', class: 'in mono', readonly: true, value: value || '', 'aria-label': label });
+    return h('div', { class: 'field col' }, h('div', { class: 'f-t', text: label }),
+      h('div', { class: 'row' }, inp, h('button', { type: 'button', class: 'btn sm', text: 'Copy', onclick: async () => {
+        try { await navigator.clipboard.writeText(inp.value); toast('success', 'Copied.'); } catch { inp.select(); toast('info', 'Press Ctrl+C to copy.'); }
+      } })));
+  };
+  return h('div', {}, secTitle('Paths', 'Read-only. BoothManager is portable: these sit next to the executable.'),
+    row('Database folder', s.data_dir), row('Assets folder', s.assets_dir),
+    s.port ? h('p', { class: 'muted small', text: 'Local web UI port: ' + s.port }) : null);
+}
+
+function secAbout() {
+  const kb = (k, d) => h('div', { class: 'kb-row' }, h('kbd', { text: k }), h('span', { text: d }));
+  return h('div', {}, secTitle('About'),
+    h('div', { class: 'about-head' }, h('img', { src: 'icon.svg', alt: '', width: 48, height: 48 }),
+      h('div', {}, h('b', { class: 'about-name', text: 'BoothManager' }), h('div', { class: 'muted', text: 'Version ' + (S.status?.version || 'unknown') }))),
+    h('p', { class: 'muted', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; the only network traffic goes to booth.pm and, if you enable it, your chosen translation service.' }),
+    h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
+    h('div', { class: 'lbl sec', text: 'Keyboard' }),
+    kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Enter', 'Open the selected card'),
+    kb('Esc', 'Close the topmost window'), kb('Left / Right', 'Previous / next image in an item'),
+    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async () => {
+      const s = S.status || {};
+      const busy = s.sync?.running || s.downloads?.active || s.downloads?.queued;
+      if (!await confirmDialog('Quit BoothManager?', busy ? 'Downloads or a sync are still running. Unfinished downloads continue where they stopped next time.' : 'The app closes. Your library stays as it is.', 'Quit', true)) return;
+      try { await post('/api/quit'); } catch { return; }
+      document.body.replaceChildren(h('p', { class: 'muted', style: 'padding:40px;text-align:center', text: 'BoothManager has quit. You can close this tab.' }));
+    } }, h('span', { text: 'Quit BoothManager' }))));
+}
+const SECTION_FN = { account: secAccount, downloads: secDownloads, sync: secSync, import: secImport, translation: secTranslation, adult: secAdult, library: secLibrary, paths: secPaths, about: secAbout };
+
+/* ============================================================ live events + boot */
+async function loadStatus() {
+  try { onStatus(await api('/api/status', { quiet: true })); } catch { /* ignore */ }
+}
+function onStatus(s) {
+  if (!s) return;
+  const was = S.status?.sync?.running;
+  const trWas = S.status?.translate?.running;
+  S.status = s;
+  if (ST.open && ST.cur === 'translation') { if (trWas && !s.translate?.running) loadTrInfo(); else renderTrStatus(); }
+  renderSync(); renderDlBadge(); renderBanner(); updateFilterCounts();
+  if (!S.items.length && S.loaded) renderEmpty();
+  if (was && !s.sync.running) scheduleListReload(500);
+  if (DP.open) { renderDlSummary(); loadDownloadsThrottled(); }
+  if (ST.open && ST.cur === 'account' && S.settings && (S.settings.has_cookie !== s.has_cookie || S.settings.logged_in !== s.logged_in)) {
+    S.settings.has_cookie = s.has_cookie; S.settings.logged_in = s.logged_in;
+    if (!ST.pane.contains(document.activeElement)) showSection('account');
+  }
+}
+
+const lastDl = new Map();
+const pendingCards = new Set();
+const flushCards = throttleTrailing(async () => {
+  const ids = [...pendingCards].slice(0, 20);
+  ids.forEach((i) => pendingCards.delete(i));
+  await Promise.all(ids.map(async (id) => {
+    try { patchCard(await api('/api/items/' + ipath(id), { quiet: true })); } catch { /* ignore */ }
+  }));
+  if (pendingCards.size) flushCards();
+}, 1000);
+function onDownloadEvent(e) {
+  if (!e) return;
+  onModalDownload(e); onPanelDownload(e);
+  if (lastDl.get(e.id) !== e.state) {
+    lastDl.set(e.id, e.state);
+    if (e.item_id != null && S.items.some((x) => x.id === String(e.item_id))) { pendingCards.add(String(e.item_id)); flushCards(); }
+  }
+}
+function onItemEvent(e) {
+  if (!e) return;
+  if (e.id === '*') { scheduleListReload(); if (S.openId !== null) refreshOpen(); return; }
+  const id = String(e.id);
+  if (S.openId === id) refreshOpen();
+  if (S.items.some((x) => x.id === id)) { pendingCards.add(id); flushCards(); }
+  else scheduleListReload(1500);
+}
+
+let es = null, esTimer = 0, esDelay = 1000, esWasDown = false;
+function connectEvents() {
+  clearTimeout(esTimer);
+  try { es?.close(); } catch { /* ignore */ }
+  es = new EventSource('/api/events');
+  const parse = (fn) => (ev) => { let d; try { d = JSON.parse(ev.data); } catch { return; } fn(d); };
+  es.addEventListener('open', () => {
+    esDelay = 1000; setConnected(true);
+    if (esWasDown) { esWasDown = false; loadStatus(); loadItems({ silent: true }); if (S.openId !== null) refreshOpen(); if (DP.open) loadDownloads(); }
+  });
+  es.addEventListener('error', () => {
+    setConnected(false); esWasDown = true;
+    try { es.close(); } catch { /* ignore */ }
+    clearTimeout(esTimer);
+    esTimer = setTimeout(connectEvents, esDelay);
+    esDelay = Math.min(10000, Math.round(esDelay * 1.7));
+  });
+  es.addEventListener('status', parse(onStatus));
+  es.addEventListener('download', parse(onDownloadEvent));
+  es.addEventListener('item', parse(onItemEvent));
+  es.addEventListener('toast', parse((d) => toast(d.level, d.message)));
+}
+
+/* ---------- keyboard + history ---------- */
+document.addEventListener('keydown', (e) => {
+  const t = e.target;
+  const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+  if (e.key === 'Escape') {
+    // A menu opened with the mouse has no focus; Escape closes just the menu, not the modal below it.
+    if (ctxMenu) { closeMenu(); e.preventDefault(); return; }
+    if (openPop) { closePop(); e.preventDefault(); return; }
+    const top = layers[layers.length - 1];
+    if (top) { e.preventDefault(); top.close(); } else if (typing) t.blur();
+    return;
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  const top = layers[layers.length - 1];
+  if (top) { if (top.key && top.key(e)) e.preventDefault(); return; }
+  if (e.key === '/') { e.preventDefault(); el.q.focus(); el.q.select(); return; }
+  if (gridKey(e)) e.preventDefault();
+});
+
+function syncFromUrl() {
+  const p = new URLSearchParams(location.search);
+  const q = p.get('q') || '';
+  if (q !== S.q) { S.q = q; el.q.value = q; el.qClear.hidden = !q; loadItems(); }
+  const id = p.get('id');
+  if (id) { if (id !== S.openId) openItem(id, { fromUrl: true }); } else hideItem();
+}
+window.addEventListener('popstate', syncFromUrl);
+
+if (history.state && history.state.bmModal) history.replaceState(null, '', location.href);
+setConnected(true);
+loadStatus();
+loadItems();
+connectEvents();
+if (URLQ.get('id')) openItem(URLQ.get('id'), { fromUrl: true });

@@ -1,0 +1,592 @@
+//! Read models for the API: item summaries, search/filter/sort, item details.
+
+use crate::items::local_images;
+use crate::state::AppRef;
+use anyhow::{anyhow, Result};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+const PATH_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+pub fn enc(s: &str) -> String {
+    utf8_percent_encode(s, PATH_SET).to_string()
+}
+
+pub fn media_url(id: &str, rel: &str) -> String {
+    let parts: Vec<String> = rel.split('/').map(enc).collect();
+    format!("/media/{}/{}", enc(id), parts.join("/"))
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Summary {
+    pub id: String,
+    pub booth_id: Option<i64>,
+    pub source: String,
+    pub name: String,
+    pub name_en: Option<String>,
+    pub shop_name: Option<String>,
+    pub shop_name_en: Option<String>,
+    pub thumb_url: Option<String>,
+    pub accent: Option<String>,
+    pub is_avatar: bool,
+    pub is_adult: bool,
+    pub price: Option<String>,
+    pub wish_count: Option<i64>,
+    pub published_at: Option<String>,
+    pub added_at: i64,
+    pub library_order: Option<i64>,
+    pub size_bytes: i64,
+    pub file_count: i64,
+    pub dl_state: &'static str,
+    pub has_update: bool,
+    pub favorite: bool,
+    pub delisted: bool,
+    pub related_count: i64,
+    /// The name the user gave the item (Rename). Shown instead of the title and the automatic short name.
+    pub display_name: Option<String>,
+    /// Avatars only: just the avatar's name, without the title's noise (Latin script preferred).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
+    /// Avatars only: the name in its original script (for when English titles are off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_name_ja: Option<String>,
+    #[serde(skip)]
+    pub tags: Vec<String>,
+    #[serde(skip)]
+    pub aliases: Vec<String>,
+    #[serde(skip)]
+    pub price_value: Option<f64>,
+    #[serde(skip)]
+    pub price_currency: Option<String>,
+    #[serde(skip)]
+    pub image_bytes: i64,
+}
+
+pub fn adult_regex(keywords: &[String]) -> Option<Regex> {
+    let parts: Vec<String> = keywords.iter().map(|k| k.trim()).filter(|k| !k.is_empty()).map(regex::escape).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Regex::new(&format!("(?i){}", parts.join("|"))).ok()
+}
+
+const SUMMARY_SQL: &str = "
+SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
+       i.thumb_src, i.thumb_v, i.card_thumb, i.images, i.accent, i.is_avatar, i.is_adult, i.price, i.wish_count,
+       i.published_at, i.added_at, i.library_order, i.favorite, i.delisted,
+       COALESCE(lf.bytes, 0), COALESCE(lf.n, 0),
+       COALESCE(d.total, 0), COALESCE(d.done, 0), COALESCE(d.active, 0), COALESCE(d.upd, 0),
+       COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
+       i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name
+FROM items i
+LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
+LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
+LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files GROUP BY item_id) lf ON lf.item_id = i.id
+LEFT JOIN (SELECT item_id,
+              SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,
+              SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END) done,
+              SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
+              SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
+           FROM downloadables GROUP BY item_id) d ON d.item_id = i.id
+LEFT JOIN (SELECT src, COUNT(*) n FROM relations GROUP BY src) rs ON rs.src = i.id
+LEFT JOIN (SELECT dst, COUNT(*) n FROM relations GROUP BY dst) rd ON rd.dst = i.id
+";
+
+fn thumb_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> Option<String> {
+    if thumb_src.is_some() {
+        return Some(format!("/thumbs/{}.jpg?v={v}", enc(id)));
+    }
+    let remote: Vec<String> = serde_json::from_str(images).unwrap_or_default();
+    remote.into_iter().next().or_else(|| card.clone())
+}
+
+pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
+    let sql = format!("{SUMMARY_SQL} {where_sql}");
+    let mut st = conn.prepare(&sql)?;
+    let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
+    all_args.extend_from_slice(args);
+    let rows = st.query_map(all_args.as_slice(), |r| {
+        let id: String = r.get(0)?;
+        let thumb_src: Option<String> = r.get(7)?;
+        let images: String = r.get(10)?;
+        let card: Option<String> = r.get(9)?;
+        let name: String = r.get(3)?;
+        let is_adult_flag: bool = r.get(13)?;
+        let lf_n: i64 = r.get(22)?;
+        let total: i64 = r.get(23)?;
+        let done: i64 = r.get(24)?;
+        let active: i64 = r.get(25)?;
+        let upd: i64 = r.get(26)?;
+        let dl_state = if active > 0 {
+            "downloading"
+        } else if total == 0 {
+            if lf_n > 0 { "complete" } else { "no_files" }
+        } else if done >= total {
+            "complete"
+        } else if done == 0 && lf_n == 0 {
+            "none"
+        } else {
+            "partial"
+        };
+        let tags: Vec<String> = serde_json::from_str(&r.get::<_, String>(28)?).unwrap_or_default();
+        Ok(Summary {
+            thumb_url: thumb_url(&id, &thumb_src, r.get(8)?, &images, &card),
+            booth_id: r.get(1)?,
+            source: r.get(2)?,
+            name_en: r.get(4)?,
+            shop_name: r.get(5)?,
+            shop_name_en: r.get(6)?,
+            accent: r.get(11)?,
+            is_avatar: r.get(12)?,
+            is_adult: is_adult_flag || adult.as_ref().is_some_and(|re| re.is_match(&name)),
+            price: r.get(14)?,
+            wish_count: r.get(15)?,
+            published_at: r.get(16)?,
+            added_at: r.get(17)?,
+            library_order: r.get(18)?,
+            favorite: r.get(19)?,
+            delisted: r.get(20)?,
+            size_bytes: r.get(21)?,
+            file_count: total + (lf_n - done).max(0),
+            dl_state,
+            has_update: upd > 0,
+            related_count: r.get(27)?,
+            display_name: r.get::<_, Option<String>>(33)?.filter(|s| !s.trim().is_empty()),
+            short_name: None,
+            short_name_ja: None,
+            tags,
+            aliases: serde_json::from_str(&r.get::<_, String>(29)?).unwrap_or_default(),
+            price_value: r.get(30)?,
+            price_currency: r.get(31)?,
+            image_bytes: r.get(32)?,
+            name,
+            id,
+        })
+    })?;
+    Ok(rows
+        .filter_map(|r| r.ok())
+        .map(|mut s| {
+            // Custom items keep the name their owner gave them.
+            if s.is_avatar && s.source != "custom" {
+                let n = crate::names::avatar(&s.name, s.name_en.as_deref());
+                s.short_name = n.latin.clone().or_else(|| n.native.clone());
+                s.short_name_ja = n.native.or(n.latin);
+            }
+            s
+        })
+        .collect())
+}
+
+pub fn summary(app: &AppRef, id: &str) -> Option<Summary> {
+    let adult = adult_regex(&app.cfg().adult_keywords);
+    let lang = app.lang();
+    summaries(&app.db(), &lang, &adult, "WHERE i.id = ?2", &[&id]).ok()?.into_iter().next()
+}
+
+// ---------- search ----------
+
+#[derive(Debug, PartialEq)]
+struct Term {
+    neg: bool,
+    key: Option<String>,
+    value: String,
+}
+
+fn tokenize(q: &str) -> Vec<Term> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let mut neg = false;
+        if chars[i] == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+            neg = true;
+            i += 1;
+        }
+        let mut tok = String::new();
+        let mut key = None;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            if chars[i] == '"' {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    tok.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if chars[i] == ':' && key.is_none() && !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphabetic()) {
+                key = Some(tok.to_ascii_lowercase());
+                tok.clear();
+                i += 1;
+                continue;
+            }
+            tok.push(chars[i]);
+            i += 1;
+        }
+        if let Some(k) = &key {
+            if !["shop", "author", "tag", "rel", "id", "is"].contains(&k.as_str()) {
+                tok = format!("{k}:{tok}");
+                key = None;
+            }
+        }
+        if !tok.is_empty() {
+            out.push(Term { neg, key, value: tok });
+        }
+    }
+    out
+}
+
+fn fts_ids(conn: &Connection, text: &str) -> Result<HashSet<String>> {
+    let q = format!("\"{}\"", text.replace('"', "\"\""));
+    let mut st = conn.prepare("SELECT id FROM items_fts WHERE items_fts MATCH ?")?;
+    let v = st.query_map([q], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+    Ok(v)
+}
+
+pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Summary>> {
+    let adult_re = adult_regex(&app.cfg().adult_keywords);
+    let lang = app.lang();
+    let db = app.db();
+    let mut items = summaries(&db, &lang, &adult_re, "", &[])?;
+    let get = |k: &str| p.get(k).map(|s| s.as_str()).unwrap_or("");
+
+    match get("type") {
+        "avatar" => items.retain(|i| i.is_avatar),
+        "asset" => items.retain(|i| !i.is_avatar),
+        _ => {}
+    }
+    match get("status") {
+        "downloaded" => items.retain(|i| i.dl_state == "complete"),
+        "not_downloaded" => items.retain(|i| matches!(i.dl_state, "none" | "partial")),
+        "updates" => items.retain(|i| i.has_update),
+        "favorites" => items.retain(|i| i.favorite),
+        "delisted" => items.retain(|i| i.delisted),
+        "custom" => items.retain(|i| i.source == "custom"),
+        _ => {}
+    }
+    match get("adult") {
+        "hide" => items.retain(|i| !i.is_adult),
+        "only" => items.retain(|i| i.is_adult),
+        _ => {}
+    }
+
+    for term in tokenize(get("q")) {
+        let v = term.value.to_lowercase();
+        let keep: Box<dyn Fn(&Summary) -> bool> = match term.key.as_deref() {
+            Some("shop" | "author") => Box::new(move |i: &Summary| {
+                i.shop_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                    || i.shop_name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+            }),
+            Some("tag") => Box::new(move |i: &Summary| i.tags.iter().any(|t| t.to_lowercase() == v)
+                || i.tags.iter().any(|t| t.to_lowercase().contains(&v))),
+            Some("id") => Box::new(move |i: &Summary| i.id.to_lowercase() == v),
+            Some("rel") => {
+                let mut set: HashSet<String> = HashSet::from([term.value.clone()]);
+                let mut st = db.prepare("SELECT src FROM relations WHERE dst=?1 UNION SELECT dst FROM relations WHERE src=?1")?;
+                set.extend(st.query_map([&term.value], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+                Box::new(move |i: &Summary| set.contains(&i.id))
+            }
+            Some("is") => Box::new(move |i: &Summary| match v.as_str() {
+                "avatar" => i.is_avatar,
+                "asset" => !i.is_avatar,
+                "adult" | "nsfw" => i.is_adult,
+                "fav" | "favorite" => i.favorite,
+                "update" | "updates" => i.has_update,
+                "delisted" => i.delisted,
+                "missing" => matches!(i.dl_state, "none" | "partial"),
+                "downloaded" => i.dl_state == "complete",
+                "custom" => i.source == "custom",
+                "gift" => i.source == "gift",
+                "free" => i.source == "free",
+                "manual" | "added" => i.source == "manual",
+                _ => true,
+            }),
+            _ => {
+                if v.chars().count() >= 3 {
+                    let ids = fts_ids(&db, &term.value)?;
+                    Box::new(move |i: &Summary| ids.contains(&i.id))
+                } else {
+                    Box::new(move |i: &Summary| {
+                        i.name.to_lowercase().contains(&v)
+                            || i.name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || i.shop_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || i.tags.iter().any(|t| t.to_lowercase().contains(&v))
+                            || i.aliases.iter().any(|t| t.to_lowercase().contains(&v))
+                            || i.id == v
+                    })
+                }
+            }
+        };
+        items.retain(|i| keep(i) != term.neg);
+    }
+    drop(db);
+
+    let desc = get("order") != "asc";
+    let disp = |i: &Summary| {
+        i.display_name.clone().or_else(|| i.short_name.clone()).or_else(|| i.name_en.clone()).unwrap_or_else(|| i.name.clone()).to_lowercase()
+    };
+    match get("sort") {
+        "added" => items.sort_by_key(|i| i.added_at),
+        "name" => items.sort_by_cached_key(disp),
+        "published" => items.sort_by(|a, b| a.published_at.cmp(&b.published_at)),
+        "size" => items.sort_by_key(|i| i.size_bytes),
+        "price" => items.sort_by(|a, b| a.price_value.unwrap_or(-1.0).total_cmp(&b.price_value.unwrap_or(-1.0))),
+        "wishes" => items.sort_by_key(|i| i.wish_count.unwrap_or(-1)),
+        "shop" => items.sort_by_cached_key(|i| i.shop_name.clone().unwrap_or_default().to_lowercase()),
+        _ => {
+            // library: 0 = newest purchase. "desc" (default) = newest first; items not in the library last.
+            items.sort_by_key(|i| (i.library_order.is_none(), std::cmp::Reverse(i.library_order.unwrap_or(0)), i.added_at));
+        }
+    }
+    if desc {
+        items.reverse();
+    }
+    if get("sort") == "library" || get("sort").is_empty() {
+        // keep unlisted (local/custom) items at the end in both directions
+        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.library_order.is_some());
+        a.extend(b);
+        items = a;
+    }
+    Ok(items)
+}
+
+// ---------- details ----------
+
+static VRC_AVATAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https://vrchat\.com/home/avatar/avtr_[a-f0-9-]+").unwrap());
+static VRC_WORLD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"https://vrchat\.com/home/(?:world/|launch\?worldId=)wrld_[a-f0-9-]+").unwrap());
+static FACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)face[\s_-]*tracking|フェイストラッキング|顔トラッキング").unwrap());
+static QUEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bquest\b|android|クエスト|モバイル").unwrap());
+static MOCHI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)mochifitt|モチフィッタ").unwrap());
+
+fn mini(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: &[String]) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(s) = summaries(conn, lang, adult, "WHERE i.id = ?2", &[id])?.into_iter().next() {
+            // Full summaries: related tiles get the same context menu as grid cards.
+            out.push(serde_json::to_value(&s)?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn downloadable_json(app: &AppRef, r: &rusqlite::Row, item_id: &str) -> rusqlite::Result<Value> {
+    let id: i64 = r.get("id")?;
+    let state: String = r.get("state")?;
+    let filename: Option<String> = r.get("filename")?;
+    let mut bytes_done: i64 = r.get("bytes_done")?;
+    let mut size: Option<i64> = r.get("size")?;
+    if state == "downloading" {
+        if let Some((b, s)) = app.downloads.live_progress(id) {
+            bytes_done = b as i64;
+            size = s.map(|x| x as i64).or(size);
+        }
+    }
+    let url = (state == "done").then(|| filename.as_deref().map(|f| media_url(item_id, &format!("Binary/{f}")))).flatten();
+    Ok(json!({
+        "id": id, "label": r.get::<_, Option<String>>("label")?, "filename": filename, "size": size,
+        "bytes_done": bytes_done, "state": state, "error": r.get::<_, Option<String>>("error")?,
+        "removed": r.get::<_, bool>("removed")?, "is_new": r.get::<_, bool>("is_new")?,
+        "first_seen": r.get::<_, i64>("first_seen")?, "downloaded_at": r.get::<_, Option<i64>>("downloaded_at")?,
+        "url": url,
+    }))
+}
+
+pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
+    let s = summary(app, id).ok_or_else(|| anyhow!("item not found"))?;
+    let adult = adult_regex(&app.cfg().adult_keywords);
+    let lang = app.lang();
+    let dir = app.paths.item_dir(id);
+    let db = app.db();
+    let (description, url, shop_url, category, images, note): (Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
+        db.query_row(
+            "SELECT description, url, shop_url, category, images, note FROM items WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
+    let description_en = description.as_deref().and_then(|d| crate::db::translation(&db, d, &lang));
+    let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
+    let local = local_images(&dir, &remote);
+    let mut imgs: Vec<String> = local.iter().map(|n| media_url(id, n)).collect();
+    for r in &remote {
+        let present = crate::items::image_file_name(r).is_some_and(|n| local.contains(&n));
+        if !present {
+            imgs.push(r.clone());
+        }
+    }
+
+    let downloadables: Vec<Value> = {
+        let mut st = db.prepare("SELECT * FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
+        let v = st.query_map([id], |r| downloadable_json(app, r, id))?.filter_map(|r| r.ok()).collect();
+        v
+    };
+    let claimed: HashSet<String> = downloadables
+        .iter()
+        .filter(|d| d["state"] == "done")
+        .filter_map(|d| d["filename"].as_str().map(str::to_string))
+        .collect();
+    let local_files: Vec<Value> = {
+        let mut st = db.prepare("SELECT name, size FROM local_files WHERE item_id=? ORDER BY name")?;
+        let v = st
+            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(n, _)| !claimed.contains(n))
+            .map(|(n, sz)| {
+                let base = n.rsplit('/').next().unwrap_or(&n).to_string();
+                json!({"name": base, "path": n, "size": sz, "url": media_url(id, &format!("Binary/{n}"))})
+            })
+            .collect();
+        v
+    };
+    let col = |sql: &str| -> Result<Vec<String>> {
+        let mut st = db.prepare(sql)?;
+        let v = st.query_map([id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        Ok(v)
+    };
+    let avatar_ids = col("SELECT dst FROM relations WHERE src=?")?;
+    let asset_ids = col("SELECT src FROM relations WHERE dst=?")?;
+    let shop_ids: Vec<String> = match &s.shop_name {
+        Some(shop) => {
+            let mut st = db.prepare("SELECT id FROM items WHERE shop_name=? AND id<>? ORDER BY COALESCE(library_order, 1e9) LIMIT 24")?;
+            let v = st.query_map(params![shop, id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+            v
+        }
+        None => vec![],
+    };
+    let avatars = mini(&db, &lang, &adult, &avatar_ids)?;
+    let assets = mini(&db, &lang, &adult, &asset_ids)?;
+    let more = mini(&db, &lang, &adult, &shop_ids)?;
+    drop(db);
+
+    let desc = description.clone().unwrap_or_default();
+    let hay = format!("{} {} {} {}", s.name, s.tags.join(" "), desc, description_en.clone().unwrap_or_default());
+    let mut v = serde_json::to_value(&s)?;
+    let o = v.as_object_mut().unwrap();
+    o.insert("description".into(), json!(description));
+    o.insert("description_en".into(), json!(description_en));
+    o.insert("url".into(), json!(url.or_else(|| s.booth_id.map(|b| format!("https://booth.pm/items/{b}")))));
+    o.insert("shop_url".into(), json!(shop_url));
+    o.insert("category".into(), json!(category));
+    o.insert("tags".into(), json!(s.tags));
+    o.insert("images".into(), json!(imgs));
+    o.insert("downloadables".into(), json!(downloadables));
+    o.insert("local_files".into(), json!(local_files));
+    o.insert("avatars".into(), json!(avatars));
+    o.insert("assets".into(), json!(assets));
+    o.insert("more_by_shop".into(), json!(more));
+    o.insert("vrc_avatar".into(), json!(VRC_AVATAR.find(&desc).map(|m| m.as_str())));
+    o.insert("vrc_world".into(), json!(VRC_WORLD.find(&desc).map(|m| m.as_str())));
+    o.insert(
+        "features".into(),
+        json!({"face_tracking": FACE.is_match(&hay), "quest": QUEST.is_match(&hay), "mochi": MOCHI.is_match(&hay)}),
+    );
+    o.insert("note".into(), json!(note));
+    o.insert("aliases".into(), json!(s.aliases));
+    o.insert("folder".into(), json!(format!("Assets/{id}")));
+    Ok(v)
+}
+
+pub fn downloadable(app: &AppRef, id: i64) -> Result<Value> {
+    let db = app.db();
+    let item_id: String = db
+        .query_row("SELECT item_id FROM downloadables WHERE id=?", [id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| anyhow!("file not found"))?;
+    let v = db.query_row("SELECT * FROM downloadables WHERE id=?", [id], |r| downloadable_json(app, r, &item_id))?;
+    Ok(v)
+}
+
+pub fn stats(app: &AppRef) -> Result<Value> {
+    let adult = adult_regex(&app.cfg().adult_keywords);
+    let lang = app.lang();
+    let db = app.db();
+    let items = summaries(&db, &lang, &adult, "", &[])?;
+    let mut spent: HashMap<String, f64> = HashMap::new();
+    let mut shops: HashMap<String, i64> = HashMap::new();
+    let mut tags: HashMap<String, i64> = HashMap::new();
+    for i in &items {
+        if !matches!(i.source.as_str(), "custom" | "free" | "manual") {
+            // Shops set 9,999,999 JPY (Booth's maximum) to stop sales; that is not what anyone paid.
+            if let (Some(v), Some(c)) = (i.price_value.filter(|v| *v < 1_000_000.0), &i.price_currency) {
+                *spent.entry(c.clone()).or_default() += v;
+            }
+        }
+        if let Some(s) = &i.shop_name {
+            *shops.entry(s.clone()).or_default() += 1;
+        }
+        for t in &i.tags {
+            *tags.entry(t.clone()).or_default() += 1;
+        }
+    }
+    let top = |m: HashMap<String, i64>, n: usize| -> Vec<Value> {
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.into_iter().take(n).map(|(name, count)| json!({"name": name, "count": count})).collect()
+    };
+    // Both counts are over Booth downloadables so "x of y files" compares like with like.
+    let file_count: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE removed=0 OR state='done'", [], |r| r.get(0))?;
+    let downloaded: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE state='done'", [], |r| r.get(0))?;
+    let shop_n = shops.len();
+    Ok(json!({
+        "items": items.len(),
+        "avatars": items.iter().filter(|i| i.is_avatar).count(),
+        "assets": items.iter().filter(|i| !i.is_avatar).count(),
+        "custom": items.iter().filter(|i| i.source == "custom").count(),
+        "total_bytes": items.iter().map(|i| i.size_bytes).sum::<i64>(),
+        "image_bytes": items.iter().map(|i| i.image_bytes).sum::<i64>(),
+        "file_count": file_count,
+        "downloaded_files": downloaded,
+        "spent": spent,
+        "shops": shop_n,
+        "top_shops": top(shops, 15),
+        "top_tags": top(tags, 30),
+        "oldest_purchase_order": items.iter().filter_map(|i| i.library_order).max(),
+    }))
+}
+
+pub fn facets(app: &AppRef) -> Result<Value> {
+    let db = app.db();
+    let mut shops: HashMap<String, i64> = HashMap::new();
+    let mut tags: HashMap<String, i64> = HashMap::new();
+    let mut st = db.prepare("SELECT shop_name, tags FROM items")?;
+    for row in st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
+        let (shop, t) = row?;
+        if let Some(s) = shop {
+            *shops.entry(s).or_default() += 1;
+        }
+        for tag in serde_json::from_str::<Vec<String>>(&t).unwrap_or_default() {
+            *tags.entry(tag).or_default() += 1;
+        }
+    }
+    let sorted = |m: HashMap<String, i64>, n: usize| -> Vec<Value> {
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v.into_iter().take(n).map(|(name, count)| json!({"name": name, "count": count})).collect()
+    };
+    Ok(json!({ "shops": sorted(shops, 100000), "tags": sorted(tags, 300) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tokenizes() {
+        let t = tokenize(r#"shop:"foo bar" -is:adult hoodie tag:衣装 http://x"#);
+        assert_eq!(t[0], Term { neg: false, key: Some("shop".into()), value: "foo bar".into() });
+        assert_eq!(t[1], Term { neg: true, key: Some("is".into()), value: "adult".into() });
+        assert_eq!(t[2], Term { neg: false, key: None, value: "hoodie".into() });
+        assert_eq!(t[3], Term { neg: false, key: Some("tag".into()), value: "衣装".into() });
+        assert_eq!(t[4], Term { neg: false, key: None, value: "http://x".into() });
+    }
+}

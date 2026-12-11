@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0b0d">
+  <title>BoothManager</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <!-- The Inter web font stylesheet is added by app.js so an offline machine never blocks rendering. -->
+</head>
+<body>
+  <header class="top" id="top">
+    <div class="bar-row">
+      <a class="brand" href="./" aria-label="BoothManager">
+        <img src="icon.svg" alt="" width="28" height="28">
+        <span>BoothManager</span>
+      </a>
+      <div class="search" role="search">
+        <span class="search-ic" id="searchIc"></span>
+        <input id="q" type="text" placeholder="Search your library  ( / )" autocomplete="off" spellcheck="false" aria-label="Search your library">
+        <button id="qClear" class="icon-btn sm" type="button" aria-label="Clear search" hidden></button>
+        <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false"></button>
+        <div id="qHelp" class="pop help-pop" hidden></div>
+      </div>
+      <div class="actions">
+        <span id="conn" class="conn" hidden></span>
+        <button id="filtBtn" class="btn" type="button" aria-label="Filters" aria-expanded="false" hidden></button>
+        <div id="filtPop" class="pop filt-pop" hidden></div>
+        <button id="addBtn" class="btn" type="button" aria-label="Add item"></button>
+        <div class="split">
+          <button id="syncBtn" class="btn split-l" type="button"></button>
+          <button id="syncMenuBtn" class="btn split-r" type="button" aria-label="More sync options" aria-expanded="false"></button>
+          <div id="syncMenu" class="pop sync-pop" hidden></div>
+        </div>
+        <button id="dlBtn" class="btn" type="button" aria-label="Downloads"></button>
+        <button id="setBtn" class="btn" type="button" aria-label="Settings"></button>
+      </div>
+    </div>
+    <div id="syncStrip" class="sync-strip" hidden></div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main id="main">
+    <section id="filters" class="filters" aria-label="Filters"></section>
+    <div id="empty" class="empty" hidden></div>
+    <ul id="grid" class="grid" aria-label="Library"></ul>
+  </main>
+
+  <noscript><p style="padding:40px;text-align:center">BoothManager needs JavaScript.</p></noscript>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,203 @@
+# BoothManager local API
+
+`BoothManager.exe` serves the web UI and this API on `http://127.0.0.1:<port>` (default 4170).
+All responses are JSON unless noted. Every non-GET request **must** send the header `X-BM: 1`
+(CSRF guard: a custom header forces a CORS preflight that the server never approves).
+Errors: HTTP 4xx/5xx with `{"error": "message"}`.
+
+Timestamps are unix seconds. Sizes are bytes. `null` means unknown.
+
+## Types
+
+```ts
+type DlState = "available" | "queued" | "downloading" | "done" | "failed" | "ignored";
+// Aggregate download state of an item:
+type ItemDlState = "no_files" | "none" | "partial" | "complete" | "downloading";
+
+interface ItemSummary {
+  id: string;              // Booth item id ("5541093") or custom folder name
+  booth_id: number | null; // null for custom items
+  source: "library" | "gift" | "free" | "local" | "custom" | "manual"; // manual = added by link
+  name: string;            // original (usually Japanese) name
+  name_en: string | null;  // translated name, if translation is enabled and done
+  display_name: string | null; // name the user set with Rename; the UI shows it instead of everything else
+  short_name?: string;     // avatars only (not custom): the avatar's own name pulled out of the title, Latin script preferred
+  short_name_ja?: string;  // the same, native script preferred. Both absent when no name could be isolated
+  shop_name: string | null;
+  shop_name_en: string | null;
+  thumb_url: string | null;  // "/thumbs/<id>.jpg?v=..", null when no image at all
+  accent: string | null;     // "#aabbcc" accent colour from the thumbnail
+  is_avatar: boolean;
+  is_adult: boolean;
+  price: string | null;      // display string, e.g. "1,250 JPY", "FREE"
+  wish_count: number | null;
+  published_at: string | null; // ISO date
+  added_at: number;          // first time BoothManager saw the item
+  library_order: number | null; // 0 = most recent purchase
+  size_bytes: number;        // total size of downloaded files
+  file_count: number;        // downloadables + local extra files
+  dl_state: ItemDlState;
+  has_update: boolean;       // a new downloadable appeared after the item was first downloaded
+  favorite: boolean;
+  delisted: boolean;         // item page no longer available on Booth
+  related_count: number;
+}
+
+type ItemMini = ItemSummary; // related and same-shop tiles carry the full summary
+
+interface Downloadable {
+  id: number;              // Booth downloadable id
+  label: string | null;    // file name as shown in the Booth library
+  filename: string | null; // actual file name on disk / from the signed URL
+  size: number | null;     // total bytes if known
+  bytes_done: number;
+  state: DlState;
+  error: string | null;
+  removed: boolean;        // no longer listed in the Booth library (kept locally)
+  is_new: boolean;         // part of an update
+  first_seen: number;
+  downloaded_at: number | null;
+  url: string | null;      // "/media/<id>/Binary/<file>" when done
+}
+
+interface LocalFile { name: string; path: string; size: number; url: string; } // files in Binary/ not tied to a downloadable
+
+interface ItemDetail extends ItemSummary {
+  description: string | null;
+  description_en: string | null;
+  url: string | null;        // Booth page
+  shop_url: string | null;
+  category: string | null;
+  tags: string[];
+  images: string[];          // local "/media/..." urls first, remote urls for missing ones
+  downloadables: Downloadable[];
+  local_files: LocalFile[];
+  avatars: ItemMini[];       // for assets: avatars it is designed for
+  assets: ItemMini[];        // for avatars: compatible assets in the library
+  more_by_shop: ItemMini[];  // up to 24
+  vrc_avatar: string | null; // https://vrchat.com/home/avatar/avtr_...
+  vrc_world: string | null;
+  features: { face_tracking: boolean; quest: boolean; mochi: boolean; };
+  note: string;
+  aliases: string[];
+  folder: string;            // "Assets/5541093"
+}
+```
+
+## Endpoints
+
+### Status & live events
+- `GET /api/status` →
+  ```ts
+  {
+    version: string,
+    logged_in: boolean | null,   // null = not checked yet / no cookie
+    has_cookie: boolean,
+    sync: { running: boolean, phase: string, message: string, done: number, total: number,
+            last_finished: number | null, last_error: string | null },
+    downloads: { active: number, queued: number, failed: number, speed_bps: number, paused: boolean },
+    counts: { items: number, updates: number, not_downloaded: number },
+    translate: TranslateStatus
+  }
+  interface TranslateStatus {
+    running: boolean,
+    phase: string,               // "names" | "descriptions" while running
+    done: number, total: number, failed: number,
+    waiting: string | null,      // set while the provider asks to slow down, e.g. "Langbly asks to slow down. Continuing in 20 s."
+    last_error: string | null,   // why the last run stopped, null when it finished
+    last_finished: number | null, last_count: number
+  }
+  ```
+  `phase` is one of `idle, login, library, gifts, free, metadata, images, scan, relations, downloads, translate, import`.
+- `POST /api/window/focus` → `{ ok: boolean }`: brings the app window to the front; `ok` is false when the instance has no window (browser or headless mode). Used by a second launch.
+- `POST /api/pick-folder` body `{title?: string, start?: string}` → `{ path: string | null }`: shows the Windows folder picker
+  (owned by the app window, if there is one) and returns the chosen folder, or `null` on cancel. 409 while a picker is already open,
+  501 on other platforms. Used by Settings → Import.
+- `POST /api/quit` → `{ ok: true }`: exits the app shortly after answering.
+- `GET /api/events`: Server-Sent Events. Event names:
+  - `status`: same payload as `/api/status` (pushed on change, at most ~4/s)
+  - `download`: `{id, item_id, state, bytes_done, size, filename, error, speed_bps}` (progress, at most ~4/s per file)
+  - `item`: `{id}`. The item changed (refetch if it's open). `{id: "*"}` means the whole library changed (refetch the list)
+  - `toast`: `{level: "info"|"success"|"warn"|"error", message}`
+
+### Library
+- `GET /api/items?q=&type=&status=&adult=&sort=&order=` → `{ total: number, items: ItemSummary[] }` (whole result, no paging)
+  - `type`: `all` (default), `avatar`, `asset`
+  - `status`: `all` (default), `downloaded` (complete), `not_downloaded` (none/partial), `updates`, `favorites`, `delisted`, `custom`
+  - `adult`: `show` (default), `hide`, `only`
+  - `sort`: `library` (default, purchase order), `added`, `name`, `published`, `size`, `price`, `wishes`, `shop`. `order`: `desc` | `asc`
+  - `q` free text (full text search over names, translations, shop, tags, description, aliases) plus operators:
+    `shop:<text>` (alias `author:`), `tag:<text>`, `rel:<id>` (item + its related items), `id:<id>`,
+    `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual`. Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
+- `GET /api/items/:id` → `ItemDetail`
+- `POST /api/items/:id` body `{favorite?, note?, aliases?: string[], display_name?: string | null, dismiss_update?: true}` → `ItemDetail`.
+  `display_name` renames the item (`null` or `""` goes back to the automatic name, max 200 characters). Changing it or `aliases`
+  re-indexes the item for search and recomputes relations: an avatar's name and aliases are looked for in assets, and an asset's
+  name and aliases count as part of its text. Other items' links can change, so an `item` event with `id: "*"` follows.
+- `POST /api/items/:id/download` body `{ids?: number[]}` → `{queued: number}`. Queues all available/failed downloadables (or just `ids`).
+- `POST /api/items/:id/refresh` → `{ok: true}`. Refetches metadata and images from Booth.
+- `POST /api/items/add` body `{url: string}` → `ItemDetail & {queued?: number, existing?: true}`. Adds a Booth item by link or bare id
+  (source `manual`, e.g. a free item outside the purchase library): fetches details and images, links relations and, when logged in and
+  auto-download is on, queues its files. An item that is already in the library comes back with `existing: true` and is left unchanged.
+  400 for input that is not a Booth item link, 404 when Booth has no such item.
+- `POST /api/items/:id/remove` → `{ok: true}`. Deletes a `custom` or `manual` item: its folder in `Assets/` goes to the
+  Recycle Bin first, then the database rows and thumbnail are removed. 400 for other sources (sync would bring them back),
+  while the item has queued or running downloads, and when the Recycle Bin operation was cancelled (the item stays).
+- `POST /api/items/:id/upload?kind=image|file&name=<file name>&index=<n>` body: raw file bytes → `{name: string, size: number}`.
+  Custom items only, no size limit. Images (JPG, PNG, WebP, GIF) are saved as `image<index>.<ext>` in the item folder, files go to
+  `Binary/` with a sanitized name (an existing name gets " (1)" appended, nothing is overwritten).
+- `POST /api/items/:id/scan` → `ItemDetail`. Re-reads the item folder (descriptor, images, files), then rebuilds the thumbnail and relations.
+
+### Custom items
+Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloader format), images in the folder root and files in `Binary/`.
+- `POST /api/custom` body `{name: string, author?, description?, tags?: string[], is_avatar?, is_adult?, url?, price?}` → `ItemDetail`.
+  Creates the folder and descriptor; the id is `custom.<slug of the name>`. 400 without a name or for a `url` that isn't http(s).
+- `POST /api/custom/:id` body: same fields, any subset → `ItemDetail`. Updates the descriptor (other descriptor keys are kept).
+- `POST /api/custom/:id/remove-file` body `{kind: "image" | "file", name: string}` → `{ok: true}`. Moves one image (folder root)
+  or file (`Binary/`, may include sub folders) to the Recycle Bin. Path traversal is rejected.
+- `POST /api/items/:id/open` → `{ok: true}`. Opens the item folder in the file manager.
+- `POST /api/items/:id/relations` body `{action: "add" | "remove", target: string}` → `ItemDetail`. Manual relation pin or unpin.
+- `POST /api/downloadables/:id/:action` with action `download | cancel | ignore | unignore | reveal | delete` → `Downloadable`.
+  `reveal` shows the file in Explorer; `delete` deletes the local file (state goes back to `available`).
+- `GET /api/facets` → `{ shops: {name, count}[], tags: {name, count}[] }` (top 300 tags)
+- `GET /api/stats` →
+  `{items, avatars, assets, custom, total_bytes, image_bytes, file_count, downloaded_files, spent: {[currency]: number}, shops, top_shops: {name,count}[], top_tags: {name,count}[], oldest_purchase_order: number|null}`
+
+### Downloads
+- `GET /api/downloads` → `{ paused: boolean, active: DlRow[], queued: DlRow[], failed: DlRow[], recent: DlRow[] }`
+  where `DlRow = Downloadable & { item_id: string, item_name: string, item_name_en: string|null, item_display_name: string|null, thumb_url: string|null, speed_bps: number }`.
+  `recent` = last 50 completed.
+- `POST /api/downloads/pause`, `POST /api/downloads/resume`, `POST /api/downloads/retry-failed`, `POST /api/downloads/cancel-all` → `{ok: true}`
+- `POST /api/downloads/all` → `{queued: number}`. Queues every available downloadable in the library.
+
+### Sync
+- `POST /api/sync` body `{full?: boolean}` → `{started: boolean}`. A full sync refetches metadata for every item.
+- `POST /api/sync/cancel` → `{ok: true}`
+
+### Settings & login
+- `GET /api/settings` →
+  ```ts
+  {
+    has_cookie: boolean, cookie_hint: string | null,   // e.g. "…a1b2" (last 4 chars)
+    logged_in: boolean | null,
+    auto_download: "all" | "new_items" | "off",       // after sync: all missing files / only items never downloaded before / nothing
+    max_downloads: number,                              // parallel downloads, 1..8
+    sync_on_start: boolean,
+    sync_interval_hours: number,                        // 0 = off
+    translate: { enabled: boolean, provider: "google" | "langbly" | "deepl", target_lang: string, deepl_key_set: boolean, langbly_key_set: boolean },
+    adult_keywords: string[],
+    data_dir: string, assets_dir: string, port: number
+  }
+  ```
+- `POST /api/settings` body: any subset of the writable fields above, plus `deepl_key?: string`, `langbly_key?: string` (empty string removes the key) → settings
+- `GET /api/translate` → `{enabled: boolean, provider: string, status: TranslateStatus, missing: {names: number, descriptions: number}}`.
+  `missing` counts texts that still have no translation in the target language.
+- `POST /api/translate/start` → `{ok: true}`. Starts a translation run; if one is running, it picks up new texts when done.
+  400 while translation is off.
+- `POST /api/login` body `{cookie: string}` → `{ok: boolean, logged_in: boolean, error?: string}`
+  (validates against Booth and stores it; accepts the raw `_plaza_session_nktz7u` value or a whole `Cookie:` header string)
+- `POST /api/logout` → `{ok: true}`
+
+### Static
+- `/` → UI. `/media/<item_id>/<path>` → files under `Assets/<item_id>/` (Range supported).
+  `/thumbs/<item_id>.jpg` → generated square thumbnail (404 if none).

@@ -1,0 +1,393 @@
+//! One-time import of a BoothDownloader output folder (and BoothDownloader-web caches) into `Assets/`.
+
+use crate::db::now;
+use crate::state::AppRef;
+use anyhow::{bail, Context, Result};
+use regex::Regex;
+use rusqlite::params;
+use serde_json::{json, Value};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    Move,
+    Copy,
+}
+
+enum Entry {
+    Dir(String, PathBuf),
+    Zip(String, PathBuf),
+}
+
+/// Accepts the BoothDownloader folder or its `BoothDownloaderOut` subfolder.
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let p = path.to_path_buf();
+    if !p.is_dir() {
+        bail!("Folder not found: {}", p.display());
+    }
+    let sub = p.join("BoothDownloaderOut");
+    Ok(if sub.is_dir() { sub } else { p })
+}
+
+/// Refuses BoothManager's own Assets folder and folders inside it: importing them would move items onto themselves.
+fn not_assets(app: &AppRef, out: &Path) -> Result<()> {
+    if let (Ok(o), Ok(a)) = (fs::canonicalize(out), fs::canonicalize(&app.paths.assets)) {
+        if o.starts_with(&a) {
+            bail!("That is BoothManager's own Assets folder (or inside it). Choose the BoothDownloader folder instead.");
+        }
+    }
+    Ok(())
+}
+
+fn entries(out: &Path) -> Result<Vec<Entry>> {
+    let zip_re = Regex::new(r"^(\d+)\.zip$").unwrap();
+    let mut v = Vec::new();
+    for e in fs::read_dir(out)?.flatten() {
+        let Ok(name) = e.file_name().into_string() else { continue };
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            let p = e.path();
+            // Item folders contain metadata, images or a Binary folder.
+            let looks_like_item = name.chars().all(|c| c.is_ascii_digit())
+                || p.join("item_descriptor.json").exists()
+                || p.join("_BoothPage.json").exists()
+                || p.join("Binary").is_dir();
+            if looks_like_item {
+                v.push(Entry::Dir(name, p));
+            }
+        } else if let Some(c) = zip_re.captures(&name) {
+            v.push(Entry::Zip(c[1].to_string(), e.path()));
+        }
+    }
+    Ok(v)
+}
+
+fn drive_of(p: &Path) -> Option<String> {
+    let c = fs::canonicalize(p).ok()?;
+    match c.components().next()? {
+        Component::Prefix(pre) => Some(pre.as_os_str().to_string_lossy().to_ascii_lowercase()),
+        _ => Some("/".into()),
+    }
+}
+
+/// Describes what an import from `path` would do (shown before the user confirms).
+pub fn inspect(app: &AppRef, path: &str) -> Value {
+    let res = (|| -> Result<Value> {
+        let out = resolve(Path::new(path.trim().trim_matches('"')))?;
+        not_assets(app, &out)?;
+        let es = entries(&out)?;
+        let folders = es.iter().filter(|e| matches!(e, Entry::Dir(..))).count();
+        let zips = es.len() - folders;
+        let root = out.parent().unwrap_or(&out);
+        let existing = es
+            .iter()
+            .filter(|e| {
+                let id = match e {
+                    Entry::Dir(id, _) | Entry::Zip(id, _) => id,
+                };
+                app.paths.item_dir(id).exists()
+            })
+            .count();
+        Ok(json!({
+            "ok": true,
+            "folder": out.display().to_string(),
+            "folders": folders,
+            "zips": zips,
+            "existing": existing,
+            "has_cache": out.join("_BoothDownloadCache.json").exists(),
+            "has_web_data": root.join("web_data").is_dir(),
+            "same_drive": drive_of(&out).is_some() && drive_of(&out) == drive_of(&app.paths.assets),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({ "ok": false, "error": format!("{e:#}") }))
+}
+
+/// Starts the import in the background (shares the sync slot so both never run at once).
+pub fn start(app: &AppRef, path: &str, mode: Mode) -> Result<bool> {
+    let out = resolve(Path::new(path.trim().trim_matches('"')))?;
+    not_assets(app, &out)?;
+    {
+        let mut s = app.sync.lock().unwrap();
+        if s.running {
+            return Ok(false);
+        }
+        s.running = true;
+        s.last_error = None;
+    }
+    app.sync_cancel.store(false, Ordering::Relaxed);
+    app.set_phase("import", "Preparing import…", 0, 0);
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        let a = app2.clone();
+        let res = tokio::task::spawn_blocking(move || run(&a, &out, mode)).await;
+        let res = match res {
+            Ok(r) => r,
+            Err(e) => Err(anyhow::anyhow!("import crashed: {e}")),
+        };
+        {
+            let mut s = app2.sync.lock().unwrap();
+            s.running = false;
+            s.phase = "idle".into();
+            s.message.clear();
+            s.done = 0;
+            s.total = 0;
+            if let Err(e) = &res {
+                s.last_error = Some(format!("{e:#}"));
+            }
+        }
+        match res {
+            Ok(msg) => app2.toast("success", msg),
+            Err(e) => app2.toast("error", format!("Import failed: {e:#}")),
+        }
+        app2.emit("item", json!({ "id": "*" }));
+        app2.mark_status();
+        // Imported names and descriptions are usually Japanese.
+        crate::translate::spawn(&app2);
+        crate::thumbs::generate_missing(app2.clone()).await;
+    });
+    Ok(true)
+}
+
+/// Synchronous import, also used by the `import` command line mode.
+pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
+    let es = entries(out)?;
+    let total = es.len() as u64;
+    let verb = if mode == Mode::Move { "Moving" } else { "Copying" };
+    app.set_phase("import", format!("{verb} {total} items into Assets…"), 0, total);
+    let mut imported = Vec::new();
+    let mut failed = 0;
+    for (i, e) in es.iter().enumerate() {
+        if app.cancelled() {
+            bail!("cancelled after {} items", imported.len());
+        }
+        let (id, res) = match e {
+            Entry::Dir(id, p) => (id, transfer_dir(p, &app.paths.item_dir(id), mode)),
+            Entry::Zip(id, p) => (id, extract_zip(p, &app.paths.item_dir(id), mode)),
+        };
+        match res {
+            Ok(()) => imported.push(id.clone()),
+            Err(err) => {
+                failed += 1;
+                eprintln!("import {id}: {err:#}");
+            }
+        }
+        app.set_progress(i as u64 + 1, total);
+    }
+
+    // BoothDownloader's cache knows which downloadable id produced which file.
+    let cache = read_json(&out.join("_BoothDownloadCache.json"));
+    let dl_re = Regex::new(r"downloadables/(\d+)").unwrap();
+    if let Some(items) = cache.as_ref().and_then(|c| c.get("Items")).and_then(Value::as_object) {
+        let db = app.db();
+        let t = now();
+        for (id, v) in items {
+            let mut seen = Vec::new();
+            if let Some(files) = v.get("DownloadableFiles").and_then(Value::as_object) {
+                for (pos, (url, f)) in files.iter().enumerate() {
+                    let (Some(c), Some(f)) = (dl_re.captures(url), f.as_str()) else { continue };
+                    let dl: i64 = c[1].parse().unwrap_or(0);
+                    seen.push(dl);
+                    db.execute(
+                        "INSERT INTO downloadables(id, item_id, label, filename, first_seen, position) VALUES(?,?,?,?,?,?)
+                         ON CONFLICT(id) DO UPDATE SET filename=COALESCE(downloadables.filename, excluded.filename)",
+                        params![dl, id, f, f, t, pos as i64],
+                    )?;
+                }
+            }
+            if let Some(list) = v.get("Downloadables").and_then(Value::as_array) {
+                for (pos, url) in list.iter().filter_map(Value::as_str).enumerate() {
+                    if let Some(c) = dl_re.captures(url) {
+                        let dl: i64 = c[1].parse().unwrap_or(0);
+                        if !seen.contains(&dl) {
+                            db.execute(
+                                "INSERT OR IGNORE INTO downloadables(id, item_id, first_seen, position) VALUES(?,?,?,?)",
+                                params![dl, id, t, pos as i64],
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    app.set_phase("scan", "Indexing imported items…", 0, imported.len() as u64);
+    for (i, id) in imported.iter().enumerate() {
+        if let Err(e) = crate::scan::scan_item(app, id) {
+            eprintln!("scan {id}: {e:#}");
+        }
+        if i % 10 == 0 {
+            app.set_progress(i as u64, imported.len() as u64);
+        }
+    }
+
+    // BoothDownloader-web caches next to the output folder: English translations and aliases.
+    let mut extras = Vec::new();
+    if let Some(root) = out.parent() {
+        let web = root.join("web_data");
+        let n = import_web_data(app, &web).unwrap_or(0);
+        if n > 0 {
+            extras.push(format!("{n} translations/aliases"));
+        }
+    }
+    {
+        let lang = app.lang();
+        let db = app.db();
+        crate::db::reindex_all(&db, &lang)?;
+        crate::relations::recompute(&db, &lang)?;
+    }
+    let mut msg = format!("Imported {} item{}", imported.len(), if imported.len() == 1 { "" } else { "s" });
+    if !extras.is_empty() {
+        msg.push_str(&format!(" and {}", extras.join(", ")));
+    }
+    if failed > 0 {
+        msg.push_str(&format!(" ({failed} failed, see the console window)"));
+    }
+    Ok(msg)
+}
+
+fn read_json(p: &Path) -> Option<Value> {
+    serde_json::from_str(&fs::read_to_string(p).ok()?).ok()
+}
+
+fn import_web_data(app: &AppRef, web: &Path) -> Result<usize> {
+    if !web.is_dir() {
+        return Ok(0);
+    }
+    let bad = |s: &str| s.contains("Error 500") || s.contains("That's an error") || s.trim().is_empty();
+    let db = app.db();
+    let t = now();
+    let mut n = 0;
+    if let Some(Value::Object(m)) = read_json(&web.join("cache").join("translation_cache.json")) {
+        for (src, v) in m {
+            if let Some(en) = v.as_str().filter(|s| !bad(s)) {
+                n += db.execute(
+                    "INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)",
+                    params![src, en, t],
+                )?;
+            }
+        }
+    }
+    if let Some(Value::Object(m)) = read_json(&web.join("cache").join("descriptions_cache.json")) {
+        for (id, v) in m {
+            let Some(en) = v.as_str().filter(|s| !bad(s)) else { continue };
+            let desc: Option<String> = db.query_row("SELECT description FROM items WHERE id=?", [&id], |r| r.get(0)).ok().flatten();
+            if let Some(d) = desc {
+                n += db.execute(
+                    "INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)",
+                    params![d, en, t],
+                )?;
+            }
+        }
+    }
+    if let Some(Value::Object(m)) = read_json(&web.join("alias.json")) {
+        for (id, v) in m {
+            let mut list: Vec<String> = match v {
+                Value::String(s) => vec![s],
+                Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                _ => continue,
+            };
+            let cur: Option<String> = db.query_row("SELECT aliases FROM items WHERE id=?", [&id], |r| r.get(0)).ok();
+            let Some(cur) = cur else { continue };
+            let mut have: Vec<String> = serde_json::from_str(&cur).unwrap_or_default();
+            list.retain(|a| !have.contains(a));
+            if list.is_empty() {
+                continue;
+            }
+            n += list.len();
+            have.extend(list);
+            db.execute("UPDATE items SET aliases=? WHERE id=?", params![serde_json::to_string(&have)?, id])?;
+        }
+    }
+    Ok(n)
+}
+
+/// Moves (rename when possible) or copies an item folder, merging into an existing one without overwriting.
+fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<()> {
+    if mode == Mode::Move && !dst.exists() {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if fs::rename(src, dst).is_ok() {
+            return Ok(());
+        }
+    }
+    copy_tree(src, dst, mode == Mode::Move).with_context(|| format!("{} -> {}", src.display(), dst.display()))?;
+    if mode == Mode::Move {
+        remove_empty_dirs(src);
+    }
+    Ok(())
+}
+
+fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&from, &to, remove_src)?;
+        } else {
+            let same = to.exists() && fs::metadata(&to)?.len() == e.metadata()?.len();
+            if !to.exists() {
+                let tmp = to.with_extension("bm-import.tmp");
+                fs::copy(&from, &tmp)?;
+                fs::rename(&tmp, &to)?;
+            }
+            if remove_src && (same || fs::metadata(&to)?.len() == e.metadata()?.len()) {
+                fs::remove_file(&from)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_dirs(p: &Path) {
+    if let Ok(rd) = fs::read_dir(p) {
+        for e in rd.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                remove_empty_dirs(&e.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(p); // only succeeds when empty
+}
+
+fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
+    let f = fs::File::open(zip_path)?;
+    let mut z = zip::ZipArchive::new(io::BufReader::new(f))?;
+    fs::create_dir_all(dst)?;
+    for i in 0..z.len() {
+        let mut entry = z.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else { continue };
+        let target = dst.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        if target.exists() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = target.with_extension("bm-import.tmp");
+        let mut out = fs::File::create(&tmp)?;
+        io::copy(&mut entry, &mut out)?;
+        drop(out);
+        fs::rename(&tmp, &target)?;
+    }
+    if mode == Mode::Move {
+        fs::remove_file(zip_path)?;
+    }
+    Ok(())
+}
+
+pub fn parse_mode(s: &str) -> Mode {
+    if s.eq_ignore_ascii_case("copy") { Mode::Copy } else { Mode::Move }
+}
