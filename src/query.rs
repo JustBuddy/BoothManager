@@ -47,6 +47,8 @@ pub struct Summary {
     pub favorite: bool,
     pub delisted: bool,
     pub related_count: i64,
+    /// The user's labels on the item (ids), in label order.
+    pub labels: Vec<i64>,
     /// The name the user gave the item (Rename). Shown instead of the title and the automatic short name.
     pub display_name: Option<String>,
     /// Avatars only: just the avatar's name, without the title's noise (Latin script preferred).
@@ -82,7 +84,9 @@ SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        COALESCE(lf.bytes, 0), COALESCE(lf.n, 0),
        COALESCE(d.total, 0), COALESCE(d.done, 0), COALESCE(d.active, 0), COALESCE(d.upd, 0),
        COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
-       i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name
+       i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
+       (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
+          FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id)
 FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -156,6 +160,10 @@ pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql
             dl_state,
             has_update: upd > 0,
             related_count: r.get(27)?,
+            labels: r
+                .get::<_, Option<String>>(34)?
+                .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+                .unwrap_or_default(),
             display_name: r.get::<_, Option<String>>(33)?.filter(|s| !s.trim().is_empty()),
             short_name: None,
             short_name_ja: None,
@@ -235,7 +243,7 @@ fn tokenize(q: &str) -> Vec<Term> {
             i += 1;
         }
         if let Some(k) = &key {
-            if !["shop", "author", "tag", "rel", "id", "is"].contains(&k.as_str()) {
+            if !["shop", "author", "tag", "rel", "id", "is", "label"].contains(&k.as_str()) {
                 tok = format!("{k}:{tok}");
                 key = None;
             }
@@ -280,6 +288,17 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         "only" => items.retain(|i| i.is_adult),
         _ => {}
     }
+    // labels=3,7 (ids) and/or "none" for items without labels; label_mode=all needs every one, else any.
+    let wanted: Vec<&str> = get("labels").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if !wanted.is_empty() {
+        let none = wanted.contains(&"none");
+        let ids: Vec<i64> = wanted.iter().filter_map(|s| s.parse().ok()).collect();
+        if get("label_mode") == "all" {
+            items.retain(|i| if none { i.labels.is_empty() && ids.is_empty() } else { ids.iter().all(|l| i.labels.contains(l)) });
+        } else {
+            items.retain(|i| (none && i.labels.is_empty()) || ids.iter().any(|l| i.labels.contains(l)));
+        }
+    }
 
     for term in tokenize(get("q")) {
         let v = term.value.to_lowercase();
@@ -297,6 +316,17 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                 set.extend(st.query_map([&term.value], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
                 Box::new(move |i: &Summary| set.contains(&i.id))
             }
+            Some("label") => {
+                // The label with exactly that name, otherwise every label whose name contains it.
+                let all = crate::labels::list(&db)?;
+                let exact: Vec<i64> = all.iter().filter(|l| l.name.to_lowercase() == v).map(|l| l.id).collect();
+                let ids: HashSet<i64> = if exact.is_empty() {
+                    all.iter().filter(|l| l.name.to_lowercase().contains(&v)).map(|l| l.id).collect()
+                } else {
+                    exact.into_iter().collect()
+                };
+                Box::new(move |i: &Summary| i.labels.iter().any(|l| ids.contains(l)))
+            }
             Some("is") => Box::new(move |i: &Summary| match v.as_str() {
                 "avatar" => i.is_avatar,
                 "asset" => !i.is_avatar,
@@ -310,6 +340,8 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                 "gift" => i.source == "gift",
                 "free" => i.source == "free",
                 "manual" | "added" => i.source == "manual",
+                "labeled" | "labelled" => !i.labels.is_empty(),
+                "unlabeled" | "unlabelled" => i.labels.is_empty(),
                 _ => true,
             }),
             _ => {
@@ -330,6 +362,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         };
         items.retain(|i| keep(i) != term.neg);
     }
+    let label_pos = if get("sort") == "label" { crate::labels::positions(&db)? } else { HashMap::new() };
     drop(db);
 
     let desc = get("order") != "asc";
@@ -344,6 +377,14 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         "price" => items.sort_by(|a, b| a.price_value.unwrap_or(-1.0).total_cmp(&b.price_value.unwrap_or(-1.0))),
         "wishes" => items.sort_by_key(|i| i.wish_count.unwrap_or(-1)),
         "shop" => items.sort_by_cached_key(|i| i.shop_name.clone().unwrap_or_default().to_lowercase()),
+        "label" => {
+            // Grouped by first label in label order, by name inside a group. "desc" is the default order,
+            // so the key is built reversed: first label first. Unlabeled items stay last in both directions.
+            items.sort_by_cached_key(|i| {
+                let first = i.labels.first().map(|l| label_pos.get(l).copied().unwrap_or(i64::MAX));
+                (std::cmp::Reverse(first.unwrap_or(i64::MAX)), std::cmp::Reverse(disp(i)))
+            });
+        }
         _ => {
             // library: 0 = newest purchase. "desc" (default) = newest first; items not in the library last.
             items.sort_by_key(|i| (i.library_order.is_none(), std::cmp::Reverse(i.library_order.unwrap_or(0)), i.added_at));
@@ -351,6 +392,11 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     }
     if desc {
         items.reverse();
+    }
+    if get("sort") == "label" {
+        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| !i.labels.is_empty());
+        a.extend(b);
+        items = a;
     }
     if get("sort") == "library" || get("sort").is_empty() {
         // keep unlisted (local/custom) items at the end in both directions

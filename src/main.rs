@@ -10,6 +10,7 @@ mod db;
 mod downloads;
 mod import;
 mod items;
+mod labels;
 mod library;
 mod names;
 mod query;

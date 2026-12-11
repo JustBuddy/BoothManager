@@ -656,6 +656,107 @@ body.adult-blur .rel.adult:hover .rel-th { filter: none; }
 .t-msg { overflow-wrap: anywhere; }
 
 /* ---------- responsive ---------- */
+/* labels */
+.lpill {
+  display: inline-flex; align-items: center; gap: 2px; max-width: 100%; min-height: 20px; padding: 1px 8px; border-radius: 999px;
+  background: var(--lc, #78716c); color: var(--lf, #fff); font-size: 0.66rem; font-weight: 700; line-height: 1.3; white-space: nowrap;
+}
+.lp-t { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+button.lp-t { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; }
+button.lp-t:hover { text-decoration: underline; }
+.lp-x { display: grid; place-items: center; flex: none; width: 18px; height: 18px; border-radius: 50%; background: none; border: 0; padding: 0; color: inherit; opacity: 0.7; }
+.lp-x:hover { opacity: 1; background: rgba(0, 0, 0, 0.22); }
+.lp-x .ic { width: 11px; height: 11px; stroke-width: 3; }
+.bdgs.bl { top: auto; bottom: 8px; left: 8px; right: 8px; flex-direction: row; flex-wrap: wrap-reverse; align-items: center; gap: 4px; }
+.bdgs.bl .lpill { box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55); }
+.lpill.more { background: rgba(10, 10, 12, 0.78); color: #fff; border: 1px solid rgba(255, 255, 255, 0.14); }
+.ldot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--lc, #78716c); }
+.ldot.none { background: none; border: 1.5px dashed #777; }
+
+/* label row in the item view */
+.lbl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
+.lbl-row .lpill { font-size: 0.74rem; min-height: 24px; padding: 2px 10px; }
+.lbl-row .lpill.rm { padding-right: 4px; }
+.lp-add {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 2px 10px 2px 8px; border-radius: 999px;
+  background: none; border: 1px dashed #444; color: #999; font-size: 0.74rem;
+}
+.lp-add:hover { border-color: var(--primary); color: var(--primary); }
+.lp-add .ic { width: 13px; height: 13px; }
+
+/* floating panel: label picker, label filter, colours */
+.fpanel {
+  position: fixed; z-index: 6000; display: flex; flex-direction: column; min-height: 0; padding: 6px;
+  background: #1d1d22; border: 1px solid #36363e; border-radius: 10px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.75);
+  animation: pop-in 0.12s var(--ease);
+}
+.lpick { width: 270px; max-width: calc(100vw - 16px); }
+.lpick .in.sm { flex: none; padding: 7px 10px; font-size: 0.84rem; margin-bottom: 4px; }
+.lp-list { display: flex; flex-direction: column; gap: 1px; overflow-y: auto; min-height: 0; flex: 0 1 auto; }
+.lp-row {
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 8px; background: none; border: 0; border-radius: 6px;
+  text-align: left; font-size: 0.82rem; color: #ddd; cursor: pointer;
+}
+.lp-row:hover, .lp-row:focus-visible { background: #2a2a31; color: #fff; outline: none; }
+.lp-n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lp-c { color: var(--muted); font-size: 0.74rem; }
+.lp-row.create .ic { width: 15px; height: 15px; color: var(--primary); flex: none; }
+.lp-row.create b { color: #fff; }
+.cbx { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid #5a5a62; }
+.cbx .ic { width: 12px; height: 12px; stroke-width: 3.5; }
+.cbx.all, .cbx.some { background: var(--primary); border-color: var(--primary); color: #111; }
+.lp-empty { margin: 4px 8px 6px; }
+.lp-foot { flex: none; display: flex; justify-content: space-between; gap: 6px; margin-top: 4px; padding-top: 5px; border-top: 1px solid #2c2c33; }
+.lp-mode { flex: none; display: flex; flex-direction: column; gap: 6px; margin-top: 4px; padding: 8px 8px 4px; border-top: 1px solid #2c2c33; }
+.lp-mode .seg-b { font-size: 0.76rem; }
+.lf-btn { display: inline-flex; align-items: center; gap: 8px; min-width: 130px; max-width: 230px; text-align: left; }
+.lf-btn .lf-t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lf-btn > .ic { flex: none; width: 14px; height: 14px; color: #888; }
+.lf-btn.on { border-color: var(--primary); }
+.swatches { display: grid; grid-template-columns: repeat(6, 28px); gap: 8px; padding: 6px; }
+.swatch { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: 50%; background: var(--lc); color: var(--lf); border: 2px solid transparent; }
+.swatch:hover { border-color: rgba(255, 255, 255, 0.6); }
+.swatch.on { border-color: #fff; }
+.swatch .ic { width: 14px; height: 14px; stroke-width: 3.5; }
+.lp-row.custom input[type="color"] { width: 28px; height: 22px; padding: 0; border: 0; background: none; cursor: pointer; }
+
+/* multi-select */
+.pick {
+  position: absolute; top: 8px; left: 8px; z-index: 3; display: none; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+  background: rgba(10, 10, 12, 0.65); border: 2px solid rgba(255, 255, 255, 0.8); color: #111; pointer-events: none;
+}
+.pick .ic { width: 14px; height: 14px; stroke-width: 3.5; opacity: 0; }
+body.picking .pick { display: grid; }
+body.picking .bdgs.tl { visibility: hidden; }
+.cell.picked .pick { background: var(--primary); border-color: var(--primary); }
+.cell.picked .pick .ic { opacity: 1; }
+.cell.picked .card { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary); }
+.cell.picked .thumb::after { content: ""; position: absolute; inset: 0; z-index: 1; background: rgba(253, 218, 13, 0.1); pointer-events: none; }
+.selbar {
+  position: fixed; left: 50%; bottom: 20px; z-index: 1200; transform: translateX(-50%); display: flex; align-items: center; gap: 6px;
+  padding: 7px 8px 7px 16px; background: #1d1d22; border: 1px solid #3a3a42; border-radius: 12px; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.7);
+  animation: sel-in 0.16s var(--ease);
+}
+@keyframes sel-in { from { opacity: 0; transform: translate(-50%, 8px); } }
+.selbar > b { margin-right: 8px; font-size: 0.85rem; color: #fff; white-space: nowrap; }
+.selbar .btn .ic { width: 15px; height: 15px; }
+
+/* settings: labels */
+.lset-new { margin: 6px 0 12px; }
+.lset-row { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #222227; }
+.lset-sw { flex: none; width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--lc); border: 2px solid rgba(255, 255, 255, 0.15); }
+.lset-sw:hover { border-color: #fff; }
+.lset-name { flex: 1; padding: 7px 10px; }
+.lset-name:not(:focus) { background: transparent; border-color: transparent; }
+.lset-name:not(:focus):hover { border-color: var(--b); }
+.lset-cnt { flex: none; min-width: 74px; padding: 4px 6px; border-radius: 6px; background: none; border: 0; color: var(--muted); font-size: 0.78rem; text-align: right; }
+.lset-cnt:hover:not(:disabled) { color: var(--primary); }
+.lset-cnt:disabled { opacity: 0.6; }
+.icon-btn.up .ic { transform: rotate(180deg); }
+.icon-btn.danger-i:hover:not(:disabled) { color: #ff8a8a; background: rgba(255, 68, 68, 0.12); }
+.lset-empty { padding: 10px 0; }
+.lset-tips { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+
 @media (max-width: 1100px) {
   .lbl-t { display: none; }
   .split-l { min-width: 0; }

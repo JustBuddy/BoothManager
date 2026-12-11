@@ -180,7 +180,7 @@ function cleanTitle(s) {
 const PREF_KEY = 'bm.prefs.v1';
 const DEFAULT_PREFS = {
   type: 'all', status: 'all', adult: 'show', sort: 'library', order: 'desc',
-  size: 220, english: false, tab: 'files', descEn: false,
+  size: 220, english: false, tab: 'files', descEn: false, labels: [], labelMode: 'any',
 };
 function loadPrefs() {
   try {
@@ -320,6 +320,7 @@ function closePop() {
   o.onClose?.();
 }
 document.addEventListener('pointerdown', (e) => {
+  if (e.target.closest?.('.fpanel')) return;
   if (openPop && !openPop.pop.contains(e.target) && !openPop.trigger?.contains(e.target)) closePop();
 });
 
@@ -335,7 +336,7 @@ function closeMenu() {
 }
 function showMenu(e, items, { title, target } = {}) {
   e.preventDefault(); e.stopPropagation();
-  closeMenu(); closePop();
+  closeMenu(); closePop(); closeFloat();
   const list = [];
   for (const it of items) {
     if (!it) continue;
@@ -356,6 +357,7 @@ function showMenu(e, items, { title, target } = {}) {
   const mw = menu.offsetWidth, mh = menu.offsetHeight;
   menu.style.left = Math.max(6, Math.min(x, innerWidth - mw - 6)) + 'px';
   menu.style.top = Math.max(6, y + mh > innerHeight - 6 ? y - mh : y) + 'px';
+  ctxPoint = { x, y };
   target?.classList.add('ctx-on');
   ctxMenu = { el: menu, target };
   menu.addEventListener('keydown', (k) => {
@@ -486,6 +488,8 @@ function setQuery(v) {
     ['tag:<text>', 'Items with a tag', 'tag:'],
     ['rel:<id>', 'An item plus its related items', 'rel:'],
     ['id:<id>', 'A specific item id', 'id:'],
+    ['label:<name>', 'Items with a label', 'label:'],
+    ['is:unlabeled', 'Items without labels', 'is:unlabeled'],
     ['is:avatar', 'Avatars only', 'is:avatar'],
     ['is:asset', 'Assets only', 'is:asset'],
     ['is:adult', 'Adult items', 'is:adult'],
@@ -953,6 +957,323 @@ function setConnected(v) {
   document.body.classList.toggle('offline', !v);
 }
 
+/* ============================================================ labels */
+// The user's own groups. The list comes from /api/labels and live `labels` events; items carry label ids.
+const L = { list: [], byId: new Map(), palette: [] };
+function setLabels(list, palette) {
+  L.list = Array.isArray(list) ? list : [];
+  L.byId = new Map(L.list.map((l) => [l.id, l]));
+  if (Array.isArray(palette) && palette.length) L.palette = palette;
+  // Forget filter picks for labels that were deleted.
+  const picked = prefs.labels || [];
+  const keep = picked.filter((v) => v === 'none' || L.byId.has(v));
+  if (keep.length !== picked.length) { prefs.labels = keep; savePrefs(); loadItems(); }
+  renderLabelFilter();
+  refreshCardLabels();
+  if (S.detail && !(M.head?.contains(document.activeElement) && document.activeElement.tagName === 'INPUT')) renderHead();
+  if (ST.open && ST.cur === 'labels') renderLabelSettings();
+  FP.refresh?.();
+}
+async function loadLabels() {
+  try { const r = await api('/api/labels', { quiet: true }); setLabels(r?.labels, r?.palette); } catch { /* ignore */ }
+}
+const labelColor = (l) => (l && /^#[0-9a-f]{6}$/i.test(l.color) ? l.color : '#78716c');
+// Black or white text, whichever reads better on the label color (WCAG relative luminance).
+function labelFg(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const lin = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; };
+  const lum = 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255);
+  return lum > 0.179 ? '#111' : '#fff';
+}
+function tint(node, l) {
+  const c = labelColor(l);
+  node.style.setProperty('--lc', c);
+  node.style.setProperty('--lf', labelFg(c));
+  return node;
+}
+const labelDot = (l) => tint(h('span', { class: 'ldot' }), l);
+const itemLabels = (it) => (it?.labels || []).map((id) => L.byId.get(id)).filter(Boolean);
+// A label pill. With onClick the name is a button; with remove it gets an x.
+function labelPill(l, { onClick, remove } = {}) {
+  return tint(h('span', { class: 'lpill' + (remove ? ' rm' : ''), title: l.name },
+    onClick ? h('button', { type: 'button', class: 'lp-t', text: l.name, title: `Show items labeled "${l.name}"`, onclick: onClick })
+      : h('span', { class: 'lp-t', text: l.name }),
+    remove ? h('button', { type: 'button', class: 'lp-x', title: 'Remove label', 'aria-label': `Remove label ${l.name}`, onclick: remove }, icon('x')) : null), l);
+}
+function cardLabels(it) {
+  const ls = itemLabels(it);
+  if (!ls.length) return null;
+  const MAX = 3;
+  return h('div', { class: 'bdgs bl' }, ls.slice(0, MAX).map((l) => labelPill(l)),
+    ls.length > MAX ? h('span', { class: 'lpill more', text: '+' + (ls.length - MAX) }) : null);
+}
+function refreshCardLabels() {
+  cells.forEach((c, i) => {
+    const thumb = c?.querySelector('.thumb');
+    if (!thumb) return;
+    thumb.querySelector('.bdgs.bl')?.remove();
+    const n = cardLabels(S.items[i]);
+    if (n) thumb.append(n);
+  });
+}
+const sortLabelIds = (ids) => [...new Set(ids)].filter((id) => L.byId.has(id))
+  .sort((a, b) => L.byId.get(a).position - L.byId.get(b).position || a - b);
+// Applies an item's new labels everywhere it is shown, without waiting for the live event.
+function setItemLabels(it, ids) {
+  const sorted = sortLabelIds(ids);
+  it.labels = sorted;
+  const i = S.items.findIndex((x) => x.id === it.id);
+  if (i >= 0) { S.items[i].labels = sorted; if (cells[i]) replaceCell(i); }
+  if (S.detail?.id === it.id) { S.detail.labels = sorted; renderHead(); }
+}
+async function removeLabelFrom(it, l) {
+  try {
+    await post('/api/labels/assign', { items: [it.id], remove: [l.id] });
+    setItemLabels(it, (it.labels || []).filter((x) => x !== l.id));
+  } catch { /* toasted */ }
+}
+function showLabel(l) {
+  if (ST.open) closeSettings();
+  if (S.openId !== null) { hideItem(); setUrl({ id: '' }, 'clear'); }
+  prefs.labels = [l.id]; savePrefs();
+  renderLabelFilter(); loadItems();
+  window.scrollTo({ top: 0 });
+}
+
+/* ---------- floating panel ---------- */
+// Anchored to an element or a point. Unlike .pop it can open from inside the filter popover or a dialog.
+// `key` names the opener, so a button that was re-rendered while its panel was open still closes it.
+const FP = { el: null, anchor: null, refresh: null, key: null };
+let ctxPoint = { x: 0, y: 0 };
+function closeFloat() {
+  if (!FP.el) return;
+  const { el: p, anchor } = FP;
+  FP.el = null; FP.anchor = null; FP.refresh = null; FP.key = null;
+  p.remove();
+  anchor?.setAttribute?.('aria-expanded', 'false');
+}
+// Returns false when the click on the anchor closed its own panel instead.
+function openFloat(anchor, panel, { refresh, key = null } = {}) {
+  closeMenu();
+  const same = FP.el && (FP.anchor === anchor || (key && FP.key === key));
+  closeFloat();
+  if (same) return false;
+  panel.classList.add('fpanel');
+  document.body.append(panel);
+  Object.assign(FP, { el: panel, anchor, refresh, key });
+  placeFloat(true);
+  anchor.setAttribute?.('aria-expanded', 'true');
+  return true;
+}
+function placeFloat(first) {
+  const { el: panel, anchor } = FP;
+  const r = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y };
+  if (first) {
+    const below = innerHeight - r.bottom - 12, above = r.top - 12;
+    panel.dataset.down = String(below >= 260 || below >= above);
+    panel.style.maxHeight = Math.max(160, panel.dataset.down === 'true' ? below : above) + 'px';
+  }
+  if (panel.dataset.down === 'true') { panel.style.top = (r.bottom + 6) + 'px'; panel.style.bottom = ''; }
+  else { panel.style.bottom = (innerHeight - r.top + 6) + 'px'; panel.style.top = ''; }
+  panel.style.left = Math.max(8, Math.min(r.left, innerWidth - panel.offsetWidth - 8)) + 'px';
+}
+document.addEventListener('pointerdown', (e) => {
+  if (!FP.el || FP.el.contains(e.target) || FP.anchor?.contains?.(e.target)) return;
+  if (FP.key && e.target.closest?.('[data-fkey]')?.dataset.fkey === FP.key) return;
+  closeFloat();
+}, true);
+// Page scrolls move the panel along with its button; one opened at the pointer (context menu) closes.
+document.addEventListener('scroll', (e) => {
+  if (!FP.el || FP.el.contains(e.target)) return;
+  if (FP.anchor?.isConnected) placeFloat(false); else closeFloat();
+}, true);
+window.addEventListener('resize', closeFloat);
+
+/* ---------- label picker ---------- */
+// Checkbox list of labels for one or more items. Every click applies at once.
+function openLabelPicker(anchor, items, key = null) {
+  items = items.filter(Boolean);
+  if (!items.length) return;
+  const search = h('input', { type: 'text', class: 'in sm', maxlength: 40, spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Find or create a label',
+    placeholder: L.list.length ? 'Find or create a label' : 'Name your first label' });
+  const list = h('div', { class: 'lp-list', role: 'menu' });
+  const head = items.length > 1 ? h('div', { class: 'ctx-title', text: `Labels for ${plural(items.length, 'item', 'items')}` }) : null;
+  const panel = h('div', { class: 'lpick' }, head, search, list,
+    h('div', { class: 'lp-foot' }, h('button', { type: 'button', class: 'btn ghost sm', text: 'Manage labels', onclick: () => { closeFloat(); openSettings('labels'); } })));
+  let busy = false;
+  const query = () => search.value.trim().replace(/\s+/g, ' ');
+  const state = (l) => {
+    const n = items.filter((it) => (it.labels || []).includes(l.id)).length;
+    return n === 0 ? 'none' : n === items.length ? 'all' : 'some';
+  };
+  const shown = () => { const q = query().toLowerCase(); return L.list.filter((l) => !q || l.name.toLowerCase().includes(q)); };
+  function draw() {
+    const q = query();
+    const exact = L.list.some((l) => l.name.toLowerCase() === q.toLowerCase());
+    const ls = shown();
+    search.placeholder = L.list.length ? 'Find or create a label' : 'Name your first label';
+    fill(list,
+      ls.map((l) => {
+        const st = state(l);
+        return h('button', { type: 'button', class: 'lp-row', role: 'menuitemcheckbox', 'aria-checked': st === 'all' ? 'true' : st === 'some' ? 'mixed' : 'false',
+          onclick: () => toggle(l) },
+        h('span', { class: 'cbx ' + st }, st === 'all' ? icon('check') : st === 'some' ? icon('minus') : null), labelDot(l), h('span', { class: 'lp-n', text: l.name }));
+      }),
+      q && !exact ? h('button', { type: 'button', class: 'lp-row create', onclick: () => create(q) }, icon('plus'), h('span', { class: 'lp-n' }, 'Create ', h('b', { text: q }))) : null,
+      !L.list.length && !q ? h('p', { class: 'muted small lp-empty', text: 'No labels yet. Type a name to create one.' }) : null);
+  }
+  async function toggle(l) {
+    if (busy) return;
+    busy = true;
+    const add = state(l) !== 'all';
+    try {
+      await post('/api/labels/assign', { items: items.map((it) => it.id), [add ? 'add' : 'remove']: [l.id] });
+      for (const it of items) setItemLabels(it, add ? [...(it.labels || []), l.id] : (it.labels || []).filter((x) => x !== l.id));
+    } catch { /* toasted */ }
+    busy = false;
+    if (FP.el === panel) draw();
+  }
+  async function create(name) {
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await post('/api/labels', { name, items: items.map((it) => it.id) });
+      if (r?.label) {
+        setLabels([...L.list.filter((x) => x.id !== r.label.id), r.label]);
+        for (const it of items) setItemLabels(it, [...(it.labels || []), r.label.id]);
+      }
+      search.value = '';
+    } catch { /* toasted */ }
+    busy = false;
+    if (FP.el === panel) { draw(); search.focus(); }
+  }
+  search.addEventListener('input', draw);
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); list.querySelector('.lp-row')?.focus(); return; }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const q = query();
+    const ls = shown();
+    const exact = L.list.find((l) => l.name.toLowerCase() === q.toLowerCase());
+    if (exact) toggle(exact);
+    else if (q) create(q);
+    else if (ls.length === 1) toggle(ls[0]);
+  });
+  list.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const rows = [...list.querySelectorAll('.lp-row')];
+    const i = rows.indexOf(document.activeElement);
+    if (e.key === 'ArrowUp' && i <= 0) { search.focus(); return; }
+    rows[Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1))]?.focus();
+  });
+  draw();
+  if (openFloat(anchor, panel, { refresh: draw, key })) setTimeout(() => search.focus(), 0);
+}
+
+/* ---------- multi-select in the grid ---------- */
+// Ctrl+click toggles a card, Shift+click selects a range. While anything is selected a plain click toggles too.
+const SEL = new Set();
+let selAnchor = -1;
+const selBar = h('div', { class: 'selbar', role: 'toolbar', 'aria-label': 'Selected items', hidden: true });
+document.body.append(selBar);
+function setPicked(i, on) {
+  const it = S.items[i];
+  if (!it) return;
+  if (on) SEL.add(it.id); else SEL.delete(it.id);
+  cells[i]?.classList.toggle('picked', on);
+}
+function pickRange(a, b) {
+  for (let i = Math.min(a, b); i <= Math.max(a, b); i++) setPicked(i, true);
+}
+function clearPicked() {
+  SEL.clear(); selAnchor = -1;
+  for (const c of el.grid.querySelectorAll('.cell.picked')) c.classList.remove('picked');
+  renderSelBar();
+}
+function pickAll() {
+  S.items.forEach((_, i) => setPicked(i, true));
+  renderSelBar();
+}
+const pickedItems = () => S.items.filter((x) => SEL.has(x.id));
+async function bulkFavorite(items, fav) {
+  const todo = items.filter((it) => !!it.favorite !== fav);
+  for (let i = 0; i < todo.length; i += 8) {
+    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { favorite: fav }, { quiet: true }).then(patchCard).catch(() => {})));
+  }
+  toast('success', fav ? `Added ${plural(todo.length, 'item', 'items')} to favorites.` : `Removed ${plural(todo.length, 'item', 'items')} from favorites.`);
+}
+function selMenu() {
+  const items = pickedItems();
+  return [
+    { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, pickedItems()) },
+    items.some((it) => !it.favorite) && { label: 'Add to favorites', icon: 'star', run: () => bulkFavorite(pickedItems(), true) },
+    items.some((it) => it.favorite) && { label: 'Remove from favorites', icon: 'star', run: () => bulkFavorite(pickedItems(), false) },
+    '-',
+    SEL.size < S.items.length && { label: 'Select all', icon: 'check', run: pickAll },
+    { label: 'Clear selection', icon: 'x', run: clearPicked },
+  ];
+}
+function renderSelBar() {
+  const n = SEL.size;
+  document.body.classList.toggle('picking', n > 0);
+  selBar.hidden = !n;
+  if (!n) { if (FP.key === 'sel-labels') closeFloat(); return; }
+  const lbl = h('button', { type: 'button', class: 'btn sm', dataset: { fkey: 'sel-labels' }, onclick: (e) => openLabelPicker(e.currentTarget, pickedItems(), 'sel-labels') },
+    icon('tag'), h('span', { text: 'Labels' }));
+  fill(selBar,
+    h('b', { class: 'tnum', text: `${n.toLocaleString()} selected` }),
+    lbl,
+    h('button', { type: 'button', class: 'btn sm ghost', title: 'More actions', onclick: (e) => {
+      const r = e.currentTarget.getBoundingClientRect();
+      showMenu({ preventDefault() {}, stopPropagation() {}, clientX: r.left, clientY: r.top - 4, target: e.currentTarget }, selMenu(), { title: `${n} selected` });
+    } }, h('span', { text: 'More' }), icon('chevD')),
+    n < S.items.length ? h('button', { type: 'button', class: 'btn sm ghost', text: 'Select all', onclick: pickAll }) : null,
+    h('button', { type: 'button', class: 'icon-btn sm', title: 'Clear selection (Esc)', 'aria-label': 'Clear selection', onclick: clearPicked }, icon('x')));
+}
+
+/* ---------- label filter (filter bar) ---------- */
+const btnLabels = h('button', { type: 'button', class: 'sel lf-btn', 'aria-haspopup': 'true', 'aria-expanded': 'false', 'aria-label': 'Filter by label',
+  onclick: (e) => openLabelFilter(e.currentTarget) });
+function renderLabelFilter() {
+  const picked = prefs.labels || [];
+  const one = picked.length === 1 ? picked[0] : null;
+  let kids;
+  if (!picked.length) kids = [h('span', { class: 'lf-t', text: 'Any' })];
+  else if (one === 'none') kids = [h('span', { class: 'ldot none' }), h('span', { class: 'lf-t', text: 'No label' })];
+  else if (one != null) { const l = L.byId.get(one); kids = [l ? labelDot(l) : null, h('span', { class: 'lf-t', text: l ? l.name : '1 label' })]; }
+  else kids = [h('span', { class: 'lf-t', text: `${picked.length} labels · ${prefs.labelMode === 'all' ? 'all' : 'any'}` })];
+  fill(btnLabels, kids, icon('chevD'));
+  btnLabels.classList.toggle('on', picked.length > 0);
+}
+function setLabelFilter(list, mode) {
+  prefs.labels = list;
+  if (mode) prefs.labelMode = mode;
+  savePrefs(); renderLabelFilter(); loadItems();
+}
+function openLabelFilter(anchor) {
+  const panel = h('div', { class: 'lpick lfilt' });
+  function draw() {
+    const picked = new Set(prefs.labels || []);
+    const row = (key, name, dot, count) => h('button', { type: 'button', class: 'lp-row', role: 'menuitemcheckbox', 'aria-checked': String(picked.has(key)),
+      onclick: () => { if (picked.has(key)) picked.delete(key); else picked.add(key); setLabelFilter([...picked]); draw(); } },
+    h('span', { class: 'cbx' + (picked.has(key) ? ' all' : '') }, picked.has(key) ? icon('check') : null), dot, h('span', { class: 'lp-n', text: name }),
+    count != null ? h('span', { class: 'lp-c tnum', text: count.toLocaleString() }) : null);
+    const mode = (v, t) => h('button', { type: 'button', class: 'seg-b' + (prefs.labelMode === v || (v === 'any' && prefs.labelMode !== 'all') ? ' on' : ''),
+      onclick: () => { setLabelFilter([...picked], v); draw(); } }, h('span', { text: t }));
+    fill(panel,
+      L.list.length ? null : h('p', { class: 'muted small lp-empty', text: 'No labels yet. Right-click items or open an item to label it.' }),
+      h('div', { class: 'lp-list' }, L.list.map((l) => row(l.id, l.name, labelDot(l), l.count)), row('none', 'No label', h('span', { class: 'ldot none' }), null)),
+      picked.size > 1 && !picked.has('none') ? h('div', { class: 'lp-mode' }, h('span', { class: 'muted small', text: 'Show items with' }),
+        h('div', { class: 'seg' }, mode('any', 'Any of these'), mode('all', 'All of these'))) : null,
+      h('div', { class: 'lp-foot' },
+        h('button', { type: 'button', class: 'btn ghost sm', text: 'Manage labels', onclick: () => { closeFloat(); closePop(); openSettings('labels'); } }),
+        picked.size ? h('button', { type: 'button', class: 'btn ghost sm', text: 'Clear', onclick: () => { setLabelFilter([]); draw(); } }) : null));
+  }
+  draw();
+  openFloat(anchor, panel, { refresh: draw });
+}
+
 /* ============================================================ filter bar */
 function segmented(label, opts, key, onChange) {
   const wrap = h('div', { class: 'seg', role: 'group', 'aria-label': label });
@@ -978,7 +1299,7 @@ const segAdult = segmented('Adult content', [['show', 'Show'], ['blur', 'Blur'],
   prevAdult = v;
 });
 const SORTS = [['library', 'Purchase order'], ['added', 'Date added'], ['name', 'Name'], ['published', 'Published'],
-  ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop']];
+  ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop'], ['label', 'Label']];
 const selSort = h('select', { class: 'sel', 'aria-label': 'Sort by', onchange: () => { prefs.sort = selSort.value; savePrefs(); loadItems(); } },
   SORTS.map(([v, l]) => h('option', { value: v, text: l })));
 selSort.value = prefs.sort;
@@ -1005,8 +1326,9 @@ const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'ar
 const countEl = h('div', { class: 'count', 'aria-live': 'polite' });
 const fgroup = (label, ...kids) => h('div', { class: 'fg' }, h('span', { class: 'lbl', text: label }), h('div', { class: 'fg-c' }, kids));
 el.filters.append(
-  fgroup('Type', segType), fgroup('Status', segStatus), fgroup('Adult', segAdult),
+  fgroup('Type', segType), fgroup('Status', segStatus), fgroup('Labels', btnLabels), fgroup('Adult', segAdult),
   fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), h('div', { class: 'fg' }, tglEn), countEl);
+renderLabelFilter();
 
 // Filters stay reachable after scrolling: once they leave the screen, a header button shows
 // them in a popover. A placeholder keeps the page from jumping while they are borrowed.
@@ -1026,7 +1348,7 @@ new IntersectionObserver(([e]) => {
   el.filtBtn.hidden = !above;
 }, { rootMargin: '-90px 0px 0px 0px' }).observe(filtersHome);
 function updateFiltBadge() {
-  const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show');
+  const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show') + (prefs.labels?.length > 0);
   const b = el.filtBtn.querySelector('.badge');
   b.hidden = !n; b.textContent = String(n);
   el.filtBtn.classList.toggle('on', !!n);
@@ -1074,7 +1396,7 @@ function makeCell(it, idx) {
   if (it.favorite) tr.append(badge('fav', icon('star'), 'Favorite'));
   if (it.delisted) tr.append(badge('del', 'DELISTED', 'No longer available on Booth'));
   if (it.is_adult) tr.append(badge('adult', '18+', 'Adult content'));
-  thumb.append(tl, tr);
+  add(thumb, [tl, tr, h('span', { class: 'pick', 'aria-hidden': 'true' }, icon('check')), cardLabels(it)]);
 
   const files = it.dl_state === 'no_files' || !it.file_count ? 'No files'
     : (it.size_bytes > 0 ? fmtBytes(it.size_bytes) + ' · ' : '') + plural(it.file_count, 'file', 'files');
@@ -1085,7 +1407,7 @@ function makeCell(it, idx) {
       h('div', { class: 'name', text: name }),
       h('div', { class: 'shop', text: shopName(it) || ' ' }),
       h('div', { class: 'stat', text: files })));
-  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
+  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
   const ac = validAccent(it.accent);
   if (ac) li.style.setProperty('--accent', ac);
   return li;
@@ -1136,7 +1458,7 @@ function renderGrid() {
   step();
 }
 const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
-  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'delisted', 'related_count', 'display_name'];
+  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'delisted', 'related_count', 'display_name', 'labels'];
 // Left out of the JSON when empty, so a missing key means "none".
 const OPTIONAL_KEYS = ['short_name', 'short_name_ja'];
 function patchCard(d) {
@@ -1159,6 +1481,10 @@ async function loadItems({ silent = false } = {}) {
   p.set('adult', apiAdult(prefs.adult));
   p.set('sort', prefs.sort);
   p.set('order', prefs.order);
+  if (prefs.labels?.length) {
+    p.set('labels', prefs.labels.join(','));
+    if (prefs.labelMode === 'all' && !prefs.labels.includes('none')) p.set('label_mode', 'all');
+  }
   let r;
   try { r = await api('/api/items?' + p, { signal: ctl.signal, quiet: silent }); }
   catch (e) {
@@ -1177,6 +1503,13 @@ async function loadItems({ silent = false } = {}) {
     S.items = items;
     S.loaded = true;
     renderGrid();
+    // Selected items that left the list (filter, search) are no longer selected.
+    if (SEL.size) {
+      const ids = new Set(items.map((x) => x.id));
+      for (const id of [...SEL]) if (!ids.has(id)) SEL.delete(id);
+      selAnchor = -1;
+      renderSelBar();
+    }
   }
   S.total = r?.total ?? items.length;
   S.loaded = true;
@@ -1194,7 +1527,7 @@ async function collectAllIds() {
 const scheduleListReload = (() => { let t = null; return (ms = 800) => { if (t) return; t = setTimeout(() => { t = null; loadItems({ silent: true }); }, ms); }; })();
 
 function isFiltered() {
-  return !!S.q || prefs.type !== 'all' || prefs.status !== 'all' || prefs.adult === 'hide' || prefs.adult === 'only';
+  return !!S.q || prefs.type !== 'all' || prefs.status !== 'all' || prefs.adult === 'hide' || prefs.adult === 'only' || prefs.labels?.length > 0;
 }
 function renderEmpty() {
   const box = el.empty;
@@ -1209,7 +1542,7 @@ function renderEmpty() {
     fill(box, h('div', { class: 'card-msg' }, h('h2', { text: 'Nothing matches' }),
       h('p', { class: 'muted', text: 'No items fit the current search and filters.' }),
       h('button', { class: 'btn', type: 'button', text: 'Clear search and filters', onclick: () => {
-        Object.assign(prefs, { type: 'all', status: 'all', adult: 'show' }); savePrefs();
+        Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] }); savePrefs(); renderLabelFilter();
         for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => b.classList.remove('on'));
         segType.btns.all.classList.add('on'); segStatus.btns.all.classList.add('on'); segAdult.btns.show.classList.add('on');
         prevAdult = 'show'; document.body.classList.remove('adult-blur');
@@ -1240,16 +1573,34 @@ let selIdx = -1;
 el.grid.addEventListener('click', (e) => {
   const c = e.target.closest('.cell');
   if (!c) return;
-  const it = S.items[+c.dataset.idx];
+  const idx = +c.dataset.idx;
+  const it = S.items[idx];
+  if (!it) return;
+  if (e.shiftKey) {
+    pickRange(selAnchor >= 0 ? selAnchor : idx, idx);
+    selAnchor = idx; renderSelBar();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || SEL.size) {
+    setPicked(idx, !SEL.has(it.id));
+    selAnchor = idx; renderSelBar();
+    return;
+  }
   // A click only remembers the position for the arrow keys; the visible highlight
   // is for keyboard use, otherwise it stays stuck on the card after the item closes.
-  if (it) { selectCell(+c.dataset.idx, false, false); openItem(it.id); }
+  selectCell(idx, false, false); openItem(it.id);
 });
+// Shift+click would select page text.
+el.grid.addEventListener('mousedown', (e) => { if (e.shiftKey && e.target.closest('.cell')) e.preventDefault(); });
 el.grid.addEventListener('mouseover', (e) => { const c = e.target.closest('.cell'); if (c) ensureGlow(c); });
 el.grid.addEventListener('contextmenu', (e) => {
   const c = e.target.closest('.cell');
   const it = c && S.items[+c.dataset.idx];
-  if (it) showMenu(e, itemMenu(it), { title: itemName(it), target: c });
+  if (!it) return;
+  if (SEL.size > 1 && SEL.has(it.id)) { showMenu(e, selMenu(), { title: `${SEL.size} selected`, target: c }); return; }
+  const idx = +c.dataset.idx;
+  showMenu(e, itemMenu(it, { extra: [{ label: SEL.has(it.id) ? 'Deselect' : 'Select', icon: 'check', hint: 'Ctrl+click or Shift+click cards to select several.',
+    run: () => { setPicked(idx, !SEL.has(it.id)); selAnchor = idx; renderSelBar(); } }] }), { title: itemName(it), target: c });
 });
 
 /* ---------- item actions (grid cards, linked tiles, item header) ---------- */
@@ -1273,6 +1624,7 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(id)}/open`).catch(() => {}) },
     '-',
     { label: it.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', run: () => toggleFavorite(it) },
+    { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, [it]) },
     it.has_update && { label: 'Dismiss update', icon: 'check', run: () => dismissUpdate(id) },
     '-',
     it.related_count > 0 && { label: 'Show linked items', icon: 'link', run: () => searchFor('rel:' + id) },
@@ -1695,6 +2047,11 @@ function renderHead() {
       shop ? h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })) : null,
       d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null,
       h('span', { class: 'idtag', text: '#' + d.id })),
+    d._stub ? null : h('div', { class: 'lbl-row' },
+      itemLabels(d).map((l) => labelPill(l, { onClick: () => showLabel(l), remove: () => removeLabelFrom(S.detail, l) })),
+      h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', dataset: { fkey: 'item-labels' },
+        onclick: (e) => openLabelPicker(e.currentTarget, [S.detail], 'item-labels') },
+        icon(d.labels?.length ? 'plus' : 'tag'), h('span', { text: d.labels?.length ? 'Label' : 'Add label' }))),
     pills.length ? h('div', { class: 'pills' }, pills) : null,
     feats.length ? h('div', { class: 'feats' }, feats) : null,
     d.delisted ? h('div', { class: 'warn-box' }, icon('alert'), h('span', {}, h('b', { text: 'Delisted. ' }), 'This item is no longer available on Booth. Keep your local files safe, they may be impossible to download again.')) : null);
@@ -2175,7 +2532,7 @@ function onPanelDownload(e) {
 const ST = { cur: 'account' };
 const SECTIONS = [
   ['account', 'Account'], ['downloads', 'Downloads'], ['sync', 'Sync'], ['import', 'Import'], ['translation', 'Translation'],
-  ['adult', 'Adult filter'], ['library', 'Library stats'], ['paths', 'Paths'], ['about', 'About'],
+  ['labels', 'Labels'], ['adult', 'Adult filter'], ['library', 'Library stats'], ['paths', 'Paths'], ['about', 'About'],
 ];
 function buildSettings() {
   if (ST.ov) return;
@@ -2603,6 +2960,7 @@ function secAbout() {
     h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
     h('div', { class: 'lbl sec', text: 'Keyboard' }),
     kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Enter', 'Open the selected card'),
+    kb('Ctrl+click', 'Select several cards (Shift+click for a range)'), kb('Ctrl+A', 'Select every card'),
     kb('Esc', 'Close the topmost window'), kb('Left / Right', 'Previous / next image in an item'),
     h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async () => {
       const st = S.status || {};
@@ -2612,7 +2970,85 @@ function secAbout() {
       document.body.replaceChildren(h('p', { class: 'muted', style: 'padding:40px;text-align:center', text: 'BoothManager has quit. You can close this tab.' }));
     } }, h('span', { text: 'Quit BoothManager' }))));
 }
-const SECTION_FN = { account: secAccount, downloads: secDownloads, sync: secSync, import: secImport, translation: secTranslation, adult: secAdult, library: secLibrary, paths: secPaths, about: secAbout };
+const LS = { el: null };
+function secLabels() {
+  LS.el = h('div', { class: 'lset' });
+  renderLabelSettings();
+  const input = h('input', { type: 'text', class: 'in', placeholder: 'New label, e.g. Outfits or To try', maxlength: 40, spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New label name' });
+  async function add() {
+    const name = input.value.trim();
+    if (!name) { input.focus(); return; }
+    try {
+      const r = await post('/api/labels', { name });
+      input.value = '';
+      if (r?.label) setLabels([...L.list.filter((x) => x.id !== r.label.id), r.label]);
+    } catch { /* toasted */ }
+    input.focus();
+  }
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+  return h('div', {}, secTitle('Labels', 'Your own groups for organizing the library. An item can have any number of labels. They stay on this PC and are never sent to Booth.'),
+    h('div', { class: 'row lset-new' }, input, h('button', { type: 'button', class: 'btn primary sm', onclick: add }, icon('plus'), h('span', { text: 'Add label' }))),
+    LS.el,
+    h('div', { class: 'lbl sec', text: 'Using labels' }),
+    h('ul', { class: 'muted small lset-tips' },
+      h('li', { text: 'Right-click a card and choose Labels, or use the label row in an item.' }),
+      h('li', { text: 'Ctrl+click or Shift+click cards to select several, then label them together.' }),
+      h('li', {}, 'Filter with the Labels menu above the grid, sort by Label, or search ', h('code', { text: 'label:name' }), ' and ', h('code', { text: 'is:unlabeled' }), '.')));
+}
+function renderLabelSettings() {
+  if (!LS.el) return;
+  // Don't pull a name field away from someone typing in it; it re-renders after they leave it.
+  const a = document.activeElement;
+  if (LS.el.isConnected && LS.el.contains(a) && a.tagName === 'INPUT') return;
+  if (!L.list.length) { fill(LS.el, h('p', { class: 'muted lset-empty', text: 'No labels yet. Add your first one above.' })); return; }
+  fill(LS.el, L.list.map((l, i) => labelSettingsRow(l, i)));
+}
+function labelSettingsRow(l, i) {
+  const name = h('input', { type: 'text', class: 'in lset-name', value: l.name, maxlength: 40, spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Label name' });
+  name.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); name.blur(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); name.value = l.name; name.blur(); }
+  });
+  name.addEventListener('blur', async () => {
+    const v = name.value.trim().replace(/\s+/g, ' ');
+    if (!v || v === l.name) { name.value = l.name; return; }
+    try { const r = await post('/api/labels/' + l.id, { name: v }); setLabels(r?.labels); flashSaved(); }
+    catch { name.value = l.name; }
+    renderLabelSettings();
+  });
+  const sw = tint(h('button', { type: 'button', class: 'lset-sw', title: 'Change color', 'aria-label': `Color of ${l.name}`, onclick: (e) => openColorPicker(e.currentTarget, l) }), l);
+  const move = async (d) => {
+    const ids = L.list.map((x) => x.id);
+    const j = i + d;
+    if (j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    try { const r = await post('/api/labels/reorder', { ids }); setLabels(r?.labels); } catch { /* toasted */ }
+  };
+  const del = async () => {
+    if (l.count && !await confirmDialog(`Delete the label "${l.name}"?`, `It is taken off ${plural(l.count, 'item', 'items')}. The items themselves stay as they are.`, 'Delete label', true)) return;
+    try { const r = await post(`/api/labels/${l.id}/delete`); setLabels(r?.labels); } catch { /* toasted */ }
+  };
+  return h('div', { class: 'lset-row' }, sw, name,
+    h('button', { type: 'button', class: 'lset-cnt tnum', text: plural(l.count, 'item', 'items'), title: 'Show these items', disabled: !l.count, onclick: () => showLabel(l) }),
+    h('button', { type: 'button', class: 'icon-btn sm up', title: 'Move up', 'aria-label': `Move ${l.name} up`, disabled: i === 0, onclick: () => move(-1) }, icon('arrow')),
+    h('button', { type: 'button', class: 'icon-btn sm', title: 'Move down', 'aria-label': `Move ${l.name} down`, disabled: i === L.list.length - 1, onclick: () => move(1) }, icon('arrow')),
+    h('button', { type: 'button', class: 'icon-btn sm danger-i', title: 'Delete label', 'aria-label': `Delete ${l.name}`, onclick: del }, icon('trash')));
+}
+function openColorPicker(anchor, l) {
+  const cur = labelColor(l).toLowerCase();
+  const pick = async (c) => {
+    closeFloat();
+    if (c.toLowerCase() === cur) return;
+    try { const r = await post('/api/labels/' + l.id, { color: c }); setLabels(r?.labels); flashSaved(); } catch { /* toasted */ }
+  };
+  const custom = h('input', { type: 'color', value: cur, 'aria-label': 'Custom color', onchange: () => pick(custom.value) });
+  const panel = h('div', { class: 'lcolors' },
+    h('div', { class: 'swatches' }, L.palette.map((c) => tint(h('button', { type: 'button', class: 'swatch' + (c === cur ? ' on' : ''), title: c, 'aria-label': 'Color ' + c, onclick: () => pick(c) },
+      c === cur ? icon('check') : null), { color: c }))),
+    h('label', { class: 'lp-row custom' }, custom, h('span', { text: 'Custom color' })));
+  openFloat(anchor, panel);
+}
+const SECTION_FN = { labels: secLabels, account: secAccount, downloads: secDownloads, sync: secSync, import: secImport, translation: secTranslation, adult: secAdult, library: secLibrary, paths: secPaths, about: secAbout };
 
 /* ============================================================ live events + boot */
 async function loadStatus() {
@@ -2669,7 +3105,7 @@ function connectEvents() {
   const parse = (fn) => (ev) => { let d; try { d = JSON.parse(ev.data); } catch { return; } fn(d); };
   es.addEventListener('open', () => {
     esDelay = 1000; setConnected(true);
-    if (esWasDown) { esWasDown = false; loadStatus(); loadItems({ silent: true }); if (S.openId !== null) refreshOpen(); if (DP.open) loadDownloads(); }
+    if (esWasDown) { esWasDown = false; loadStatus(); loadLabels(); loadItems({ silent: true }); if (S.openId !== null) refreshOpen(); if (DP.open) loadDownloads(); }
   });
   es.addEventListener('error', () => {
     setConnected(false); esWasDown = true;
@@ -2681,6 +3117,7 @@ function connectEvents() {
   es.addEventListener('status', parse(onStatus));
   es.addEventListener('download', parse(onDownloadEvent));
   es.addEventListener('item', parse(onItemEvent));
+  es.addEventListener('labels', parse((d) => setLabels(d.labels)));
   es.addEventListener('toast', parse((d) => toast(d.level, d.message)));
 }
 
@@ -2691,10 +3128,14 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     // A menu opened with the mouse has no focus; Escape closes just the menu, not the modal below it.
     if (ctxMenu) { closeMenu(); e.preventDefault(); return; }
+    if (FP.el) { closeFloat(); e.preventDefault(); return; }
     if (openPop) { closePop(); e.preventDefault(); return; }
     const top = layers[layers.length - 1];
-    if (top) { e.preventDefault(); top.close(); } else if (typing) t.blur();
+    if (top) { e.preventDefault(); top.close(); } else if (typing) t.blur(); else if (SEL.size) { e.preventDefault(); clearPicked(); }
     return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a' && !typing && !layers.length && S.items.length) {
+    e.preventDefault(); pickAll(); return;
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const top = layers[layers.length - 1];
@@ -2715,6 +3156,7 @@ window.addEventListener('popstate', syncFromUrl);
 if (history.state && history.state.bmModal) history.replaceState(null, '', location.href);
 setConnected(true);
 loadStatus();
+loadLabels();
 loadItems();
 connectEvents();
 if (URLQ.get('id')) openItem(URLQ.get('id'), { fromUrl: true });

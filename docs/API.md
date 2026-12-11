@@ -21,6 +21,7 @@ interface ItemSummary {
   name: string;            // original (usually Japanese) name
   name_en: string | null;  // translated name, if translation is enabled and done
   display_name: string | null; // name the user set with Rename; the UI shows it instead of everything else
+  labels: number[];        // ids of the user's labels on the item, in label order (see Labels)
   short_name?: string;     // avatars only (not custom): the avatar's own name pulled out of the title, Latin script preferred
   short_name_ja?: string;  // the same, native script preferred. Both absent when no name could be isolated
   shop_name: string | null;
@@ -133,17 +134,23 @@ interface ItemDetail extends ItemSummary {
   - `status`: same payload as `/api/status` (pushed on change, at most ~4/s)
   - `download`: `{id, item_id, state, bytes_done, size, filename, error, speed_bps}` (progress, at most ~4/s per file)
   - `item`: `{id}`. The item changed (refetch if it's open). `{id: "*"}` means the whole library changed (refetch the list)
+  - `labels`: `{labels: Label[]}`. The label list or its counts changed (see Labels)
   - `toast`: `{level: "info"|"success"|"warn"|"error", message}`
 
 ### Library
-- `GET /api/items?q=&type=&status=&adult=&sort=&order=` → `{ total: number, items: ItemSummary[] }` (whole result, no paging)
+- `GET /api/items?q=&type=&status=&adult=&labels=&label_mode=&sort=&order=` → `{ total: number, items: ItemSummary[] }` (whole result, no paging)
   - `type`: `all` (default), `avatar`, `asset`
   - `status`: `all` (default), `downloaded` (complete), `not_downloaded` (none/partial), `updates`, `favorites`, `delisted`, `custom`
   - `adult`: `show` (default), `hide`, `only`
-  - `sort`: `library` (default, purchase order), `added`, `name`, `published`, `size`, `price`, `wishes`, `shop`. `order`: `desc` | `asc`
+  - `labels`: comma-separated label ids, plus `none` for items without labels. `label_mode=all` keeps items that have every
+    listed label; otherwise (`any`, default) items with at least one of them, or no labels at all when `none` is listed.
+  - `sort`: `library` (default, purchase order), `added`, `name`, `published`, `size`, `price`, `wishes`, `shop`, `label`. `order`: `desc` | `asc`.
+    `label` groups items by their first label in label order (`desc`, the default, puts the first label first), by name inside a
+    group; items without labels come last in both directions.
   - `q` free text (full text search over names, translations, shop, tags, description, aliases) plus operators:
     `shop:<text>` (alias `author:`), `tag:<text>`, `rel:<id>` (item + its related items), `id:<id>`,
-    `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual`. Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
+    `label:<name>` (the label with exactly that name, else every label whose name contains it),
+    `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual|labeled|unlabeled`. Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
 - `GET /api/items/:id` → `ItemDetail`
 - `POST /api/items/:id` body `{favorite?, note?, aliases?: string[], display_name?: string | null, dismiss_update?: true}` → `ItemDetail`.
   `display_name` renames the item (`null` or `""` goes back to the automatic name, max 200 characters). Changing it or `aliases`
@@ -162,6 +169,20 @@ interface ItemDetail extends ItemSummary {
   Custom items only, no size limit. Images (JPG, PNG, WebP, GIF) are saved as `image<index>.<ext>` in the item folder, files go to
   `Binary/` with a sanitized name (an existing name gets " (1)" appended, nothing is overwritten).
 - `POST /api/items/:id/scan` → `ItemDetail`. Re-reads the item folder (descriptor, images, files), then rebuilds the thumbnail and relations.
+
+### Labels
+The user's own groups. They live only in `library.db` (tables `labels` and `item_labels`) and are never sent anywhere.
+`Label = { id: number, name: string, color: string /* "#rrggbb" */, position: number, count: number /* items that have it */ }`.
+Names are 1–40 characters, unique ignoring case, without `"`. Validation errors are 400 with a readable `error`, unknown ids 404.
+Every change sends a `labels` event (`{labels: Label[]}`); changes that affect items also send `item` events.
+- `GET /api/labels` → `{labels: Label[], palette: string[]}`, labels in their order. `palette` holds the default colors.
+- `POST /api/labels` body `{name, color?, items?: string[]}` → `{label: Label}`. Without `color` the next palette color is used.
+  `items` puts the new label on those items right away.
+- `POST /api/labels/:id` body `{name?, color?}` → `{labels, palette}`. Renames and/or recolors.
+- `POST /api/labels/:id/delete` → `{labels, palette}`. Takes the label off every item, then deletes it.
+- `POST /api/labels/reorder` body `{ids: number[]}` → `{labels, palette}`. Labels left out keep their order after the listed ones.
+- `POST /api/labels/assign` body `{items: string[], add?: number[], remove?: number[]}` → `{changed: number}`.
+  Unknown items and labels are skipped; adding a label an item already has changes nothing.
 
 ### Custom items
 Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloader format), images in the folder root and files in `Binary/`.

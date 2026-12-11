@@ -76,6 +76,18 @@ pub fn open(path: &Path) -> Result<Connection> {
             PRIMARY KEY(src, lang)
         );
         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS labels(
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            color TEXT NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS item_labels(
+            item_id TEXT NOT NULL, label_id INTEGER NOT NULL, added_at INTEGER NOT NULL,
+            PRIMARY KEY(item_id, label_id)
+        );
+        CREATE INDEX IF NOT EXISTS item_labels_label ON item_labels(label_id);
         CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(id UNINDEXED, body, tokenize='trigram');
         "#,
     )?;

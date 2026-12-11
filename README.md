@@ -65,6 +65,12 @@ BoothManager brings two ideas together in one package: downloading your library,
 - Right-click menus for common actions: download, open the folder, favourite, open on BOOTH, copy the link.
 - Favourites and personal notes on every item.
 
+### Labels
+- Your own coloured labels, such as *Outfits*, *To try* or *Winter*. An item can have as many as you like.
+- Label items from the right-click menu or the item view. Ctrl+click or Shift+click cards to label many at once.
+- Filter by one or more labels, sort the gallery by label, or search with `label:` and `is:unlabeled`.
+- Rename, recolour, reorder and delete labels under **Settings → Labels**.
+
 ### Avatar and asset links
 - Outfits and accessories are linked to the avatars they're made for, based on links in the description and avatar names found in titles, tags and variations.
 - Avatars are shown by their name, for example **Luchika** instead of `オリジナル3Dモデル『ルチカ - Luchika』💎✨️`.
@@ -120,9 +126,10 @@ Plain text searches names, translations, shops, tags, descriptions and aliases. 
 | `tag:<tag>` | items with a tag |
 | `rel:<id>` | an item and everything linked to it |
 | `id:<id>` | one item by its id |
+| `label:<name>` | items with one of your labels |
 | `is:avatar` · `is:asset` | avatars or assets |
 | `is:fav` · `is:update` · `is:missing` · `is:downloaded` | favourites, updates, missing files, fully downloaded |
-| `is:adult` · `is:delisted` · `is:free` · `is:gift` · `is:manual` · `is:custom` | and a few more |
+| `is:adult` · `is:delisted` · `is:free` · `is:gift` · `is:manual` · `is:custom` · `is:unlabeled` | and a few more |
 
 Put `-` in front of a term to exclude it, and quote values that contain spaces: `shop:"foo bar" -is:adult`.
 

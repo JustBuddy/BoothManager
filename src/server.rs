@@ -72,6 +72,11 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/items/{id}/scan", post(rescan_item))
         .route("/api/items/{id}/relations", post(item_relations))
         .route("/api/downloadables/{id}/{action}", post(downloadable_action))
+        .route("/api/labels", get(labels_list).post(label_create))
+        .route("/api/labels/reorder", post(labels_reorder))
+        .route("/api/labels/assign", post(labels_assign))
+        .route("/api/labels/{id}", post(label_update))
+        .route("/api/labels/{id}/delete", post(label_delete))
         .route("/api/facets", get(facets))
         .route("/api/stats", get(stats))
         .route("/api/downloads", get(download_list))
@@ -368,6 +373,7 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
             "DELETE FROM local_files WHERE item_id=?1",
             "DELETE FROM relations WHERE src=?1 OR dst=?1",
             "DELETE FROM relation_blocks WHERE src=?1 OR dst=?1",
+            "DELETE FROM item_labels WHERE item_id=?1",
             "DELETE FROM items_fts WHERE id=?1",
             "DELETE FROM items WHERE id=?1",
         ] {
@@ -378,6 +384,94 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
     crate::thumbs::remove(&app, &id);
     app.emit("item", json!({ "id": "*" }));
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------- labels ----------
+
+/// Validation messages from `labels` are the user's to read (400); a missing label stays 404.
+fn label_err(e: anyhow::Error) -> ApiError {
+    let msg = format!("{e:#}");
+    if msg.contains("not found") {
+        ApiError(StatusCode::NOT_FOUND, msg)
+    } else {
+        ApiError(StatusCode::BAD_REQUEST, msg)
+    }
+}
+
+fn labels_json(app: &AppRef) -> ApiResult {
+    Ok(Json(json!({ "labels": crate::labels::list(&app.db())?, "palette": crate::labels::PALETTE })))
+}
+
+/// Tells open windows that the label list changed; `items` also when items' labels did.
+fn labels_changed(app: &AppRef, items: bool) {
+    if let Ok(list) = crate::labels::list(&app.db()) {
+        app.emit("labels", json!({ "labels": list }));
+    }
+    if items {
+        app.emit("item", json!({ "id": "*" }));
+    }
+}
+
+async fn labels_list(State(app): State<AppRef>) -> ApiResult {
+    labels_json(&app)
+}
+
+async fn label_create(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+    let mut label = crate::labels::create(&app.db(), name, b.get("color").and_then(Value::as_str)).map_err(label_err)?;
+    // Optionally put it straight on some items ("Create label" in the picker).
+    let items: Vec<String> = b
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if !items.is_empty() {
+        label.count = crate::labels::assign(&app.db(), &items, &[label.id], &[])? as i64;
+    }
+    labels_changed(&app, !items.is_empty());
+    Ok(Json(json!({ "label": label })))
+}
+
+async fn label_update(State(app): State<AppRef>, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult {
+    crate::labels::update(&app.db(), id, &b).map_err(label_err)?;
+    labels_changed(&app, true);
+    labels_json(&app)
+}
+
+async fn label_delete(State(app): State<AppRef>, Path(id): Path<i64>) -> ApiResult {
+    let n = crate::labels::delete(&app.db(), id).map_err(label_err)?;
+    labels_changed(&app, n > 0);
+    labels_json(&app)
+}
+
+async fn labels_reorder(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let ids: Vec<i64> = b.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+    crate::labels::reorder(&app.db(), &ids)?;
+    labels_changed(&app, true);
+    labels_json(&app)
+}
+
+/// `{items: [id…], add: [label…], remove: [label…]}`
+async fn labels_assign(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let ids = |k: &str| -> Vec<i64> { b.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default() };
+    let items: Vec<String> = b
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if items.is_empty() {
+        return Err(bad("No items given."));
+    }
+    let n = crate::labels::assign(&app.db(), &items, &ids("add"), &ids("remove"))?;
+    if n > 0 {
+        labels_changed(&app, false);
+        if items.len() == 1 {
+            app.item_changed(&items[0]);
+        } else {
+            app.emit("item", json!({ "id": "*" }));
+        }
+    }
+    Ok(Json(json!({ "changed": n })))
 }
 
 async fn item_open(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
