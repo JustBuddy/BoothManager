@@ -257,12 +257,26 @@ const layers = [];
 function pushLayer(l) { layers.push(l); lockUpdate(); }
 function removeLayer(l) { const i = layers.indexOf(l); if (i >= 0) layers.splice(i, 1); lockUpdate(); }
 // Locking hides the page scrollbar. Its width is put back as padding so the page behind a dialog doesn't shift.
+let lockTimer = 0;
 function lockUpdate() {
   const lock = layers.some((l) => l.lock), b = document.body;
+  clearTimeout(lockTimer);
   if (lock === b.classList.contains('lock')) return;
-  const sbw = lock ? Math.max(0, window.innerWidth - document.documentElement.clientWidth) : 0;
-  b.style.setProperty('--sbw', sbw + 'px');
-  b.classList.toggle('lock', lock);
+  if (lock) {
+    const before = b.getBoundingClientRect().width;
+    b.classList.add('lock');
+    const diff = Math.max(0, Math.round(b.getBoundingClientRect().width - before));
+    b.style.setProperty('--sbw', diff + 'px');
+  } else {
+    const sbw = parseFloat(b.style.getPropertyValue('--sbw')) || 0;
+    const unlock = () => {
+      if (layers.some((l) => l.lock)) return;
+      b.style.setProperty('--sbw', '0px');
+      b.classList.remove('lock');
+    };
+    if (sbw > 0) lockTimer = setTimeout(unlock, 210);
+    else unlock();
+  }
 }
 function makeOverlay(cls) {
   const o = h('div', { class: 'overlay ' + cls, hidden: true });
@@ -304,10 +318,16 @@ function confirmDialog(title, message, okText = 'Confirm', danger = false) {
 
 // Simple popover anchored below a trigger inside a position:relative wrapper.
 let openPop = null;
+function clampPop(pop) {
+  pop.style.right = '';
+  const r = pop.getBoundingClientRect();
+  if (r.left < 8) pop.style.right = (r.left - 8) + 'px';
+}
 function togglePop(pop, trigger, onClose) {
   if (openPop && openPop.pop === pop) { closePop(); return; }
   closePop();
   pop.hidden = false;
+  clampPop(pop);
   openPop = { pop, trigger, onClose };
   trigger?.setAttribute('aria-expanded', 'true');
 }
@@ -316,9 +336,11 @@ function closePop() {
   const o = openPop;
   openPop = null;
   o.pop.hidden = true;
+  o.pop.style.right = '';
   o.trigger?.setAttribute('aria-expanded', 'false');
   o.onClose?.();
 }
+window.addEventListener('resize', () => { if (openPop) clampPop(openPop.pop); });
 document.addEventListener('pointerdown', (e) => {
   if (e.target.closest?.('.fpanel')) return;
   if (openPop && !openPop.pop.contains(e.target) && !openPop.trigger?.contains(e.target)) closePop();
@@ -356,7 +378,7 @@ function showMenu(e, items, { title, target } = {}) {
   if (!x && !y && (target || e.target)?.getBoundingClientRect) { const r = (target || e.target).getBoundingClientRect(); x = r.left + 12; y = r.top + 12; }
   const mw = menu.offsetWidth, mh = menu.offsetHeight;
   menu.style.left = Math.max(6, Math.min(x, innerWidth - mw - 6)) + 'px';
-  menu.style.top = Math.max(6, y + mh > innerHeight - 6 ? y - mh : y) + 'px';
+  menu.style.top = Math.max(6, Math.min(y + mh > innerHeight - 6 ? y - mh : y, innerHeight - mh - 6)) + 'px';
   ctxPoint = { x, y };
   target?.classList.add('ctx-on');
   ctxMenu = { el: menu, target };
@@ -416,9 +438,15 @@ function chipEditor({ values, onChange, placeholder, tagMode }) {
     input.value = '';
     if (v && !list.includes(v)) { list.push(v); draw(); onChange([...list]); }
   }
+  wrap.append(input);
   function draw() {
-    fill(wrap, ...list.map((v, i) => h('span', { class: 'chip' }, h('span', { text: v }),
-      h('button', { type: 'button', class: 'chip-x', 'aria-label': 'Remove ' + v, onclick: () => { list.splice(i, 1); draw(); onChange([...list]); } }, icon('x')))), input);
+    for (const c of [...wrap.querySelectorAll('.chip')]) c.remove();
+    for (let i = 0; i < list.length; i++) {
+      const v = list[i];
+      const idx = i;
+      input.before(h('span', { class: 'chip' }, h('span', { text: v }),
+        h('button', { type: 'button', class: 'chip-x', 'aria-label': 'Remove ' + v, onclick: () => { list.splice(idx, 1); draw(); onChange([...list]); } }, icon('x'))));
+    }
   }
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); commit(); }
@@ -866,10 +894,11 @@ function renderSync() {
   el.syncBtn.querySelector('.sync-pct').textContent = running && s.total ? pct(s.done, s.total) + '%' : '';
   el.syncBtn.title = running ? 'Cancel the running sync' : 'Sync your Booth library';
   const showErr = !running && s?.last_error && s.last_error !== dismissedSyncError;
-  if (!running && !showErr) { el.syncStrip.hidden = true; fill(el.syncStrip); return; }
+  if (!running && !showErr) { el.syncStrip.hidden = true; el.syncStrip._live = null; el.syncStrip._errKey = null; fill(el.syncStrip); return; }
   el.syncStrip.hidden = false;
   el.syncStrip.classList.toggle('err', !!showErr);
   if (running) {
+    el.syncStrip._errKey = null;
     let st = el.syncStrip._live;
     if (!st) {
       st = el.syncStrip._live = {
@@ -884,6 +913,8 @@ function renderSync() {
     setBar(st.bar, s.done, s.total);
   } else {
     el.syncStrip._live = null;
+    if (el.syncStrip._errKey === s.last_error) return;
+    el.syncStrip._errKey = s.last_error;
     fill(el.syncStrip, h('div', { class: 'ss-line' }, icon('alert'), h('b', { text: 'Last sync failed' }),
       h('span', { class: 'ss-msg', text: s.last_error }),
       h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => { dismissedSyncError = s.last_error; renderSync(); } }, icon('x'))));
@@ -907,7 +938,10 @@ function renderBanner() {
   const s = S.status;
   let dismissed = false;
   try { dismissed = sessionStorage.getItem('bm.bannerDismissed') === '1'; } catch { /* ignore */ }
-  const show = s && (!s.has_cookie || s.logged_in === false) && !dismissed;
+  const show = !!(s && (!s.has_cookie || s.logged_in === false) && !dismissed);
+  const key = show ? (s.has_cookie ? 'expired' : 'noconn') : '';
+  if (el.banner._key === key) return;
+  el.banner._key = key;
   el.banner.hidden = !show;
   if (!show) { fill(el.banner); return; }
   const msg = !s.has_cookie
@@ -935,6 +969,9 @@ function renderUpdate() {
   let dismissed = null;
   try { dismissed = localStorage.getItem('bm.updateDismissed'); } catch { /* ignore */ }
   const show = avail && dismissed !== u.tag;
+  const key = show ? `${u.tag}|${u.url || ''}|${s.version || ''}` : '';
+  if (el.updateBanner._key === key) return;
+  el.updateBanner._key = key;
   el.updateBanner.hidden = !show;
   if (!show) { fill(el.updateBanner); return; }
   const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
@@ -959,11 +996,15 @@ function setConnected(v) {
 
 /* ============================================================ labels */
 // The user's own groups. The list comes from /api/labels and live `labels` events; items carry label ids.
-const L = { list: [], byId: new Map(), palette: [] };
+const L = { list: [], byId: new Map(), palette: [], _key: '' };
 function setLabels(list, palette) {
-  L.list = Array.isArray(list) ? list : [];
-  L.byId = new Map(L.list.map((l) => [l.id, l]));
+  const next = Array.isArray(list) ? list : [];
   if (Array.isArray(palette) && palette.length) L.palette = palette;
+  const key = JSON.stringify(next);
+  if (key === L._key) return;
+  L._key = key;
+  L.list = next;
+  L.byId = new Map(L.list.map((l) => [l.id, l]));
   // Forget filter picks for labels that were deleted.
   const picked = prefs.labels || [];
   const keep = picked.filter((v) => v === 'none' || L.byId.has(v));
@@ -1000,6 +1041,11 @@ function labelPill(l, { onClick, remove } = {}) {
       : h('span', { class: 'lp-t', text: l.name }),
     remove ? h('button', { type: 'button', class: 'lp-x', title: 'Remove label', 'aria-label': `Remove label ${l.name}`, onclick: remove }, icon('x')) : null), l);
 }
+function cardLabelsKey(it) {
+  const ls = itemLabels(it);
+  if (!ls.length) return '';
+  return ls.map((l) => `${l.id}:${l.name}:${l.color}`).join('|');
+}
 function cardLabels(it) {
   const ls = itemLabels(it);
   if (!ls.length) return null;
@@ -1007,14 +1053,20 @@ function cardLabels(it) {
   return h('div', { class: 'bdgs bl' }, ls.slice(0, MAX).map((l) => labelPill(l)),
     ls.length > MAX ? h('span', { class: 'lpill more', text: '+' + (ls.length - MAX) }) : null);
 }
+function updateCardLabels(i) {
+  const c = cells[i], it = S.items[i];
+  if (!c || !it) return;
+  const key = cardLabelsKey(it);
+  if (c._lkey === key) return;
+  c._lkey = key;
+  const thumb = c.querySelector('.thumb');
+  if (!thumb) return;
+  thumb.querySelector('.bdgs.bl')?.remove();
+  const n = cardLabels(it);
+  if (n) thumb.append(n);
+}
 function refreshCardLabels() {
-  cells.forEach((c, i) => {
-    const thumb = c?.querySelector('.thumb');
-    if (!thumb) return;
-    thumb.querySelector('.bdgs.bl')?.remove();
-    const n = cardLabels(S.items[i]);
-    if (n) thumb.append(n);
-  });
+  for (let i = 0; i < cells.length; i++) updateCardLabels(i);
 }
 const sortLabelIds = (ids) => [...new Set(ids)].filter((id) => L.byId.has(id))
   .sort((a, b) => L.byId.get(a).position - L.byId.get(b).position || a - b);
@@ -1023,7 +1075,7 @@ function setItemLabels(it, ids) {
   const sorted = sortLabelIds(ids);
   it.labels = sorted;
   const i = S.items.findIndex((x) => x.id === it.id);
-  if (i >= 0) { S.items[i].labels = sorted; if (cells[i]) replaceCell(i); }
+  if (i >= 0) { S.items[i].labels = sorted; updateCardLabels(i); }
   if (S.detail?.id === it.id) { S.detail.labels = sorted; renderHead(); }
 }
 async function removeLabelFrom(it, l) {
@@ -1108,6 +1160,8 @@ function openLabelPicker(anchor, items, key = null) {
   };
   const shown = () => { const q = query().toLowerCase(); return L.list.filter((l) => !q || l.name.toLowerCase().includes(q)); };
   function draw() {
+    const scrollTop = list.scrollTop;
+    const activeLid = list.contains(document.activeElement) ? document.activeElement.dataset?.lid : null;
     const q = query();
     const exact = L.list.some((l) => l.name.toLowerCase() === q.toLowerCase());
     const ls = shown();
@@ -1116,11 +1170,13 @@ function openLabelPicker(anchor, items, key = null) {
       ls.map((l) => {
         const st = state(l);
         return h('button', { type: 'button', class: 'lp-row', role: 'menuitemcheckbox', 'aria-checked': st === 'all' ? 'true' : st === 'some' ? 'mixed' : 'false',
-          onclick: () => toggle(l) },
+          dataset: { lid: String(l.id) }, onclick: () => toggle(l) },
         h('span', { class: 'cbx ' + st }, st === 'all' ? icon('check') : st === 'some' ? icon('minus') : null), labelDot(l), h('span', { class: 'lp-n', text: l.name }));
       }),
       q && !exact ? h('button', { type: 'button', class: 'lp-row create', onclick: () => create(q) }, icon('plus'), h('span', { class: 'lp-n' }, 'Create ', h('b', { text: q }))) : null,
       !L.list.length && !q ? h('p', { class: 'muted small lp-empty', text: 'No labels yet. Type a name to create one.' }) : null);
+    list.scrollTop = scrollTop;
+    if (activeLid) list.querySelector(`.lp-row[data-lid="${activeLid}"]`)?.focus({ preventScroll: true });
   }
   async function toggle(l) {
     if (busy) return;
@@ -1138,14 +1194,15 @@ function openLabelPicker(anchor, items, key = null) {
     busy = true;
     try {
       const r = await post('/api/labels', { name, items: items.map((it) => it.id) });
-      if (r?.label) {
-        setLabels([...L.list.filter((x) => x.id !== r.label.id), r.label]);
-        for (const it of items) setItemLabels(it, [...(it.labels || []), r.label.id]);
-      }
       search.value = '';
+      if (r?.label) {
+        for (const it of items) it.labels = [...new Set([...(it.labels || []), r.label.id])];
+        setLabels([...L.list.filter((x) => x.id !== r.label.id), r.label]);
+        for (const it of items) setItemLabels(it, it.labels);
+      } else if (FP.el === panel) draw();
     } catch { /* toasted */ }
     busy = false;
-    if (FP.el === panel) { draw(); search.focus(); }
+    if (FP.el === panel) search.focus();
   }
   search.addEventListener('input', draw);
   search.addEventListener('keydown', (e) => {
@@ -1214,22 +1271,24 @@ function selMenu() {
     { label: 'Clear selection', icon: 'x', run: clearPicked },
   ];
 }
+const selCount = h('b', { class: 'tnum' });
+const selLblBtn = h('button', { type: 'button', class: 'btn sm', dataset: { fkey: 'sel-labels' }, onclick: (e) => openLabelPicker(e.currentTarget, pickedItems(), 'sel-labels') },
+  icon('tag'), h('span', { text: 'Labels' }));
+const selMoreBtn = h('button', { type: 'button', class: 'btn sm ghost', title: 'More actions', onclick: (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  showMenu({ preventDefault() {}, stopPropagation() {}, clientX: r.left, clientY: r.top - 4, target: e.currentTarget }, selMenu(), { title: `${SEL.size} selected` });
+} }, h('span', { text: 'More' }), icon('chevD'));
+const selAllBtn = h('button', { type: 'button', class: 'btn sm ghost', text: 'Select all', onclick: pickAll });
+const selClearBtn = h('button', { type: 'button', class: 'icon-btn sm', title: 'Clear selection (Esc)', 'aria-label': 'Clear selection', onclick: clearPicked }, icon('x'));
+selBar.append(selCount, selLblBtn, selMoreBtn, selAllBtn, selClearBtn);
 function renderSelBar() {
   const n = SEL.size;
   document.body.classList.toggle('picking', n > 0);
   selBar.hidden = !n;
   if (!n) { if (FP.key === 'sel-labels') closeFloat(); return; }
-  const lbl = h('button', { type: 'button', class: 'btn sm', dataset: { fkey: 'sel-labels' }, onclick: (e) => openLabelPicker(e.currentTarget, pickedItems(), 'sel-labels') },
-    icon('tag'), h('span', { text: 'Labels' }));
-  fill(selBar,
-    h('b', { class: 'tnum', text: `${n.toLocaleString()} selected` }),
-    lbl,
-    h('button', { type: 'button', class: 'btn sm ghost', title: 'More actions', onclick: (e) => {
-      const r = e.currentTarget.getBoundingClientRect();
-      showMenu({ preventDefault() {}, stopPropagation() {}, clientX: r.left, clientY: r.top - 4, target: e.currentTarget }, selMenu(), { title: `${n} selected` });
-    } }, h('span', { text: 'More' }), icon('chevD')),
-    n < S.items.length ? h('button', { type: 'button', class: 'btn sm ghost', text: 'Select all', onclick: pickAll }) : null,
-    h('button', { type: 'button', class: 'icon-btn sm', title: 'Clear selection (Esc)', 'aria-label': 'Clear selection', onclick: clearPicked }, icon('x')));
+  selCount.textContent = `${n.toLocaleString()} selected`;
+  selAllBtn.hidden = !(n < S.items.length);
+  if (FP.el && FP.key === 'sel-labels') placeFloat(false);
 }
 
 /* ---------- label filter (filter bar) ---------- */
@@ -1254,21 +1313,27 @@ function setLabelFilter(list, mode) {
 function openLabelFilter(anchor) {
   const panel = h('div', { class: 'lpick lfilt' });
   function draw() {
+    const prevList = panel.querySelector('.lp-list');
+    const scrollTop = prevList ? prevList.scrollTop : 0;
+    const activeKey = panel.contains(document.activeElement) ? document.activeElement.dataset?.lkey : null;
     const picked = new Set(prefs.labels || []);
     const row = (key, name, dot, count) => h('button', { type: 'button', class: 'lp-row', role: 'menuitemcheckbox', 'aria-checked': String(picked.has(key)),
-      onclick: () => { if (picked.has(key)) picked.delete(key); else picked.add(key); setLabelFilter([...picked]); draw(); } },
+      dataset: { lkey: String(key) }, onclick: () => { if (picked.has(key)) picked.delete(key); else picked.add(key); setLabelFilter([...picked]); draw(); } },
     h('span', { class: 'cbx' + (picked.has(key) ? ' all' : '') }, picked.has(key) ? icon('check') : null), dot, h('span', { class: 'lp-n', text: name }),
     count != null ? h('span', { class: 'lp-c tnum', text: count.toLocaleString() }) : null);
     const mode = (v, t) => h('button', { type: 'button', class: 'seg-b' + (prefs.labelMode === v || (v === 'any' && prefs.labelMode !== 'all') ? ' on' : ''),
       onclick: () => { setLabelFilter([...picked], v); draw(); } }, h('span', { text: t }));
+    const listEl = h('div', { class: 'lp-list' }, L.list.map((l) => row(l.id, l.name, labelDot(l), l.count)), row('none', 'No label', h('span', { class: 'ldot none' }), null));
     fill(panel,
       L.list.length ? null : h('p', { class: 'muted small lp-empty', text: 'No labels yet. Right-click items or open an item to label it.' }),
-      h('div', { class: 'lp-list' }, L.list.map((l) => row(l.id, l.name, labelDot(l), l.count)), row('none', 'No label', h('span', { class: 'ldot none' }), null)),
+      listEl,
       picked.size > 1 && !picked.has('none') ? h('div', { class: 'lp-mode' }, h('span', { class: 'muted small', text: 'Show items with' }),
         h('div', { class: 'seg' }, mode('any', 'Any of these'), mode('all', 'All of these'))) : null,
       h('div', { class: 'lp-foot' },
         h('button', { type: 'button', class: 'btn ghost sm', text: 'Manage labels', onclick: () => { closeFloat(); closePop(); openSettings('labels'); } }),
         picked.size ? h('button', { type: 'button', class: 'btn ghost sm', text: 'Clear', onclick: () => { setLabelFilter([]); draw(); } }) : null));
+    listEl.scrollTop = scrollTop;
+    if (activeKey) panel.querySelector(`.lp-row[data-lkey="${activeKey}"]`)?.focus({ preventScroll: true });
   }
   draw();
   openFloat(anchor, panel, { refresh: draw });
@@ -1336,16 +1401,20 @@ const filtersHome = h('div', { class: 'filters-home' });
 el.filters.replaceWith(filtersHome);
 filtersHome.append(el.filters);
 const filtersOut = () => el.filters.parentNode === el.filtPop;
+let filtersAbove = false;
 el.filtBtn.addEventListener('click', () => {
   if (filtersOut()) { closePop(); return; }
-  filtersHome.style.height = filtersHome.offsetHeight + 'px';
+  filtersHome.style.height = filtersHome.getBoundingClientRect().height + 'px';
   el.filtPop.append(el.filters);
-  togglePop(el.filtPop, el.filtBtn, () => { filtersHome.append(el.filters); filtersHome.style.height = ''; });
+  togglePop(el.filtPop, el.filtBtn, () => {
+    filtersHome.append(el.filters);
+    filtersHome.style.height = '';
+    el.filtBtn.hidden = !filtersAbove;
+  });
 });
 new IntersectionObserver(([e]) => {
-  const above = !e.isIntersecting && e.boundingClientRect.top < 100;
-  if (!above && filtersOut()) closePop();
-  el.filtBtn.hidden = !above;
+  filtersAbove = !e.isIntersecting && e.boundingClientRect.top < 100;
+  if (!filtersOut()) el.filtBtn.hidden = !filtersAbove;
 }, { rootMargin: '-90px 0px 0px 0px' }).observe(filtersHome);
 function updateFiltBadge() {
   const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show') + (prefs.labels?.length > 0);
@@ -1376,6 +1445,7 @@ const io = new IntersectionObserver((entries) => {
     img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
     img.addEventListener('error', () => img.replaceWith(placeholder()), { once: true });
     img.src = img.dataset.src;
+    if (img.complete && img.naturalWidth > 0) img.classList.add('loaded', 'instant');
   }
 }, { rootMargin: '600px 0px' });
 
@@ -1408,6 +1478,7 @@ function makeCell(it, idx) {
       h('div', { class: 'shop', text: shopName(it) || ' ' }),
       h('div', { class: 'stat', text: files })));
   const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
+  li._lkey = cardLabelsKey(it);
   const ac = validAccent(it.accent);
   if (ac) li.style.setProperty('--accent', ac);
   return li;
@@ -1422,7 +1493,26 @@ function ensureGlow(cell) {
 function replaceCell(idx) {
   const n = makeCell(S.items[idx], idx);
   const old = cells[idx];
-  if (old) { if (old.classList.contains('sel')) n.classList.add('sel'); old.replaceWith(n); }
+  if (old) {
+    const focused = document.activeElement === old;
+    if (old.classList.contains('sel')) n.classList.add('sel');
+    if (old.classList.contains('ctx-on')) { n.classList.add('ctx-on'); if (ctxMenu?.target === old) ctxMenu.target = n; }
+    // Keep an already-loaded thumbnail (and hover glow) so patching a card never blinks black.
+    const oldImg = old.querySelector('img.th.loaded');
+    const newImg = n.querySelector('img.th');
+    if (oldImg && newImg && oldImg.dataset.src === newImg.dataset.src) {
+      io.unobserve(newImg);
+      oldImg.classList.add('instant');
+      newImg.replaceWith(oldImg);
+    }
+    const oldGlow = old.querySelector('.glow');
+    if (oldGlow && oldImg && oldImg.dataset.src === imgSrc(S.items[idx]?.thumb_url)) {
+      n._glow = true;
+      n.prepend(oldGlow);
+    }
+    old.replaceWith(n);
+    if (focused) n.focus({ preventScroll: true });
+  }
   cells[idx] = n;
 }
 function refreshNames() {
@@ -1464,13 +1554,16 @@ const OPTIONAL_KEYS = ['short_name', 'short_name_ja'];
 function patchCard(d) {
   const i = S.items.findIndex((x) => x.id === d.id);
   if (i < 0) return;
-  for (const k of SUMMARY_KEYS) if (k in d) S.items[i][k] = d[k];
-  if ('name' in d) for (const k of OPTIONAL_KEYS) S.items[i][k] = d[k];
-  if (cells[i]) replaceCell(i);
+  const cur = S.items[i];
+  let changed = false;
+  const eq = (a, b) => (Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a || []) === JSON.stringify(b || []) : a === b);
+  for (const k of SUMMARY_KEYS) if (k in d && !eq(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
+  if ('name' in d) for (const k of OPTIONAL_KEYS) if (!eq(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
+  if (changed && cells[i]) replaceCell(i);
 }
 
 let listCtl = null;
-async function loadItems({ silent = false } = {}) {
+async function loadItems({ silent = false, beforeRender = null } = {}) {
   updateFiltBadge();
   listCtl?.abort();
   const ctl = (listCtl = new AbortController());
@@ -1489,12 +1582,16 @@ async function loadItems({ silent = false } = {}) {
   try { r = await api('/api/items?' + p, { signal: ctl.signal, quiet: silent }); }
   catch (e) {
     if (e.name === 'AbortError') return;
+    if (beforeRender) await beforeRender();
+    if (ctl.signal.aborted) return;
     S.loadError = e.message; S.loaded = true; S.items = []; S.total = 0;
     renderGrid(); renderEmpty(); updateCount();
     return;
   }
+  if (beforeRender) await beforeRender();
+  if (ctl.signal.aborted) return;
   const items = Array.isArray(r?.items) ? r.items : [];
-  const same = silent && S.loaded && items.length === S.items.length && items.every((x, i) => x.id === S.items[i].id);
+  const same = S.loaded && items.length === S.items.length && items.every((x, i) => x.id === S.items[i].id);
   S.loadError = null;
   for (const x of items) S.ids.add(x.id);
   if (same) {
@@ -1531,7 +1628,16 @@ function isFiltered() {
 }
 function renderEmpty() {
   const box = el.empty;
-  if (!S.loaded || S.items.length) { box.hidden = true; fill(box); return; }
+  if (!S.loaded || S.items.length) {
+    if (box._key !== '') { box._key = ''; box.hidden = true; fill(box); }
+    return;
+  }
+  const st = S.status;
+  const connected = st?.logged_in === true;
+  const running = !!st?.sync?.running;
+  const key = S.loadError ? 'err:' + S.loadError : isFiltered() ? 'filtered' : `onboard:${connected ? 1 : 0}:${running ? 1 : 0}`;
+  if (box._key === key) return;
+  box._key = key;
   box.hidden = false;
   if (S.loadError) {
     fill(box, h('div', { class: 'card-msg' }, h('h2', { text: 'Could not load your library' }), h('p', { class: 'muted', text: S.loadError }),
@@ -1543,16 +1649,13 @@ function renderEmpty() {
       h('p', { class: 'muted', text: 'No items fit the current search and filters.' }),
       h('button', { class: 'btn', type: 'button', text: 'Clear search and filters', onclick: () => {
         Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] }); savePrefs(); renderLabelFilter();
-        for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => b.classList.remove('on'));
-        segType.btns.all.classList.add('on'); segStatus.btns.all.classList.add('on'); segAdult.btns.show.classList.add('on');
+        for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
+        for (const b of [segType.btns.all, segStatus.btns.all, segAdult.btns.show]) { b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); }
         prevAdult = 'show'; document.body.classList.remove('adult-blur');
         setQuery('');
       } })));
     return;
   }
-  const st = S.status;
-  const connected = st?.logged_in === true;
-  const running = !!st?.sync?.running;
   fill(box, h('div', { class: 'card-msg onboard' },
     h('img', { src: 'icon.svg', alt: '', width: 56, height: 56 }),
     h('h2', { text: 'Welcome to BoothManager' }),
@@ -1809,7 +1912,11 @@ function makeCarousel() {
     imgs = (list || []).map(imgSrc).filter(Boolean);
     idx = 0;
     fill(track, ...imgs.map(() => h('div', { class: 'slide' }, h('img', { alt: '', draggable: 'false', decoding: 'async' }))));
-    if (prevSrc && track.firstChild) track.firstChild.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
+    if (prevSrc && track.firstChild) {
+      const sl = track.firstChild;
+      sl.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
+      sl.firstChild?.addEventListener('load', () => { sl.style.backgroundImage = ''; }, { once: true });
+    }
     render();
   }
   // Neighbouring slides are only visible while the track moves; at rest a sliver of the next
@@ -1925,42 +2032,54 @@ function buildItemModal() {
   };
   M.rows = new Map();
 }
-function setTab(k) {
+function setTab(k, resetScroll = true) {
   prefs.tab = k; savePrefs();
   for (const [kk, b] of Object.entries(M.tabBtns)) { b.classList.toggle('on', kk === k); b.setAttribute('aria-selected', String(kk === k)); }
   M.pFiles.hidden = k !== 'files'; M.pDetails.hidden = k !== 'details'; M.pDesc.hidden = k !== 'desc';
-  M.body.scrollTop = 0;
+  if (resetScroll) M.body.scrollTop = 0;
 }
 
 function stubDetail(id) {
   const s = S.items.find((x) => x.id === id);
   return {
-    ...(s || { id, name: 'Loading...', is_adult: false, favorite: false, delisted: false, has_update: false }),
+    ...(s || { id, name: 'Loading...', is_adult: false, favorite: false, delisted: false, has_update: false, labels: [] }),
     _stub: true, description: null, description_en: null, tags: [], images: s?.thumb_url ? [s.thumb_url] : [],
     downloadables: [], local_files: [], avatars: [], assets: [], more_by_shop: [], features: {}, note: '', aliases: [],
   };
 }
 
+let openStubTimer = 0;
 async function openItem(id, { fromUrl = false } = {}) {
   id = String(id);
   buildItemModal();
+  clearTimeout(openStubTimer);
   const wasOpen = S.openId !== null;
   S.openId = id;
   if (!fromUrl) setUrl({ id }, wasOpen ? 'replace' : 'push');
-  if (!wasOpen) { pushLayer(M.layer); showOv(M.ov); }
-  S.detail = stubDetail(id);
-  M.imgKey = null;
-  M.dialog.classList.add('loading');
-  renderModal(true);
-  M.body.scrollTop = 0;
+  if (!wasOpen) pushLayer(M.layer);
+  M.imgKey = null; M.detailsKey = null; M.descKey = null;
+  // Delay showing the stub briefly so local fetches (<10ms) render the final layout directly without a jump.
+  let shown = wasOpen;
+  openStubTimer = setTimeout(() => {
+    if (S.openId !== id) return;
+    S.detail = stubDetail(id);
+    M.dialog.classList.add('loading');
+    renderModal(true);
+    M.body.scrollTop = 0;
+    if (!shown) { shown = true; showOv(M.ov); }
+  }, 80);
   try {
     const d = await api('/api/items/' + ipath(id));
+    clearTimeout(openStubTimer);
     if (S.openId !== id) return;
     S.detail = d;
     M.dialog.classList.remove('loading');
     renderModal(true);
+    M.body.scrollTop = 0;
+    if (!shown) { shown = true; showOv(M.ov); }
     patchCard(d);
   } catch {
+    clearTimeout(openStubTimer);
     if (S.openId === id) closeItem();
   }
 }
@@ -1970,8 +2089,10 @@ function closeItem() {
   else { hideItem(); setUrl({ id: '' }, 'clear'); }
 }
 function hideItem() {
+  clearTimeout(openStubTimer);
   if (S.openId === null) return;
   S.openId = null; S.detail = null;
+  if (FP.key === 'item-labels') closeFloat();
   removeLayer(M.layer); hideOv(M.ov);
 }
 
@@ -1987,24 +2108,28 @@ const refreshOpen = debounce(async () => {
 
 function setDetail(d, rerender = true) {
   S.detail = d;
-  if (rerender) renderModal(true);
+  if (rerender) renderModal(false);
   patchCard(d);
 }
 
 function renderModal(full) {
   const d = S.detail;
   if (!d || !M.ov) return;
-  renderHead();
+  const scrollTop = M.body.scrollTop;
+  const renaming = M.head?.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+  if (full || !renaming) renderHead();
   const key = d.id + '|' + (d.images || []).join('|');
   if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images); }
   M.car.setAdult(d.is_adult);
   renderFiles();
   const editing = M.pDetails.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
-  if (full || !editing) renderDetails();
-  renderDesc();
+  const dKey = JSON.stringify([d.id, d._stub, d.shop_name, d.shop_name_en, d.avatars, d.assets, d.tags, d.note, d.aliases, d.more_by_shop]);
+  if (full || (!editing && dKey !== M.detailsKey)) { M.detailsKey = dKey; renderDetails(); }
+  const descKey = JSON.stringify([d.id, d._stub, d.description, d.description_en]);
+  if (full || descKey !== M.descKey) { M.descKey = descKey; renderDesc(); }
   { const n = (d.downloadables?.length || 0) + (d.local_files?.length || 0); M.tabBtns.files.querySelector('.tc').textContent = n ? String(n) : ''; }
-  setTab(prefs.tab in M.tabBtns ? prefs.tab : 'files');
-  if (!full) { /* keep scroll positions on live updates */ }
+  setTab(prefs.tab in M.tabBtns ? prefs.tab : 'files', full);
+  if (!full) M.body.scrollTop = scrollTop;
 }
 
 function renderHead() {
@@ -2035,6 +2160,9 @@ function renderHead() {
       try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
     } }, icon('star'));
 
+  const lpAddBtn = h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', disabled: d._stub, dataset: { fkey: 'item-labels' },
+    onclick: (e) => openLabelPicker(e.currentTarget, [S.detail], 'item-labels') },
+    icon(d.labels?.length ? 'plus' : 'tag'), h('span', { text: d.labels?.length ? 'Label' : 'Add label' }));
   fill(M.head, 
     h('div', { class: 'title-row' },
       d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', text: main, title: 'Click to rename', tabindex: 0,
@@ -2047,14 +2175,17 @@ function renderHead() {
       shop ? h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })) : null,
       d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null,
       h('span', { class: 'idtag', text: '#' + d.id })),
-    d._stub ? null : h('div', { class: 'lbl-row' },
-      itemLabels(d).map((l) => labelPill(l, { onClick: () => showLabel(l), remove: () => removeLabelFrom(S.detail, l) })),
-      h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', dataset: { fkey: 'item-labels' },
-        onclick: (e) => openLabelPicker(e.currentTarget, [S.detail], 'item-labels') },
-        icon(d.labels?.length ? 'plus' : 'tag'), h('span', { text: d.labels?.length ? 'Label' : 'Add label' }))),
+    h('div', { class: 'lbl-row' },
+      itemLabels(d).map((l) => labelPill(l, d._stub ? {} : { onClick: () => showLabel(l), remove: () => removeLabelFrom(S.detail, l) })),
+      lpAddBtn),
     pills.length ? h('div', { class: 'pills' }, pills) : null,
     feats.length ? h('div', { class: 'feats' }, feats) : null,
     d.delisted ? h('div', { class: 'warn-box' }, icon('alert'), h('span', {}, h('b', { text: 'Delisted. ' }), 'This item is no longer available on Booth. Keep your local files safe, they may be impossible to download again.')) : null);
+  if (FP.el && FP.key === 'item-labels') {
+    FP.anchor = lpAddBtn;
+    lpAddBtn.setAttribute('aria-expanded', 'true');
+    placeFloat(false);
+  }
 }
 
 function searchFromModal(q) {
@@ -2283,14 +2414,28 @@ function linkPicker(d) {
     active = results.findIndex((m) => !linked.has(m.id));
     done = true; draw();
   }, 150);
-  input.addEventListener('input', () => { done = false; results = []; active = -1; draw(); lookup(); });
+  function syncActive() {
+    const opts = list.querySelectorAll('.picker-opt');
+    opts.forEach((b, i) => {
+      const on = i === active;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+      if (on) b.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  input.addEventListener('input', () => {
+    done = false;
+    if (!input.value.trim()) { results = []; active = -1; open(false); }
+    else if (!results.length) draw();
+    lookup();
+  });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (!results.length) return;
       e.preventDefault();
       const step = e.key === 'ArrowDown' ? 1 : -1;
       for (let k = 0, i = active; k < results.length; k++) { i = (i + step + results.length) % results.length; if (!linked.has(results[i].id)) { active = i; break; } }
-      draw();
+      syncActive();
     } else if (e.key === 'Enter') { e.preventDefault(); pick(results[active]); }
     else if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); open(false); }
   });
@@ -2491,6 +2636,7 @@ async function dlAct(r, action) {
 function renderDownloads() {
   const d = DP.data;
   if (!d) return;
+  const scrollTop = DP.body.scrollTop;
   DP.rows = new Map();
   fill(DP.pause, icon(d.paused ? 'play' : 'pause'), h('span', { text: d.paused ? 'Resume' : 'Pause' }));
   const sec = (title, kind, list, emptyText) => h('section', { class: 'dl-sec' },
@@ -2502,6 +2648,7 @@ function renderDownloads() {
     sec('Queued', 'queued', d.queued || []),
     sec('Failed', 'failed', d.failed || []),
     sec('Recently completed', 'recent', d.recent || [], 'No completed downloads yet.'));
+  DP.body.scrollTop = scrollTop;
   renderDlSummary();
 }
 function renderDlSummary() {
@@ -2551,10 +2698,23 @@ async function openSettings(section = 'account') {
   buildSettings();
   renderUpdate();
   closePop();
-  if (!ST.open) { ST.open = true; pushLayer(ST.layer); showOv(ST.ov); }
-  showSection(section);
+  const hadSettings = !!S.settings;
+  const prevJson = hadSettings ? JSON.stringify(S.settings) : null;
+  const wasOpen = !!ST.open;
+  ST.open = true;
+  if (!wasOpen) pushLayer(ST.layer);
+  if (hadSettings) {
+    showSection(section);
+    if (!wasOpen) showOv(ST.ov);
+  }
   try { S.settings = await api('/api/settings'); } catch { /* toasted */ }
-  if (ST.open && ST.cur === section) showSection(section);
+  if (!ST.open) return;
+  if (!hadSettings) {
+    showSection(section);
+    if (!wasOpen) showOv(ST.ov);
+  } else if (ST.cur === section && JSON.stringify(S.settings) !== prevJson && !ST.pane.contains(document.activeElement)) {
+    showSection(section);
+  }
 }
 function closeSettings() {
   adultRevealed = false;
@@ -2762,13 +2922,9 @@ function renderTrStatus() {
   const st = S.status?.translate || TR.info?.status || {};
   const miss = TR.info?.missing;
   const missText = miss ? [miss.names && plural(miss.names, 'name', 'names'), miss.descriptions && plural(miss.descriptions, 'description', 'descriptions')].filter(Boolean).join(' and ') : '';
-  const start = h('button', { type: 'button', class: 'btn', disabled: !on || st.running, onclick: async () => {
-    try { await post('/api/translate/start'); } catch { /* toasted */ }
-  } }, icon('sync'), h('span', { text: st.running ? 'Translating...' : 'Translate now' }));
-  let head, sub = null, prog = null, cls = '';
+  let head, sub = null, cls = '';
   if (st.running) {
     head = st.phase === 'descriptions' ? 'Translating descriptions' : 'Translating names';
-    prog = bar(st.done, st.total);
     sub = st.waiting || `${(st.done || 0).toLocaleString()} of ${(st.total || 0).toLocaleString()} texts` + (st.failed ? ` (${st.failed} failed, retried next run)` : '');
     cls = ' busy';
   } else if (!on) {
@@ -2786,15 +2942,39 @@ function renderTrStatus() {
     sub = miss ? 'Translation runs after each sync and import, or right now with Translate now.' : null;
   }
   const when = !st.running && st.last_finished ? `Last run ${fmtTime(st.last_finished)}` + (st.last_count ? `, ${plural(st.last_count, 'text', 'texts')} translated` : '') + '.' : null;
-  fill(TR.el, h('div', { class: 'tr-card' + cls },
-    h('div', { class: 'tr-main' }, h('b', { text: head }), sub && h('span', { class: 'muted small', text: sub }), when && h('span', { class: 'muted small', text: when })),
-    start), prog);
+  if (st.running && TR.el._live) {
+    const lv = TR.el._live;
+    lv.head.textContent = head;
+    lv.sub.textContent = sub || '';
+    setBar(lv.bar, st.done, st.total);
+    return;
+  }
+  const key = JSON.stringify([!!on, !!st.running, cls, head, sub, when]);
+  if (!st.running && TR.el._key === key) return;
+  TR.el._key = key;
+  const start = h('button', { type: 'button', class: 'btn', disabled: !on || st.running, onclick: async () => {
+    try { await post('/api/translate/start'); } catch { /* toasted */ }
+  } }, icon('sync'), h('span', { text: st.running ? 'Translating...' : 'Translate now' }));
+  if (st.running) {
+    const lv = (TR.el._live = {
+      head: h('b', { text: head }),
+      sub: h('span', { class: 'muted small', text: sub || '' }),
+      bar: bar(st.done, st.total),
+    });
+    fill(TR.el, h('div', { class: 'tr-card' + cls }, h('div', { class: 'tr-main' }, lv.head, lv.sub), start), lv.bar);
+  } else {
+    TR.el._live = null;
+    fill(TR.el, h('div', { class: 'tr-card' + cls },
+      h('div', { class: 'tr-main' }, h('b', { text: head }), sub && h('span', { class: 'muted small', text: sub }), when && h('span', { class: 'muted small', text: when })),
+      start));
+  }
 }
 
 function secTranslation() {
   const t = (S.settings || {}).translate || {};
   TR.el = h('div', { class: 'tr-status', 'aria-live': 'polite' });
-  loadTrInfo();
+  const root = h('div', {}, secTitle('Translation', 'Translates item names, shop names and descriptions so you can browse in your own language.'),
+    TR.el);
   const prov = h('select', { class: 'sel', 'aria-label': 'Translation provider', onchange: async () => {
     await saveTranslate({ provider: prov.value });
     if (ST.open) showSection('translation');
@@ -2824,12 +3004,15 @@ function secTranslation() {
       h('p', { class: 'muted small', text: (isSet ? `A ${k.name} key is stored. ` : `No ${k.name} key stored yet; translation stays paused until you add one. `) + 'The key is write-only and never shown again. ' + k.hint }),
     ];
   }
-  return h('div', {}, secTitle('Translation', 'Translates item names, shop names and descriptions so you can browse in your own language.'),
-    TR.el,
+  add(root, [
     field('Enable translation', 'Translations run in the background after each sync and import, and when items are added.', switchEl(t.enabled, (v) => saveTranslate({ enabled: v }), 'Enable translation')),
     field('Provider', 'Only new texts use a newly chosen provider; existing translations are kept.', prov),
     field('Target language', 'A language code such as EN, DE or FR.', lang),
-    keyBox);
+    keyBox,
+  ]);
+  // Render initial card synchronously (using cached info or "Checking...") so fields below don't jump when /api/translate returns.
+  queueMicrotask(() => { renderTrStatus(); loadTrInfo(); });
+  return root;
 }
 
 let adultRevealed = false;
@@ -2956,6 +3139,13 @@ function renderUpdateCard() {
   if (!UPD.el) return;
   const u = S.status?.update || {};
   const auto = (S.settings || {}).check_updates !== false;
+  const key = JSON.stringify([!!u.checking, u.last_error || '', !!u.available, u.tag || '', !!u.prerelease, u.published_at || '', u.url || '', u.notes || '', u.checked_at || 0, auto]);
+  if (UPD.el._key === key) return;
+  const prevDetails = UPD.el.querySelector('.upd-notes');
+  const keepOpen = prevDetails && UPD.el._tag === u.tag ? prevDetails.open : true;
+  const keepScroll = prevDetails && UPD.el._tag === u.tag ? (UPD.el.querySelector('.upd-body')?.scrollTop || 0) : 0;
+  UPD.el._key = key;
+  UPD.el._tag = u.tag || null;
   const checkBtn = h('button', { type: 'button', class: 'btn sm', disabled: !!u.checking, onclick: async () => {
     try {
       const r = await post('/api/update/check');
@@ -2982,7 +3172,7 @@ function renderUpdateCard() {
     const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
     extra = h('a', { class: 'btn primary sm', href, target: '_blank', rel: 'noopener noreferrer' }, icon('external'), h('span', { text: 'Download' }));
     if (u.notes) {
-      notes = h('details', { class: 'upd-notes', open: true },
+      notes = h('details', { class: 'upd-notes', open: keepOpen },
         h('summary', { text: `What's new in ${u.tag}` }),
         h('div', { class: 'upd-body md' }, mdBlocks(u.notes)));
     }
@@ -2998,6 +3188,7 @@ function renderUpdateCard() {
   fill(UPD.el, h('div', { class: 'tr-card' + cls },
     h('div', { class: 'tr-main' }, h('b', { text: head }), sub && h('span', { class: 'muted small', text: sub })),
     acts), notes);
+  if (keepScroll) { const body = UPD.el.querySelector('.upd-body'); if (body) body.scrollTop = keepScroll; }
 }
 
 function secAbout() {
@@ -3070,8 +3261,7 @@ function labelSettingsRow(l, i) {
     const v = name.value.trim().replace(/\s+/g, ' ');
     if (!v || v === l.name) { name.value = l.name; return; }
     try { const r = await post('/api/labels/' + l.id, { name: v }); setLabels(r?.labels); flashSaved(); }
-    catch { name.value = l.name; }
-    renderLabelSettings();
+    catch { name.value = l.name; renderLabelSettings(); }
   });
   const sw = tint(h('button', { type: 'button', class: 'lset-sw', title: 'Change color', 'aria-label': `Color of ${l.name}`, onclick: (e) => openColorPicker(e.currentTarget, l) }), l);
   const move = async (d) => {
@@ -3079,16 +3269,22 @@ function labelSettingsRow(l, i) {
     const j = i + d;
     if (j < 0 || j >= ids.length) return;
     [ids[i], ids[j]] = [ids[j], ids[i]];
-    try { const r = await post('/api/labels/reorder', { ids }); setLabels(r?.labels); } catch { /* toasted */ }
+    try {
+      const r = await post('/api/labels/reorder', { ids });
+      setLabels(r?.labels);
+      const row = LS.el?.querySelector(`.lset-row[data-lid="${l.id}"]`);
+      const targetBtn = row?.querySelector(d < 0 ? '.up' : '.dn');
+      (targetBtn && !targetBtn.disabled ? targetBtn : row?.querySelector(d < 0 ? '.dn' : '.up'))?.focus({ preventScroll: true });
+    } catch { /* toasted */ }
   };
   const del = async () => {
     if (l.count && !await confirmDialog(`Delete the label "${l.name}"?`, `It is taken off ${plural(l.count, 'item', 'items')}. The items themselves stay as they are.`, 'Delete label', true)) return;
     try { const r = await post(`/api/labels/${l.id}/delete`); setLabels(r?.labels); } catch { /* toasted */ }
   };
-  return h('div', { class: 'lset-row' }, sw, name,
+  return h('div', { class: 'lset-row', dataset: { lid: String(l.id) } }, sw, name,
     h('button', { type: 'button', class: 'lset-cnt tnum', text: plural(l.count, 'item', 'items'), title: 'Show these items', disabled: !l.count, onclick: () => showLabel(l) }),
     h('button', { type: 'button', class: 'icon-btn sm up', title: 'Move up', 'aria-label': `Move ${l.name} up`, disabled: i === 0, onclick: () => move(-1) }, icon('arrow')),
-    h('button', { type: 'button', class: 'icon-btn sm', title: 'Move down', 'aria-label': `Move ${l.name} down`, disabled: i === L.list.length - 1, onclick: () => move(1) }, icon('arrow')),
+    h('button', { type: 'button', class: 'icon-btn sm dn', title: 'Move down', 'aria-label': `Move ${l.name} down`, disabled: i === L.list.length - 1, onclick: () => move(1) }, icon('arrow')),
     h('button', { type: 'button', class: 'icon-btn sm danger-i', title: 'Delete label', 'aria-label': `Delete ${l.name}`, onclick: del }, icon('trash')));
 }
 function openColorPicker(anchor, l) {
@@ -3115,12 +3311,15 @@ function onStatus(s) {
   if (!s) return;
   const was = S.status?.sync?.running;
   const trWas = S.status?.translate?.running;
+  const prevDl = S.status?.downloads;
+  const dlChanged = !prevDl || !s.downloads || prevDl.active !== s.downloads.active
+    || prevDl.queued !== s.downloads.queued || prevDl.failed !== s.downloads.failed || prevDl.paused !== s.downloads.paused;
   S.status = s;
   if (ST.open && ST.cur === 'translation') { if (trWas && !s.translate?.running) loadTrInfo(); else renderTrStatus(); }
   renderSync(); renderDlBadge(); renderBanner(); renderUpdate(); updateFilterCounts();
   if (!S.items.length && S.loaded) renderEmpty();
   if (was && !s.sync.running) scheduleListReload(500);
-  if (DP.open) { renderDlSummary(); loadDownloadsThrottled(); }
+  if (DP.open) { renderDlSummary(); if (dlChanged) loadDownloadsThrottled(); }
   if (ST.open && ST.cur === 'account' && S.settings && (S.settings.has_cookie !== s.has_cookie || S.settings.logged_in !== s.logged_in)) {
     S.settings.has_cookie = s.has_cookie; S.settings.logged_in = s.logged_in;
     if (!ST.pane.contains(document.activeElement)) showSection('account');
@@ -3212,8 +3411,15 @@ window.addEventListener('popstate', syncFromUrl);
 
 if (history.state && history.state.bmModal) history.replaceState(null, '', location.href);
 setConnected(true);
-loadStatus();
-loadLabels();
-loadItems();
+// Fetch status, labels and the first page in parallel, then apply status & labels right before the initial grid renders
+// so the banner, filter counts and card labels land in one paint without shifting the page.
+const bootMeta = Promise.all([
+  api('/api/status', { quiet: true }).catch(() => null),
+  api('/api/labels', { quiet: true }).catch(() => null),
+]).then(([st, lb]) => {
+  if (st) onStatus(st);
+  if (lb) setLabels(lb.labels, lb.palette);
+});
+loadItems({ beforeRender: () => bootMeta });
 connectEvents();
 if (URLQ.get('id')) openItem(URLQ.get('id'), { fromUrl: true });
