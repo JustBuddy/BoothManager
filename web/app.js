@@ -148,24 +148,39 @@ const validAccent = (c) => (typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c)
 
 /* ---------- English title cleanup (cosmetic) ---------- */
 const NOISE = [
-  'Original 3D Model', 'Original 3D costume', 'Original 3D :', 'Original 3D', 'Original model',
-  '[Release sale]', 'Release commemorative sale', '[Free distribution]', '[PhysBones compatible]',
-  '(PB compatible)', '[PB compatible]', '【PB】', '[VRC assumption]', '[VRChat assumed]', '[VRChat]',
-  '[Modular Avatar Compatible]', '[Free for 48 hours only]', '[Free sales event]',
-  '[🎉On sale for a limited time🎉]', '✦ On Sale ✦', '✦On sale✦', '✨ Launch Sale ✨', '✨ On sale ✨',
-  '🎁 OPEN SALE 🎁', '⭐Sale⭐', '💝~On sale💝', '💙 Coming soon to release 🖤', '【SALE】', '[SALE]',
-  '【Sale】', '【Free】', ' - [Quest・Face Tracking Compatible]',
+  'Original 3D Model', 'Original 3D Avatar', 'Original 3D Costume', 'Original 3D :', 'Original 3D', 'Original Model',
+  'Release commemorative sale', 'VRC Assumed Model',
+  '✦ On Sale ✦', '✦On sale✦', '✨ Launch Sale ✨', '✨ On sale ✨',
+  '🎁 OPEN SALE 🎁', '⭐Sale⭐', '💝~On sale💝', '💙 Coming soon to release 🖤',
 ];
-const NOISE_RE = new RegExp(
-  NOISE.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|') +
-  '|[【\\[]\\s*(?:\\w+\\s){0,3}sale\\s*[】\\]]', 'gi');
+const NOISE_PATTERNS = [
+  ...NOISE.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+  // Bracketed, parenthesized, or symbol-wrapped avatar-count / multi-avatar tags
+  '(?:(?:✨|👑|❖|🖤)\\s*)?(?:[【\\[(\'"「『]|✨|👑|❖|🖤)\\s*(?:[^\\s\\w【\\[\\]()]{1,3}\\s*)?(?:(?:compatible\\s+with|supports?)\\s+(?:\\d+\\s*(?:avatars?|models?)?|multiple\\s+avatars?)|multi-?avatar\\s+compatible|\\d+\\s*avatars?(?:\\s*,?\\s*\\+?head)?\\s*(?:compatible|outfit|clothing|set|hair(?:style)?)?|all\\s+avatars?)(?:\\s+(?:outfit|clothing|set|hair(?:style)?))?\\s*!?\\s*(?:[】\\])\'"」』]|✨|👑|❖|🖤)(?:\\s*(?:✨|👑|❖|🖤))?',
+  // Inline avatar-count / multi-avatar compatibility phrases
+  '(?:[/|]\\s*)?(?:(?:compatible\\s+with|supports?)\\s+(?:\\d+\\s*(?:avatars?|models?)|multiple\\s+avatars?)|multi-?avatar\\s+compatible|\\d+\\s*avatars?\\s+compatible)\\b!?',
+  // Bracketed or parenthesized sale, discount, free, sold-out, and limited-time tags
+  '(?:(?:✨|👑|❖|🖤)\\s*)?[【\\[(]\\s*(?:[^\\s\\w【\\[\\]()]{0,4}\\s*)?(?:(?:\\w+\\s+){0,3}sale[!！]*|\\d{1,2}\\s*%\\s*off|free(?:\\s*(?:distribution|set|gift|sales?\\s+event|for\\s+\\d+\\s+\\w+(?:\\s+only)?|[,/\\s]\\s*free|/\\s*cc0))?|sold\\s+out|limited\\s+\\d+\\s+\\w+)\\s*(?:[^\\s\\w【\\[\\]()]{0,4}\\s*)?[】\\])](?:\\s*(?:✨|👑|❖|🖤))?',
+  // Bracketed or parenthesized VRChat / VRC / MA / PB / Quest / 3D boilerplate tags
+  '(?:(?:✨|👑|❖|🖤)\\s*)?[【\\[(]\\s*(?:(?:for\\s+|assumed\\s+for\\s+|designed\\s+for\\s+)?(?:vrchat|vrc)(?:\\s*[/・&]\\s*(?:ma|vrm|quest|pb|physbones?|unity|warudo|resonite))?(?:\\s+(?:assumed|assumption|compatible|designed|outfit|clothing|hair|gimmick|world|model)(?:\\s+model)?)?|(?:ma|modular\\s+avatar|pb|physbones?|pc\\s*[/&・]\\s*quest|quest\\s*[/&・]\\s*face\\s*tracking)\\s*(?:compatible|supported)?|pb|3d\\s+(?:model|outfit|costume|hairstyle|world|environment/world)(?:\\s+(?:for\\s+vrchat|model))?|clothing\\s+model\\s+for\\s+vrchat|vrchat\\s+compatible\\s+world|unity\\s*/\\s*vrchat|avatar\\s+gimmick|default)\\s*[】\\])](?:\\s*(?:✨|👑|❖|🖤))?',
+  // Inline "For VRChat" / "For VRC" and "*Updated YYYY/MM/DD*" stamps
+  '(?:^|\\s[-/|·]?\\s*)for\\s+(?:vrchat|vrc)(?:\\s*,?\\s*(?:mobile|resonite)\\s+compatible)?\\b',
+  '\\*Updated\\s+[\\d/.-]+\\*',
+  // Promotional hashtags (requires at least one letter so #1 / #12 stay intact)
+  '#(?:[A-Za-z_\\u3040-\\u30ff\\u4e00-\\u9fff][A-Za-z0-9_\\-\\u3040-\\u30ff\\u4e00-\\u9fff]+|\\d+[A-Za-z][A-Za-z0-9_\\-]*)',
+];
+const NOISE_RE = new RegExp(NOISE_PATTERNS.join('|'), 'giu');
 const cleanCache = new Map();
 function cleanTitle(s) {
-  if (!s) return s;
+  if (!s || !prefs?.cleanTitles) return s;
   let c = cleanCache.get(s);
   if (c !== undefined) return c;
-  c = s.replace(NOISE_RE, ' ').replace(/\[\s*\]|\(\s*\)|【\s*】/g, ' ')
-    .replace(/\s+/g, ' ').replace(/^[\s\-/:|・~]+|[\s\-/:|・~]+$/g, '');
+  c = s.replace(NOISE_RE, ' ')
+    .replace(/\[\s*\]|\(\s*\)|【\s*】|「\s*」|『\s*』|❖\s*❖|👑\s*👑|🖤\s*🖤/gu, ' ')
+    .replace(/\[\s*\]|\(\s*\)|【\s*】/g, ' ')
+    .replace(/\[\s+/g, '[').replace(/\s+\]/g, ']')
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:[\s/:|・~❖]|-(?=\s))+|(?:(?<=\s)-|[\s/:|・~❖])+$/gu, '').trim();
   if (c.length < 2) c = s;
   if (cleanCache.size > 5000) cleanCache.clear();
   cleanCache.set(s, c);
@@ -174,20 +189,28 @@ function cleanTitle(s) {
 
 /* ============================================================ state */
 const PREF_KEY = 'bm.prefs.v1';
+const GRID_GAPS = { compact: '16px', normal: '28px', spacious: '38px' };
 const DEFAULT_PREFS = {
-  type: 'all', status: 'all', adult: 'show', sort: 'library', order: 'desc',
-  size: 220, english: false, tab: 'files', descEn: false, labels: [], labelMode: 'any',
+  type: 'all', status: 'all', adult: 'show', adultBlur: true, sort: 'library', order: 'desc',
+  size: 220, gridGap: 'normal', english: false, cleanTitles: true, tab: 'files', descEn: false,
+  labels: [], labelMode: 'any',
+  cardTint: true, cardGlow: true, animGifs: true, cardLabels: true, cardStats: true, reduceMotion: false,
 };
 function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
     if (p && typeof p === 'object') {
       const merged = { ...DEFAULT_PREFS, ...p };
+      // Migrate legacy adult='blur' filter value into the independent adultBlur toggle.
+      if (merged.adult === 'blur') { merged.adult = 'show'; merged.adultBlur = true; }
+      if (!['show', 'hide', 'only'].includes(merged.adult)) merged.adult = DEFAULT_PREFS.adult;
+      if (!(merged.gridGap in GRID_GAPS)) merged.gridGap = DEFAULT_PREFS.gridGap;
       const sz = Number(merged.size);
       merged.size = Number.isFinite(sz) ? Math.max(160, Math.min(400, Math.round(sz / 10) * 10)) : DEFAULT_PREFS.size;
       merged.labels = Array.isArray(merged.labels) ? merged.labels.filter((x) => x === 'none' || Number.isInteger(x)) : [];
-      merged.english = !!merged.english;
-      merged.descEn = !!merged.descEn;
+      for (const k of ['adultBlur', 'english', 'cleanTitles', 'descEn', 'cardTint', 'cardGlow', 'animGifs', 'cardLabels', 'cardStats', 'reduceMotion']) {
+        merged[k] = !!merged[k];
+      }
       return merged;
     }
   } catch { /* ignore */ }
@@ -269,7 +292,11 @@ function getFocusables(root) {
   return [...root.querySelectorAll(FOCUSABLE_SEL)].filter((el) => !el.hidden && !el.closest('[hidden], [inert]') && el.offsetParent !== null);
 }
 function pushLayer(l) {
-  l.prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const a = document.activeElement;
+  // Only restore focus on close if the opener had keyboard focus (or text-input focus),
+  // so dismissing a mouse-opened modal with Esc doesn't leave a stuck :focus-visible highlight.
+  const restore = a instanceof HTMLElement && (a.matches?.(':focus-visible') || a.classList.contains('sel') || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  l.prevFocus = restore ? a : null;
   layers.push(l);
   lockUpdate();
 }
@@ -279,7 +306,8 @@ function removeLayer(l) {
   lockUpdate();
   const prev = l.prevFocus;
   l.prevFocus = null;
-  if (!layers.length && prev?.isConnected && !prev.closest('[hidden], [inert]')) {
+  const top = layers[layers.length - 1];
+  if (prev?.isConnected && !prev.closest('[hidden], [inert]') && (!top || top.root?.contains(prev))) {
     requestAnimationFrame(() => prev.focus({ preventScroll: true }));
   }
 }
@@ -599,8 +627,19 @@ const el = {
   filtSlot: $('#filtSlot'), filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
   filters: $('#filters'), empty: $('#empty'), grid: $('#grid'),
 };
-el.grid.style.setProperty('--card-size', prefs.size + 'px');
-document.body.classList.toggle('adult-blur', prefs.adult === 'blur');
+function applyUiPrefs() {
+  el.grid.style.setProperty('--card-size', prefs.size + 'px');
+  el.grid.style.setProperty('--grid-gap', GRID_GAPS[prefs.gridGap] || GRID_GAPS.normal);
+  const b = document.body.classList;
+  b.toggle('adult-blur', !!prefs.adultBlur);
+  b.toggle('no-card-tint', !prefs.cardTint);
+  b.toggle('no-card-glow', !prefs.cardGlow);
+  b.toggle('no-card-labels', !prefs.cardLabels);
+  b.toggle('no-card-stats', !prefs.cardStats);
+  b.toggle('reduce-motion', !!prefs.reduceMotion);
+  if (!prefs.animGifs) for (const c of el.grid.children) stopGif(c);
+}
+applyUiPrefs();
 new ResizeObserver(() => document.documentElement.style.setProperty('--head-h', el.top.offsetHeight + 'px')).observe(el.top);
 
 el.searchIc.append(icon('search'));
@@ -1680,17 +1719,10 @@ function segmented(label, opts, key, onChange) {
   wrap.btns = btns;
   return wrap;
 }
-const apiAdult = (a) => (a === 'blur' ? 'show' : a);
 const segType = segmented('Type', [['all', 'All'], ['avatar', 'Avatars'], ['asset', 'Assets']], 'type', () => loadItems());
 const segStatus = segmented('Status', [['all', 'All'], ['downloaded', 'Downloaded'], ['not_downloaded', 'Not downloaded'],
   ['updates', 'Updates'], ['favorites', 'Favorites'], ['delisted', 'Delisted'], ['custom', 'Custom'], ['hidden', 'Hidden']], 'status', () => loadItems());
-let prevAdult = prefs.adult;
-const segAdult = segmented('Adult content', [['show', 'Show'], ['blur', 'Blur'], ['hide', 'Hide'], ['only', 'Only']], 'adult', (v) => {
-  const reload = apiAdult(prevAdult) !== apiAdult(v);
-  prevAdult = v;
-  if (reload) loadItems({ beforeRender: () => document.body.classList.toggle('adult-blur', v === 'blur') });
-  else document.body.classList.toggle('adult-blur', v === 'blur');
-});
+const segAdult = segmented('Adult content', [['show', 'Show'], ['hide', 'Hide'], ['only', 'Only']], 'adult', () => loadItems());
 const SORTS = [['library', 'Purchase order'], ['added', 'Date added'], ['name', 'Name'], ['published', 'Published'],
   ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop'], ['label', 'Label']];
 const selSort = h('select', { class: 'sel', 'aria-label': 'Sort by', onchange: () => { prefs.sort = selSort.value; savePrefs(); loadItems(); } },
@@ -1733,17 +1765,20 @@ const sizeRange = h('input', { type: 'range', min: 160, max: 400, step: 10, valu
   },
   onchange: () => savePrefs() });
 applySize(prefs.size, false);
-const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => {
-  prefs.english = !prefs.english; savePrefs(); tglEn.setAttribute('aria-checked', String(prefs.english));
+function setEnglish(v) {
+  prefs.english = !!v;
+  savePrefs();
+  tglEn.setAttribute('aria-checked', String(prefs.english));
   refreshNames();
-} }, h('span', { class: 'knob' }), h('span', { class: 'sw-l', text: 'English titles' }));
+}
+const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => setEnglish(!prefs.english) },
+  h('span', { class: 'knob' }), h('span', { class: 'sw-l', text: 'English titles' }));
 const countEl = h('div', { class: 'count', 'aria-live': 'polite' });
 function resetFilters(clearSearch = false) {
   Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] });
   savePrefs(); renderLabelFilter();
   for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
   for (const b of [segType.btns.all, segStatus.btns.all, segAdult.btns.show]) { b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); }
-  prevAdult = 'show'; document.body.classList.remove('adult-blur');
   if (clearSearch) setQuery('');
   else loadItems();
 }
@@ -1862,13 +1897,14 @@ function makeCell(it, idx) {
   return li;
 }
 function ensureGlow(cell) {
-  if (cell._glow) return;
+  if (!prefs.cardGlow || cell._glow) return;
   cell._glow = true;
   const it = S.items[+cell.dataset.idx];
   const src = it && imgSrc(it.thumb_url);
   if (src) cell.prepend(h('img', { class: 'glow', src, alt: '', draggable: 'false', 'aria-hidden': 'true' }));
 }
 function startGif(cell) {
+  if (!prefs.animGifs) return;
   const it = S.items[+cell.dataset.idx];
   const anim = it && imgSrc(it.thumb_anim_url);
   if (!anim || anim === imgSrc(it.thumb_url)) return;
@@ -2120,7 +2156,7 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   if (S.q) p.set('q', S.q);
   if (prefs.type !== 'all') p.set('type', prefs.type);
   if (prefs.status !== 'all') p.set('status', prefs.status);
-  p.set('adult', apiAdult(prefs.adult));
+  p.set('adult', prefs.adult);
   p.set('sort', prefs.sort);
   p.set('order', prefs.order);
   if (prefs.labels?.length) {
@@ -2451,6 +2487,7 @@ el.grid.addEventListener('mousemove', () => {
   if (selIdx >= 0) {
     const prev = cells[selIdx];
     if (prev?.classList.contains('sel')) { prev.classList.remove('sel'); syncGif(prev); }
+    if (prev && document.activeElement === prev) prev.blur();
   }
 });
 function selectCell(i, scroll = true, mark = true) {
@@ -2461,7 +2498,7 @@ function selectCell(i, scroll = true, mark = true) {
   selIdx = i;
   const c = cells[i];
   c.tabIndex = 0;
-  if (!mark) { c.classList.remove('sel'); syncGif(c); c.focus({ preventScroll: true }); return; }
+  if (!mark) { c.classList.remove('sel'); syncGif(c); return; }
   c.classList.add('sel');
   ensureGlow(c);
   startGif(c);
@@ -3576,8 +3613,8 @@ function onPanelDownload(e) {
 /* ============================================================ settings */
 const ST = { cur: 'account' };
 const SECTIONS = [
-  ['account', 'Account'], ['downloads', 'Downloads'], ['sync', 'Sync'], ['import', 'Import'], ['translation', 'Translation'],
-  ['labels', 'Labels'], ['adult', 'Adult filter'], ['library', 'Library stats'], ['paths', 'Paths'], ['about', 'About'],
+  ['account', 'Account'], ['interface', 'Interface'], ['downloads', 'Downloads'], ['sync', 'Sync'], ['import', 'Import'],
+  ['translation', 'Translation'], ['labels', 'Labels'], ['adult', 'Adult filter'], ['library', 'Library stats'], ['paths', 'Paths'], ['about', 'About'],
 ];
 function buildSettings() {
   if (ST.ov) return;
@@ -3942,6 +3979,66 @@ function secTranslation() {
   return root;
 }
 
+function secInterface() {
+  const uiToggle = (label, desc, key, extra) => field(label, desc, switchEl(prefs[key], (v) => {
+    prefs[key] = v; savePrefs(); applyUiPrefs(); extra?.(v); flashSaved();
+  }, label));
+
+  const gapSeg = h('div', { class: 'seg', role: 'group', 'aria-label': 'Grid spacing' });
+  const drawGap = () => fill(gapSeg, ...[['compact', 'Compact'], ['normal', 'Normal'], ['spacious', 'Spacious']].map(([v, l]) =>
+    h('button', { type: 'button', class: 'seg-b' + (prefs.gridGap === v ? ' on' : ''), 'aria-pressed': String(prefs.gridGap === v), onclick: () => {
+      if (prefs.gridGap === v) return;
+      prefs.gridGap = v; savePrefs(); applyUiPrefs(); drawGap(); flashSaved();
+    } }, h('span', { text: l }))));
+  drawGap();
+
+  const szOut = h('span', { class: 'range-out tnum', text: prefs.size + 'px' });
+  const szIn = h('input', { type: 'range', min: 160, max: 400, step: 10, value: prefs.size, 'aria-label': 'Card size',
+    oninput: () => { szOut.textContent = szIn.value + 'px'; applySize(+szIn.value, false); },
+    onchange: () => { applySize(+szIn.value, true); flashSaved(); } });
+
+  return h('div', {},
+    secTitle('Interface', 'Visual and display preferences for this browser. Changes apply immediately.'),
+    h('div', { class: 'lbl sec', text: 'Layout & cards' }),
+    field('Grid spacing', 'Space between cards in the library grid.', gapSeg),
+    field('Card size', 'Default width of each card (also adjustable in the filter bar).',
+      h('div', { class: 'row range-row' }, szIn, szOut)),
+    uiToggle('Card accent tint', 'Tint the bottom of each card with a subtle hue from its thumbnail.', 'cardTint'),
+    uiToggle('Card hover glow', 'Soft ambient color glow behind cards when hovered or selected.', 'cardGlow'),
+    uiToggle('Animate GIF thumbnails', 'Play animated thumbnails when hovering or selecting cards.', 'animGifs'),
+    uiToggle('Show label pills on cards', 'Overlay assigned label pills at the bottom of card thumbnails.', 'cardLabels'),
+    uiToggle('Show file info on cards', 'Display file count and total size beneath each card.', 'cardStats'),
+    h('div', { class: 'lbl sec', text: 'Text & language' }),
+    field('English titles', 'Show translated English item and shop names when available.', switchEl(prefs.english, (v) => {
+      setEnglish(v); flashSaved();
+    }, 'English titles')),
+    uiToggle('Clean up translated titles', 'Strip storefront noise like [SALE] or [PhysBones compatible] from English titles.', 'cleanTitles', () => {
+      refreshNames();
+      if (DP.open) renderDownloads();
+    }),
+    uiToggle('Translated descriptions by default', 'Open item descriptions in their translated version when available.', 'descEn', () => {
+      if (S.detail && !M.pDesc.hidden) renderDesc();
+    }),
+    h('div', { class: 'lbl sec', text: 'Motion' }),
+    uiToggle('Reduce motion', 'Disable UI animations and transitions inside BoothManager.', 'reduceMotion'),
+    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn sm ghost', text: 'Reset interface defaults', onclick: () => {
+      Object.assign(prefs, {
+        size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap, english: DEFAULT_PREFS.english,
+        cleanTitles: DEFAULT_PREFS.cleanTitles, descEn: DEFAULT_PREFS.descEn,
+        cardTint: DEFAULT_PREFS.cardTint, cardGlow: DEFAULT_PREFS.cardGlow, animGifs: DEFAULT_PREFS.animGifs,
+        cardLabels: DEFAULT_PREFS.cardLabels, cardStats: DEFAULT_PREFS.cardStats, reduceMotion: DEFAULT_PREFS.reduceMotion,
+      });
+      savePrefs();
+      applySize(prefs.size, false);
+      tglEn.setAttribute('aria-checked', String(prefs.english));
+      applyUiPrefs();
+      refreshNames();
+      if (S.detail && !M.pDesc.hidden) renderDesc();
+      flashSaved();
+      showSection('interface', { keepScroll: true });
+    } })));
+}
+
 let adultRevealed = false;
 function secAdult() {
   const s = S.settings || {};
@@ -3954,7 +4051,12 @@ function secAdult() {
     editor,
     h('button', { type: 'button', class: 'spoiler-cover', onclick: () => { adultRevealed = true; editor.inert = false; box.classList.add('shown'); box.querySelector('.chip-in')?.focus(); } },
       icon('eye'), h('span', { text: `${plural(n, 'keyword', 'keywords')} hidden. Click to show.` })));
-  return h('div', {}, secTitle('Adult filter keywords', 'Items matching these keywords are flagged as adult (18+). The adult filter in the main bar can then show, blur, hide or isolate them.'),
+  return h('div', {},
+    secTitle('Adult filter', 'Control how 18+ items are detected and displayed.'),
+    field('Blur adult thumbnails', 'Blur thumbnails and gallery images of 18+ items until hovered or focused. Independent of the Adult filter in the toolbar.',
+      switchEl(prefs.adultBlur, (v) => { prefs.adultBlur = v; savePrefs(); applyUiPrefs(); flashSaved(); }, 'Blur adult thumbnails')),
+    h('div', { class: 'lbl sec', text: 'Detection keywords' }),
+    h('p', { class: 'muted small', style: 'margin:0 0 10px', text: 'Items matching these keywords are flagged as adult (18+). The Adult filter in the toolbar can then show, hide, or isolate them.' }),
     box,
     h('p', { class: 'muted small', text: 'Changes apply right away.' }));
 }
@@ -4256,7 +4358,7 @@ function openColorPicker(anchor, l) {
     h('label', { class: 'lp-row custom' }, custom, h('span', { text: 'Custom color' })));
   openFloat(anchor, panel);
 }
-const SECTION_FN = { labels: secLabels, account: secAccount, downloads: secDownloads, sync: secSync, import: secImport, translation: secTranslation, adult: secAdult, library: secLibrary, paths: secPaths, about: secAbout };
+const SECTION_FN = { interface: secInterface, labels: secLabels, account: secAccount, downloads: secDownloads, sync: secSync, import: secImport, translation: secTranslation, adult: secAdult, library: secLibrary, paths: secPaths, about: secAbout };
 
 /* ============================================================ live events + boot */
 async function loadStatus() {
