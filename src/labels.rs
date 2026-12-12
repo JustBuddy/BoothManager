@@ -32,7 +32,7 @@ pub struct Label {
 pub fn list(conn: &Connection) -> Result<Vec<Label>> {
     let mut st = conn.prepare(
         "SELECT l.id, l.name, l.color, l.position,
-                (SELECT COUNT(*) FROM item_labels il JOIN items i ON i.id=il.item_id WHERE il.label_id=l.id)
+                (SELECT COUNT(*) FROM item_labels il JOIN items i ON i.id=il.item_id WHERE il.label_id=l.id AND i.hidden=0)
          FROM labels l ORDER BY l.position, l.id",
     )?;
     let v = st

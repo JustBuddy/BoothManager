@@ -48,6 +48,7 @@ pub struct Summary {
     pub dl_state: &'static str,
     pub has_update: bool,
     pub favorite: bool,
+    pub hidden: bool,
     pub delisted: bool,
     pub related_count: i64,
     /// The user's labels on the item (ids), in label order.
@@ -89,7 +90,8 @@ SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
        i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
        (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
-          FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id)
+          FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
+       i.hidden
 FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -100,8 +102,8 @@ LEFT JOIN (SELECT item_id,
               SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
               SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
            FROM downloadables GROUP BY item_id) d ON d.item_id = i.id
-LEFT JOIN (SELECT src, COUNT(*) n FROM relations GROUP BY src) rs ON rs.src = i.id
-LEFT JOIN (SELECT dst, COUNT(*) n FROM relations GROUP BY dst) rd ON rd.dst = i.id
+LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE j.hidden = 0 GROUP BY r.src) rs ON rs.src = i.id
+LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE j.hidden = 0 GROUP BY r.dst) rd ON rd.dst = i.id
 ";
 
 fn is_gif_path(s: &str) -> bool {
@@ -168,6 +170,7 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             added_at: r.get(17)?,
             library_order: r.get(18)?,
             favorite: r.get(19)?,
+            hidden: r.get(35)?,
             delisted: r.get(20)?,
             size_bytes: r.get(21)?,
             file_count: total + (lf_n - done).max(0),
@@ -236,7 +239,8 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
                     COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
                     i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
                     (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
-                       FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id)
+                       FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
+                    i.hidden
              FROM items i
              LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
              LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -247,8 +251,8 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
                            SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
                            SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
                         FROM downloadables WHERE item_id IN ({ph}) GROUP BY item_id) d ON d.item_id = i.id
-             LEFT JOIN (SELECT src, COUNT(*) n FROM relations WHERE src IN ({ph}) GROUP BY src) rs ON rs.src = i.id
-             LEFT JOIN (SELECT dst, COUNT(*) n FROM relations WHERE dst IN ({ph}) GROUP BY dst) rd ON rd.dst = i.id
+             LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE r.src IN ({ph}) AND j.hidden = 0 GROUP BY r.src) rs ON rs.src = i.id
+             LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE r.dst IN ({ph}) AND j.hidden = 0 GROUP BY r.dst) rd ON rd.dst = i.id
              WHERE i.id IN ({ph})"
         );
         let mut st = conn.prepare(&sql)?;
@@ -348,14 +352,21 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         "asset" => items.retain(|i| !i.is_avatar),
         _ => {}
     }
-    match get("status") {
-        "downloaded" => items.retain(|i| i.dl_state == "complete"),
-        "not_downloaded" => items.retain(|i| matches!(i.dl_state, "none" | "partial")),
-        "updates" => items.retain(|i| i.has_update),
-        "favorites" => items.retain(|i| i.favorite),
-        "delisted" => items.retain(|i| i.delisted),
-        "custom" => items.retain(|i| i.source == "custom"),
-        _ => {}
+    let status = get("status");
+    // Hidden items only appear when Status is explicitly switched to "hidden".
+    if status == "hidden" {
+        items.retain(|i| i.hidden);
+    } else {
+        items.retain(|i| !i.hidden);
+        match status {
+            "downloaded" => items.retain(|i| i.dl_state == "complete"),
+            "not_downloaded" => items.retain(|i| matches!(i.dl_state, "none" | "partial")),
+            "updates" => items.retain(|i| i.has_update),
+            "favorites" => items.retain(|i| i.favorite),
+            "delisted" => items.retain(|i| i.delisted),
+            "custom" => items.retain(|i| i.source == "custom"),
+            _ => {}
+        }
     }
     match get("adult") {
         "hide" => items.retain(|i| !i.is_adult),
@@ -410,6 +421,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                 "asset" => !i.is_avatar,
                 "adult" | "nsfw" => i.is_adult,
                 "fav" | "favorite" => i.favorite,
+                "hidden" => i.hidden,
                 "update" | "updates" => i.has_update,
                 "delisted" => i.delisted,
                 "missing" => matches!(i.dl_state, "none" | "partial"),
@@ -578,11 +590,11 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
         let v = st.query_map([id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
         Ok(v)
     };
-    let avatar_ids = col("SELECT dst FROM relations WHERE src=?")?;
-    let asset_ids = col("SELECT src FROM relations WHERE dst=?")?;
+    let avatar_ids = col("SELECT r.dst FROM relations r JOIN items j ON j.id = r.dst WHERE r.src=? AND j.hidden=0")?;
+    let asset_ids = col("SELECT r.src FROM relations r JOIN items j ON j.id = r.src WHERE r.dst=? AND j.hidden=0")?;
     let shop_ids: Vec<String> = match &s.shop_name {
         Some(shop) => {
-            let mut st = db.prepare("SELECT id FROM items WHERE shop_name=? AND id<>? ORDER BY COALESCE(library_order, 1e9) LIMIT 24")?;
+            let mut st = db.prepare("SELECT id FROM items WHERE shop_name=? AND id<>? AND hidden=0 ORDER BY COALESCE(library_order, 1e9) LIMIT 24")?;
             let v = st.query_map(params![shop, id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
             v
         }
@@ -686,7 +698,7 @@ pub fn facets(app: &AppRef) -> Result<Value> {
     let db = app.db();
     let mut shops: HashMap<String, i64> = HashMap::new();
     let mut tags: HashMap<String, i64> = HashMap::new();
-    let mut st = db.prepare("SELECT shop_name, tags FROM items")?;
+    let mut st = db.prepare("SELECT shop_name, tags FROM items WHERE hidden=0")?;
     for row in st.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
         let (shop, t) = row?;
         if let Some(s) = shop {
@@ -715,5 +727,57 @@ mod tests {
         assert_eq!(t[2], Term { neg: false, key: None, value: "hoodie".into() });
         assert_eq!(t[3], Term { neg: false, key: Some("tag".into()), value: "衣装".into() });
         assert_eq!(t[4], Term { neg: false, key: None, value: "http://x".into() });
+    }
+
+    #[test]
+    fn hidden_items_only_in_hidden_status_and_excluded_from_relations() {
+        let dir = std::env::temp_dir().join(format!("bm-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::config::Paths::new(dir.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        conn.execute(
+            "INSERT INTO items(id, name, shop_name, is_avatar, favorite, hidden, added_at) VALUES('av1', 'Av', 'ShopA', 1, 1, 0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items(id, name, shop_name, is_avatar, favorite, hidden, added_at) VALUES('as1', 'Visible Hat', 'ShopA', 0, 1, 0, 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items(id, name, shop_name, is_avatar, favorite, hidden, added_at) VALUES('as2', 'Hidden Hat', 'ShopA', 0, 1, 1, 3)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO relations(src, dst, kind) VALUES('as1', 'av1', 'manual')", []).unwrap();
+        conn.execute("INSERT INTO relations(src, dst, kind) VALUES('as2', 'av1', 'manual')", []).unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+
+        // Normal status & favorites must exclude hidden items.
+        for status in ["all", "favorites"] {
+            let mut p = HashMap::new();
+            p.insert("status".into(), status.into());
+            let ids: Vec<String> = filter_items(&app, &p).unwrap().into_iter().map(|i| i.id).collect();
+            assert!(!ids.contains(&"as2".to_string()), "hidden leaked into status={status}");
+            assert!(ids.contains(&"av1".to_string()));
+            assert!(ids.contains(&"as1".to_string()));
+        }
+        // Status=hidden shows ONLY hidden items.
+        let mut p = HashMap::new();
+        p.insert("status".into(), "hidden".into());
+        let hidden_ids: Vec<String> = filter_items(&app, &p).unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(hidden_ids, vec!["as2"]);
+
+        // Relations & more_by_shop & related_count exclude hidden items.
+        let d = detail(&app, "av1").unwrap();
+        assert_eq!(d["related_count"], 1);
+        let asset_ids: Vec<&str> = d["assets"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(asset_ids, vec!["as1"]);
+        let shop_ids: Vec<&str> = d["more_by_shop"].as_array().unwrap().iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(shop_ids, vec!["as1"]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

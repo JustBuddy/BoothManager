@@ -44,6 +44,7 @@ pub fn open(path: &Path) -> Result<Connection> {
             thumb_src TEXT,
             thumb_v INTEGER NOT NULL DEFAULT 0,
             favorite INTEGER NOT NULL DEFAULT 0,
+            hidden INTEGER NOT NULL DEFAULT 0,
             note TEXT NOT NULL DEFAULT '',
             aliases TEXT NOT NULL DEFAULT '[]',
             image_bytes INTEGER NOT NULL DEFAULT 0,
@@ -97,6 +98,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     )?;
     // Columns added after the first release.
     add_column(&conn, "items", "display_name", "TEXT")?;
+    add_column(&conn, "items", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_page", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_card", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(conn)

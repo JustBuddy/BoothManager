@@ -41,6 +41,7 @@ interface ItemSummary {
   dl_state: ItemDlState;
   has_update: boolean;       // a new downloadable appeared after the item was first downloaded
   favorite: boolean;
+  hidden: boolean;           // hidden items only appear under status=hidden and are omitted from relations
   delisted: boolean;         // item page no longer available on Booth
   related_count: number;
 }
@@ -98,7 +99,7 @@ interface ItemDetail extends ItemSummary {
     sync: { running: boolean, phase: string, message: string, done: number, total: number,
             last_finished: number | null, last_error: string | null },
     downloads: { active: number, queued: number, failed: number, speed_bps: number, paused: boolean },
-    counts: { items: number, updates: number, not_downloaded: number },
+    counts: { items: number, updates: number, not_downloaded: number, hidden: number },
     translate: TranslateStatus,
     update: UpdateStatus
   }
@@ -142,7 +143,7 @@ interface ItemDetail extends ItemSummary {
 ### Library
 - `GET /api/items?q=&type=&status=&adult=&labels=&label_mode=&sort=&order=` → `{ total: number, items: ItemSummary[] }` (whole result, no paging)
   - `type`: `all` (default), `avatar`, `asset`
-  - `status`: `all` (default), `downloaded` (complete), `not_downloaded` (none/partial), `updates`, `favorites`, `delisted`, `custom`
+  - `status`: `all` (default), `downloaded` (complete), `not_downloaded` (none/partial), `updates`, `favorites`, `delisted`, `custom`, `hidden` (hidden items only appear here)
   - `adult`: `show` (default), `hide`, `only`
   - `labels`: comma-separated label ids, plus `none` for items without labels. `label_mode=all` keeps items that have every
     listed label; otherwise (`any`, default) items with at least one of them, or no labels at all when `none` is listed.
@@ -154,7 +155,7 @@ interface ItemDetail extends ItemSummary {
     `label:<name>` (the label with exactly that name, else every label whose name contains it),
     `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual|labeled|unlabeled`. Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
 - `GET /api/items/:id` → `ItemDetail`
-- `POST /api/items/:id` body `{favorite?, note?, aliases?: string[], display_name?: string | null, dismiss_update?: true}` → `ItemDetail`.
+- `POST /api/items/:id` body `{favorite?, hidden?, note?, aliases?: string[], display_name?: string | null, dismiss_update?: true}` → `ItemDetail`.
   `display_name` renames the item (`null` or `""` goes back to the automatic name, max 200 characters). Changing it or `aliases`
   re-indexes the item for search and recomputes relations: an avatar's name and aliases are looked for in assets, and an asset's
   name and aliases count as part of its text. Other items' links can change, so an `item` event with `id: "*"` follows.

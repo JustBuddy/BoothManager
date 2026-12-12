@@ -242,6 +242,7 @@ async fn item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
 
 async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
     let mut relink = false;
+    let mut visibility_changed = false;
     {
         let db = app.db();
         if db.query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_none() {
@@ -259,6 +260,10 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
         }
         if let Some(f) = b.get("favorite").and_then(Value::as_bool) {
             db.execute("UPDATE items SET favorite=? WHERE id=?", params![f, id])?;
+        }
+        if let Some(h) = b.get("hidden").and_then(Value::as_bool) {
+            db.execute("UPDATE items SET hidden=? WHERE id=?", params![h, id])?;
+            visibility_changed = true;
         }
         if let Some(n) = b.get("note").and_then(Value::as_str) {
             db.execute("UPDATE items SET note=? WHERE id=?", params![n, id])?;
@@ -281,7 +286,9 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
             db.execute("UPDATE downloadables SET is_new=0 WHERE item_id=?", [&id])?;
         }
     }
-    if relink {
+    if visibility_changed {
+        labels_changed(&app, true);
+    } else if relink {
         // Links of other items may have changed too.
         app.emit("item", json!({ "id": "*" }));
     }

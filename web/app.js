@@ -57,6 +57,7 @@ const ICONS = {
   download: 'M12 3v12 M7 10l5 5 5-5 M5 21h14',
   settings: 'M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 4v6 M9 14v6',
   star: 'M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.2l-5.6 3 1.1-6.2L3 9.6l6.2-.9z',
+  heart: 'M12 20.4l-1.4-1.3C5.4 14.4 2 11.3 2 7.6 2 4.6 4.4 2.4 7.3 2.4c1.7 0 3.4.8 4.7 2.2 1.3-1.4 3-2.2 4.7-2.2 2.9 0 5.3 2.2 5.3 5.2 0 3.7-3.4 6.8-8.6 11.5z',
   x: 'M6 6l12 12 M18 6L6 18',
   chevL: 'M15 5l-7 7 7 7',
   chevR: 'M9 5l7 7-7 7',
@@ -72,6 +73,7 @@ const ICONS = {
   retry: 'M4 4v6h6 M4.5 15a8 8 0 1 0 2-8L4 10',
   arrow: 'M12 5v14 M6 13l6 6 6-6',
   eye: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z',
+  eyeOff: 'M3 3l18 18 M10.6 10.6a2 2 0 0 0 2.8 2.8 M9.9 5.1A10.4 10.4 0 0 1 12 5c6 0 10 7 10 7a17 17 0 0 1-3.3 4.3 M6.6 6.6A17 17 0 0 0 2 12s4 7 10 7a10.4 10.4 0 0 0 5.4-1.6',
   alert: 'M12 3l10 18H2z M12 10v5 M12 18h.01',
   plus: 'M12 5v14 M5 12h14',
   link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
@@ -1353,12 +1355,25 @@ async function bulkFavorite(items, fav) {
   }
   toast('success', fav ? `Added ${plural(todo.length, 'item', 'items')} to favorites.` : `Removed ${plural(todo.length, 'item', 'items')} from favorites.`);
 }
+async function bulkHidden(items, hidden) {
+  const todo = items.filter((it) => !!it.hidden !== hidden);
+  if (!todo.length) return;
+  for (let i = 0; i < todo.length; i += 8) {
+    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { hidden }, { quiet: true }).catch(() => {})));
+  }
+  for (const it of todo) SEL.delete(it.id);
+  renderSelBar();
+  loadItems({ silent: true });
+  toast('success', hidden ? `Hid ${plural(todo.length, 'item', 'items')}. Switch Status to Hidden to see them.` : `Unhid ${plural(todo.length, 'item', 'items')}.`);
+}
 function selMenu() {
   const items = pickedItems();
   return [
     { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, items) },
     items.some((it) => !it.favorite) && { label: 'Add to favorites', icon: 'star', run: () => bulkFavorite(items, true) },
     items.some((it) => it.favorite) && { label: 'Remove from favorites', icon: 'star', run: () => bulkFavorite(items, false) },
+    items.some((it) => !it.hidden) && { label: 'Hide', icon: 'eyeOff', run: () => bulkHidden(items, true) },
+    items.some((it) => it.hidden) && { label: 'Unhide', icon: 'eye', run: () => bulkHidden(items, false) },
     '-',
     SEL.size < S.items.length && { label: 'Select all', icon: 'check', run: pickAll },
     { label: 'Clear selection', icon: 'x', run: clearPicked },
@@ -1449,12 +1464,13 @@ function segmented(label, opts, key, onChange) {
 const apiAdult = (a) => (a === 'blur' ? 'show' : a);
 const segType = segmented('Type', [['all', 'All'], ['avatar', 'Avatars'], ['asset', 'Assets']], 'type', () => loadItems());
 const segStatus = segmented('Status', [['all', 'All'], ['downloaded', 'Downloaded'], ['not_downloaded', 'Not downloaded'],
-  ['updates', 'Updates'], ['favorites', 'Favorites'], ['delisted', 'Delisted'], ['custom', 'Custom']], 'status', () => loadItems());
+  ['updates', 'Updates'], ['favorites', 'Favorites'], ['delisted', 'Delisted'], ['custom', 'Custom'], ['hidden', 'Hidden']], 'status', () => loadItems());
 let prevAdult = prefs.adult;
 const segAdult = segmented('Adult content', [['show', 'Show'], ['blur', 'Blur'], ['hide', 'Hide'], ['only', 'Only']], 'adult', (v) => {
-  document.body.classList.toggle('adult-blur', v === 'blur');
-  if (apiAdult(prevAdult) !== apiAdult(v)) loadItems();
+  const reload = apiAdult(prevAdult) !== apiAdult(v);
   prevAdult = v;
+  if (reload) loadItems({ beforeRender: () => document.body.classList.toggle('adult-blur', v === 'blur') });
+  else document.body.classList.toggle('adult-blur', v === 'blur');
 });
 const SORTS = [['library', 'Purchase order'], ['added', 'Date added'], ['name', 'Name'], ['published', 'Published'],
   ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop'], ['label', 'Label']];
@@ -1472,15 +1488,32 @@ function syncOrder() {
 syncOrder();
 const savePrefsDebounced = debounce(savePrefs, 250);
 let sizeRaf = 0;
-const sizeOut = h('span', { class: 'muted small tnum', text: prefs.size + 'px' });
+function applySize(val, persist = true) {
+  prefs.size = val;
+  sizeRange.value = String(val);
+  sizeOut.textContent = val + 'px';
+  const isDef = val === DEFAULT_PREFS.size;
+  sizeOut.classList.toggle('dirty', !isDef);
+  sizeOut.title = isDef ? `Default card size (${DEFAULT_PREFS.size}px)` : `Reset card size to ${DEFAULT_PREFS.size}px`;
+  sizeOut.setAttribute('aria-label', sizeOut.title);
+  if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; el.grid.style.setProperty('--card-size', prefs.size + 'px'); });
+  if (persist) savePrefs();
+}
+const sizeOut = h('button', { type: 'button', class: 'size-reset muted small tnum', text: prefs.size + 'px',
+  onclick: () => applySize(DEFAULT_PREFS.size, true) });
 const sizeRange = h('input', { type: 'range', min: 160, max: 400, step: 10, value: prefs.size, 'aria-label': 'Card size',
   oninput: () => {
     prefs.size = +sizeRange.value;
     sizeOut.textContent = prefs.size + 'px';
+    const isDef = prefs.size === DEFAULT_PREFS.size;
+    sizeOut.classList.toggle('dirty', !isDef);
+    sizeOut.title = isDef ? `Default card size (${DEFAULT_PREFS.size}px)` : `Reset card size to ${DEFAULT_PREFS.size}px`;
+    sizeOut.setAttribute('aria-label', sizeOut.title);
     if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; el.grid.style.setProperty('--card-size', prefs.size + 'px'); });
     savePrefsDebounced();
   },
   onchange: () => savePrefs() });
+applySize(prefs.size, false);
 const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => {
   prefs.english = !prefs.english; savePrefs(); tglEn.setAttribute('aria-checked', String(prefs.english));
   refreshNames();
@@ -1525,6 +1558,7 @@ function updateFilterCounts() {
   const set = (b, n) => { b.querySelector('.cnt').textContent = n ? ` (${n.toLocaleString()})` : ''; };
   set(segStatus.btns.updates, c?.updates);
   set(segStatus.btns.not_downloaded, c?.not_downloaded);
+  set(segStatus.btns.hidden, c?.hidden);
   segStatus.btns.updates.classList.toggle('hot', !!c?.updates);
 }
 function updateCount() {
@@ -1534,21 +1568,20 @@ function updateCount() {
 /* ============================================================ grid */
 const cells = [];
 let renderToken = 0;
+function loadThumbImg(img) {
+  if (img.getAttribute('src')) return;
+  io.unobserve(img);
+  img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
+  img.addEventListener('error', () => { img.parentElement?.querySelector('.blur-veil')?.remove(); img.replaceWith(placeholder()); }, { once: true });
+  img.src = img.dataset.src;
+  if (img.complete && img.naturalWidth > 0) img.classList.add('loaded', 'instant');
+  const veilImg = img.parentElement?.querySelector('.th-blur');
+  if (veilImg && !veilImg.getAttribute('src')) veilImg.src = img.dataset.src;
+}
 const io = new IntersectionObserver((entries) => {
   for (const e of entries) {
     if (!e.isIntersecting) continue;
-    const img = e.target;
-    io.unobserve(img);
-    img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-    img.addEventListener('error', () => { img.parentElement?.querySelector('.blur-veil')?.remove(); img.replaceWith(placeholder()); }, { once: true });
-    img.src = img.dataset.src;
-    if (img.complete && img.naturalWidth > 0) img.classList.add('loaded', 'instant');
-    const veilImg = img.parentElement?.querySelector('.th-blur');
-    if (veilImg) {
-      veilImg.addEventListener('load', () => veilImg.classList.add('loaded'), { once: true });
-      veilImg.src = img.dataset.src;
-      if (veilImg.complete && veilImg.naturalWidth > 0) veilImg.classList.add('loaded', 'instant');
-    }
+    loadThumbImg(e.target);
   }
 }, { rootMargin: '600px 0px' });
 
@@ -1561,7 +1594,7 @@ function makeCell(it, idx) {
     thumb.append(img); io.observe(img);
     if (it.is_adult) {
       thumb.append(h('div', { class: 'blur-veil', 'aria-hidden': 'true' },
-        h('img', { class: 'th-blur', alt: '', decoding: 'async', draggable: 'false', dataset: { src } })));
+        h('img', { class: 'th-blur', alt: '', decoding: 'sync', draggable: 'false', dataset: { src } })));
     }
   } else thumb.append(placeholder());
   const tl = h('div', { class: 'bdgs tl' });
@@ -1655,11 +1688,7 @@ function replaceCell(idx) {
         newVeil.replaceWith(oldVeil);
       } else if (newVeil) {
         const vi = newVeil.querySelector('.th-blur');
-        if (vi) {
-          vi.addEventListener('load', () => vi.classList.add('loaded'), { once: true });
-          vi.src = oldImg.dataset.src;
-          if (vi.complete && vi.naturalWidth > 0) vi.classList.add('loaded', 'instant');
-        }
+        if (vi) vi.src = oldImg.dataset.src;
       }
     }
     const oldGlow = old.querySelector('.glow');
@@ -1700,38 +1729,136 @@ function refreshNames() {
   if (S.detail) renderHead();
 }
 
-function renderGrid() {
+function itemSummaryEq(a, b) {
+  if (!a || !b) return false;
+  const eq = (x, y) => (Array.isArray(x) || Array.isArray(y) ? JSON.stringify(x || []) === JSON.stringify(y || []) : x === y);
+  for (const k of SUMMARY_KEYS) if (!eq(a[k], b[k])) return false;
+  for (const k of OPTIONAL_KEYS) if (!eq(a[k], b[k])) return false;
+  return true;
+}
+
+function renderGrid(prevItems = null) {
   const token = ++renderToken;
   const grid = el.grid;
-  const keepH = grid.offsetHeight;
-  io.disconnect();
-  cells.length = 0; selIdx = -1;
-  if (keepH) grid.style.minHeight = keepH + 'px';
-  fill(grid);
   const items = S.items;
+  const nextIds = new Set(items.map((x) => x.id));
+
+  // Try in-place DOM reconciliation when updating an existing grid: surviving cards stay mounted
+  // (zero blink, zero re-decode, zero chunk-pop flash when toggling Hide/Show/Blur/Only or filters).
+  const reusable = new Map();
+  if (cells.length && prevItems && prevItems.length === cells.length) {
+    for (let k = 0; k < cells.length; k++) {
+      const old = cells[k];
+      const pit = prevItems[k];
+      if (!old || !pit) continue;
+      if (old.classList.contains('sel')) old.classList.remove('sel');
+      if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; }
+      if (old._anim) { old._anim.remove(); old._anim = null; }
+      if (nextIds.has(pit.id)) {
+        reusable.set(pit.id, { cell: old, item: pit });
+      } else {
+        const oldImg = old.querySelector('img.th');
+        if (oldImg) io.unobserve(oldImg);
+        old.remove();
+      }
+    }
+  }
+
+  selIdx = -1;
+  if (!reusable.size) {
+    const keepH = grid.offsetHeight;
+    io.disconnect();
+    cells.length = 0;
+    fill(grid);
+    let i = 0;
+    // Time-budgeted chunked mount for fresh/full renders (boot, unrelated search).
+    const step = () => {
+      if (token !== renderToken) return;
+      const t0 = performance.now();
+      const firstBatch = i === 0;
+      const budget = firstBatch ? 8 : 4;
+      const maxBatch = firstBatch ? 48 : 48;
+      const frag = document.createDocumentFragment();
+      let count = 0;
+      while (i < items.length && count < maxBatch) {
+        const c = makeCell(items[i], i);
+        const newImg = c.querySelector('img.th');
+        if (firstBatch && newImg) loadThumbImg(newImg);
+        cells.push(c); frag.append(c);
+        i++; count++;
+        if ((count & 3) === 0 && performance.now() - t0 >= budget) break;
+      }
+      if (firstBatch && i < items.length && keepH) grid.style.minHeight = keepH + 'px';
+      grid.append(frag);
+      if (i < items.length) requestAnimationFrame(step);
+      else grid.style.minHeight = '';
+    };
+    step();
+    return;
+  }
+
+  // Reconcile in place: keep surviving DOM nodes untouched, insert/refresh only what changed.
+  grid.style.minHeight = '';
+  cells.length = items.length;
   let i = 0;
-  // Time-budgeted chunked mount: stay under ~4 ms per frame so 144 Hz scrolling/sorting never drops frames.
   const step = () => {
     if (token !== renderToken) return;
     const t0 = performance.now();
-    const budget = i === 0 ? 4.5 : 3.8;
-    const maxBatch = i === 0 ? 32 : 48;
-    const frag = document.createDocumentFragment();
-    let count = 0;
-    while (i < items.length && count < maxBatch) {
-      const c = makeCell(items[i], i);
-      cells.push(c); frag.append(c);
-      i++; count++;
-      if ((count & 3) === 0 && performance.now() - t0 >= budget) break;
+    let created = 0;
+    const freshImgs = [];
+    while (i < items.length) {
+      const it = items[i];
+      const hit = reusable.get(it.id);
+      let cell;
+      if (hit && itemSummaryEq(hit.item, it)) {
+        cell = hit.cell;
+        cell.dataset.idx = String(i);
+        cell.classList.toggle('picked', SEL.has(it.id));
+        if (grid.children[i] !== cell) grid.insertBefore(cell, grid.children[i] || null);
+      } else {
+        cell = makeCell(it, i);
+        if (hit) {
+          const oldImg = hit.cell.querySelector('img.th.loaded');
+          const newImg = cell.querySelector('img.th');
+          if (oldImg && newImg && oldImg.dataset.src === newImg.dataset.src) {
+            io.unobserve(newImg);
+            oldImg.classList.add('instant');
+            newImg.replaceWith(oldImg);
+            const oldVeil = hit.cell.querySelector('.blur-veil');
+            const newVeil = cell.querySelector('.blur-veil');
+            if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === oldImg.dataset.src) {
+              newVeil.replaceWith(oldVeil);
+            } else if (newVeil) {
+              const vi = newVeil.querySelector('.th-blur');
+              if (vi) vi.src = oldImg.dataset.src;
+            }
+          }
+          hit.cell.remove();
+        }
+        grid.insertBefore(cell, grid.children[i] || null);
+        const newImg = cell.querySelector('img.th');
+        if (newImg && !newImg.getAttribute('src')) freshImgs.push(newImg);
+        created++;
+      }
+      cells[i] = cell;
+      i++;
+      // Only yield to the next frame if we created many brand-new cards.
+      if (created >= 36 && (created & 3) === 0 && performance.now() - t0 >= 8) break;
     }
-    grid.append(frag);
+    // Single batched read after all DOM inserts (no layout thrashing) so visible new cards load on frame 0.
+    if (freshImgs.length) {
+      const top = -300, bot = window.innerHeight + 500;
+      for (const img of freshImgs) {
+        const r = img.getBoundingClientRect();
+        if (r.bottom >= top && r.top <= bot) loadThumbImg(img);
+      }
+    }
     if (i < items.length) requestAnimationFrame(step);
-    else grid.style.minHeight = '';
   };
   step();
 }
 const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
-  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'delisted', 'related_count', 'display_name', 'labels'];
+  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'hidden', 'delisted', 'related_count', 'display_name', 'labels'];
 // Left out of the JSON when empty, so a missing key means "none".
 const OPTIONAL_KEYS = ['short_name', 'short_name_ja', 'thumb_anim_url'];
 function patchCard(d) {
@@ -1780,9 +1907,10 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   if (same) {
     items.forEach((x, i) => { if (JSON.stringify(x) !== JSON.stringify(S.items[i])) { S.items[i] = x; replaceCell(i); } });
   } else {
+    const prevItems = S.items;
     S.items = items;
     S.loaded = true;
-    renderGrid();
+    renderGrid(prevItems);
     // Selected items that left the list (filter, search) are no longer selected.
     if (SEL.size) {
       const ids = new Set(items.map((x) => x.id));
@@ -1923,6 +2051,7 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(id)}/open`).catch(() => {}) },
     '-',
     { label: it.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', run: () => toggleFavorite(it) },
+    { label: it.hidden ? 'Unhide' : 'Hide', icon: it.hidden ? 'eye' : 'eyeOff', run: () => toggleHidden(it) },
     { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, [it]) },
     it.has_update && { label: 'Dismiss update', icon: 'check', run: () => dismissUpdate(id) },
     '-',
@@ -2016,6 +2145,18 @@ async function toggleFavorite(it) {
     patchCard(r);
     if (S.detail && S.detail.id === r.id) { S.detail.favorite = r.favorite; renderHead(); }
     else if (S.detail) refreshOpen();
+  } catch { /* toasted */ }
+}
+async function toggleHidden(it) {
+  const next = !it.hidden;
+  try {
+    const r = await post('/api/items/' + ipath(it.id), { hidden: next });
+    it.hidden = r.hidden;
+    if (SEL.delete(it.id)) renderSelBar();
+    if (S.detail && S.detail.id === r.id) { S.detail.hidden = r.hidden; renderHead(); }
+    else if (S.detail) refreshOpen();
+    loadItems({ silent: true });
+    toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`);
   } catch { /* toasted */ }
 }
 async function dismissUpdate(id) {
@@ -2458,46 +2599,89 @@ function renderHead() {
   const otherLang = prefs.english ? d.name : (d.name_en ? cleanTitle(d.name_en) : null);
   const subs = [...new Set([fullName(d), otherLang])].filter((t) => t && t !== main);
   const shop = shopName(d);
-  const pills = [];
-  if (d.price) pills.push(h('span', { class: 'pill price', text: d.price }));
-  if (d.category) pills.push(h('span', { class: 'pill', text: d.category }));
+
+  // Inline quiet metadata on the byline (category, published date, wishes).
+  const byMeta = [];
+  if (d.category) byMeta.push(h('span', { class: 'by-item', text: d.category }));
   const pub = fmtDate(d.published_at);
-  if (pub) pills.push(h('span', { class: 'pill', title: 'Published', text: pub }));
-  if (d.wish_count != null) pills.push(h('span', { class: 'pill', text: plural(d.wish_count, 'wish', 'wishes') }));
-  const feats = [];
+  if (pub) byMeta.push(h('span', { class: 'by-item', title: 'Published', text: pub }));
+  if (d.wish_count != null) byMeta.push(h('span', { class: 'by-item by-wish tnum', title: plural(d.wish_count, 'wish', 'wishes') }, icon('heart'), h('span', { text: d.wish_count.toLocaleString() })));
+
+  // Clickable package ID with hover/click copy popover.
+  let idTipTimer = 0;
+  const idBtn = h('button', {
+    type: 'button', class: 'idtag mono', 'aria-label': `Copy ID ${d.id}`, dataset: { tip: 'Copy ID' },
+    onclick: async () => {
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(d.id);
+        else {
+          const t = h('textarea', { value: d.id, style: 'position:fixed;opacity:0' });
+          document.body.append(t); t.select(); document.execCommand('copy'); t.remove();
+        }
+        clearTimeout(idTipTimer);
+        idBtn.dataset.tip = 'Copied!';
+        idBtn.classList.add('copied');
+        idTipTimer = setTimeout(() => { idBtn.dataset.tip = 'Copy ID'; idBtn.classList.remove('copied'); }, 1500);
+      } catch {
+        toast('error', 'Could not copy ID.');
+      }
+    },
+  }, '#' + d.id);
+
+  // Unified highlights + links strip (price, hidden status, features, external links).
+  const chips = [];
+  if (d.hidden) chips.push(h('span', { class: 'hchip warn', text: 'Hidden' }));
+  if (d.price) chips.push(h('span', { class: 'hchip price', text: d.price }));
   const f = d.features || {};
-  if (f.face_tracking) feats.push(h('span', { class: 'feat', text: 'Face tracking' }));
-  if (f.quest) feats.push(h('span', { class: 'feat', text: 'Quest' }));
-  if (f.mochi) feats.push(h('span', { class: 'feat', text: 'MochiFitter' }));
-  if (d.vrc_avatar) feats.push(extLink(d.vrc_avatar, ['VRChat avatar', icon('external')], 'feat link'));
-  if (d.vrc_world) feats.push(extLink(d.vrc_world, ['VRChat world', icon('external')], 'feat link'));
-  if (d.url) feats.push(extLink(d.url, [d.source === 'custom' ? customStoreLabel(d.url) : 'Booth page', icon('external')], 'feat link'));
+  if (f.face_tracking) chips.push(h('span', { class: 'hchip feat', text: 'Face tracking' }));
+  if (f.quest) chips.push(h('span', { class: 'hchip feat', text: 'Quest' }));
+  if (f.mochi) chips.push(h('span', { class: 'hchip feat', text: 'MochiFitter' }));
+  const links = [];
+  if (d.url) links.push(extLink(d.url, [d.source === 'custom' ? customStoreLabel(d.url) : 'Booth page', icon('external')], 'hchip link'));
+  if (d.vrc_avatar) links.push(extLink(d.vrc_avatar, ['VRChat avatar', icon('external')], 'hchip link'));
+  if (d.vrc_world) links.push(extLink(d.vrc_world, ['VRChat world', icon('external')], 'hchip link'));
 
   const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
     title: d.favorite ? 'Remove from favorites' : 'Add to favorites', disabled: d._stub, onclick: async () => {
       try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
     } }, icon('star'));
+  const hideBtn = h('button', { type: 'button', class: 'icon-btn hide-btn' + (d.hidden ? ' on' : ''), 'aria-pressed': String(!!d.hidden),
+    title: d.hidden ? 'Unhide item' : 'Hide item', 'aria-label': d.hidden ? 'Unhide item' : 'Hide item', disabled: d._stub,
+    onclick: () => toggleHidden(d) }, icon(d.hidden ? 'eye' : 'eyeOff'));
 
   const lpAddBtn = h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', disabled: d._stub, dataset: { fkey: 'item-labels' },
     onclick: (e) => openLabelPicker(e.currentTarget, [S.detail], 'item-labels') },
     icon(d.labels?.length ? 'plus' : 'tag'), h('span', { text: d.labels?.length ? 'Label' : 'Add label' }));
-  fill(M.head, 
+
+  const sep = () => h('span', { class: 'by-sep', 'aria-hidden': 'true', text: '·' });
+  const byParts = [];
+  if (shop) {
+    byParts.push(h('span', { class: 'by-shop' },
+      h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })),
+      d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null));
+  }
+  for (const m of byMeta) { if (byParts.length) byParts.push(sep()); byParts.push(m); }
+
+  fill(M.head,
     h('div', { class: 'title-row' },
-      d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', text: main, title: 'Click to rename', tabindex: 0,
-        onclick: (e) => editTitleInline(e.currentTarget),
-        onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); e.stopPropagation(); editTitleInline(e.currentTarget); } } }),
-      d.source === 'custom' && !d._stub ? h('button', { type: 'button', class: 'icon-btn', title: 'Edit item', 'aria-label': 'Edit item', onclick: () => openCustomWizard(d) }, icon('edit')) : null,
-      favBtn),
-    subs.map((t) => h('div', { class: 'subtitle', text: t })),
-    h('div', { class: 'shop-row' },
-      shop ? h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })) : null,
-      d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null,
-      h('span', { class: 'idtag', text: '#' + d.id })),
+      h('div', { class: 'title-col' },
+        d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', text: main, title: 'Click to rename', tabindex: 0,
+          onclick: (e) => editTitleInline(e.currentTarget),
+          onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); e.stopPropagation(); editTitleInline(e.currentTarget); } } }),
+        subs.length ? h('div', { class: 'subtitles' }, subs.map((t) => h('div', { class: 'subtitle', text: t }))) : null),
+      h('div', { class: 'head-acts' },
+        d.source === 'custom' && !d._stub ? h('button', { type: 'button', class: 'icon-btn', title: 'Edit item', 'aria-label': 'Edit item', onclick: () => openCustomWizard(d) }, icon('edit')) : null,
+        hideBtn,
+        favBtn)),
+    h('div', { class: 'byline-row' },
+      h('div', { class: 'byline-meta' }, byParts),
+      idBtn),
+    chips.length || links.length ? h('div', { class: 'meta-bar' },
+      chips.length ? h('div', { class: 'meta-grp' }, chips) : null,
+      links.length ? h('div', { class: 'meta-grp meta-links' }, links) : null) : null,
     h('div', { class: 'lbl-row' },
       itemLabels(d).map((l) => labelPill(l, d._stub ? {} : { onClick: () => showLabel(l), remove: () => removeLabelFrom(S.detail, l) })),
       lpAddBtn),
-    pills.length ? h('div', { class: 'pills' }, pills) : null,
-    feats.length ? h('div', { class: 'feats' }, feats) : null,
     d.delisted ? h('div', { class: 'warn-box' }, icon('alert'), h('span', {}, h('b', { text: 'Delisted. ' }), 'This item is no longer available on Booth. Keep your local files safe, they may be impossible to download again.')) : null);
   if (FP.el && FP.key === 'item-labels') {
     FP.anchor = lpAddBtn;
@@ -2817,7 +3001,7 @@ function renderDetails() {
     action: d.shop_name ? h('button', { type: 'button', class: 'btn sm ghost', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name)) }, 'Show all') : null,
   }, h('div', { class: 'rel-grid' }, more.map((m) => relTile(m)))) : null;
 
-  fill(pane, linkedSec, tagsSec, notesSec, moreSec);
+  fill(pane, linkedSec, moreSec, tagsSec, notesSec);
 }
 
 /* ---------- Description tab ---------- */

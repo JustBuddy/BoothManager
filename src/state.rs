@@ -181,19 +181,22 @@ impl App {
     }
 
     pub fn status(&self) -> Value {
-        let (items, updates, not_downloaded, failed) = {
+        let (items, updates, not_downloaded, failed, hidden) = {
             let db = self.db();
-            let items: i64 = db.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap_or(0);
+            let items: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE hidden=0", [], |r| r.get(0)).unwrap_or(0);
+            let hidden: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE hidden=1", [], |r| r.get(0)).unwrap_or(0);
             let updates: i64 = db
                 .query_row(
-                    "SELECT COUNT(DISTINCT item_id) FROM downloadables WHERE is_new=1 AND state NOT IN ('done','ignored') AND removed=0",
+                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                     WHERE i.hidden=0 AND d.is_new=1 AND d.state NOT IN ('done','ignored') AND d.removed=0",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
             let nd: i64 = db
                 .query_row(
-                    "SELECT COUNT(DISTINCT item_id) FROM downloadables WHERE state IN ('available','failed') AND removed=0",
+                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                     WHERE i.hidden=0 AND d.state IN ('available','failed') AND d.removed=0",
                     [],
                     |r| r.get(0),
                 )
@@ -201,7 +204,7 @@ impl App {
             let failed: i64 = db
                 .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0", [], |r| r.get(0))
                 .unwrap_or(0);
-            (items, updates, nd, failed)
+            (items, updates, nd, failed, hidden)
         };
         let sync = self.sync.lock().unwrap().clone();
         let mut dl = self.downloads.summary();
@@ -214,7 +217,7 @@ impl App {
             "downloads": dl,
             "translate": self.translate.lock().unwrap().clone(),
             "update": self.update.lock().unwrap().clone(),
-            "counts": { "items": items, "updates": updates, "not_downloaded": not_downloaded },
+            "counts": { "items": items, "updates": updates, "not_downloaded": not_downloaded, "hidden": hidden },
         })
     }
 }
