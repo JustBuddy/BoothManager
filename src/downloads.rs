@@ -513,6 +513,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             }
         }
         tokio::fs::rename(&part, &path).await?;
+        mark_of_the_web(&path).await;
         return finish(app, id, &item_id, &name, bytes).await;
     }
     if let Some(be) = last_err.downcast_ref::<crate::booth::BoothError>() {
@@ -520,6 +521,18 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
     }
     Err(last_err)
 }
+
+/// Tags downloaded files with Windows Mark-of-the-Web (ZoneId=3 / Internet) on NTFS so SmartScreen
+/// and shell execution prompts still protect the user. Best-effort (ignored on non-NTFS drives).
+#[cfg(windows)]
+async fn mark_of_the_web(path: &Path) {
+    let mut ads = std::ffi::OsString::from(path.as_os_str());
+    ads.push(":Zone.Identifier");
+    let _ = tokio::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n").await;
+}
+
+#[cfg(not(windows))]
+async fn mark_of_the_web(_path: &Path) {}
 
 async fn finish(app: &AppRef, id: i64, item_id: &str, name: &str, size: u64) -> Result<()> {
     let t = now();

@@ -2,7 +2,32 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+
+/// True if `id` is a safe single path segment for an item directory inside `Assets/`.
+pub fn valid_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 255 || id == "." || id == ".." || id.starts_with('.') {
+        return false;
+    }
+    if id.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// True if `path` looks like a Windows UNC/network share path (`\\server\share` or `//server/share`).
+pub fn is_unc_path(path: &Path) -> bool {
+    if let Some(s) = path.to_str() {
+        if s.starts_with(r"\\") || s.starts_with("//") {
+            return true;
+        }
+    }
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+    )
+}
 
 /// Everything BoothManager writes lives next to the executable:
 ///
@@ -117,8 +142,12 @@ impl Config {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, path)?;
+        let data = serde_json::to_vec_pretty(self)?;
+        write_private(&tmp, &data)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -141,15 +170,74 @@ pub fn normalize_cookie(input: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
+    let clean = |v: &str| -> Option<String> {
+        let v = v.trim().trim_matches('"');
+        if v.is_empty() || v.chars().any(|c| c.is_control() || c == ';') {
+            return None;
+        }
+        Some(v.to_string())
+    };
     for part in s.split(';') {
         let part = part.trim();
         if let Some(v) = part.strip_prefix(crate::booth::SESSION_COOKIE).and_then(|r| r.strip_prefix('=')) {
-            let v = v.trim().trim_matches('"');
-            return (!v.is_empty()).then(|| v.to_string());
+            return clean(v);
         }
     }
     if s.contains('=') && s.contains(';') {
         return None; // a cookie header without the session cookie
     }
-    Some(s.trim_matches('"').to_string())
+    clean(s)
+}
+
+/// Writes `data` to `path` with owner-only permissions (`0600`) on Unix.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.write_all(data)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_ids() {
+        assert!(valid_id("5541093"));
+        assert!(valid_id("creator.winter-coat"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("."));
+        assert!(!valid_id(".."));
+        assert!(!valid_id(".hidden"));
+        assert!(!valid_id("../database"));
+        assert!(!valid_id(r"a\b"));
+        assert!(!valid_id("a/b"));
+        assert!(!valid_id("C:foo"));
+        assert!(!valid_id("foo\nbar"));
+    }
+
+    #[test]
+    fn detects_unc_paths() {
+        assert!(is_unc_path(Path::new(r"\\attacker\share")));
+        assert!(is_unc_path(Path::new("//attacker/share")));
+        assert!(!is_unc_path(Path::new(r"D:\BoothDownloader")));
+        assert!(!is_unc_path(Path::new("/home/user/BoothDownloader")));
+    }
+
+    #[test]
+    fn normalizes_cookies_safely() {
+        assert_eq!(normalize_cookie("abc123").as_deref(), Some("abc123"));
+        assert_eq!(normalize_cookie("Cookie: foo=1; _plaza_session_nktz7u=tok_9; bar=2").as_deref(), Some("tok_9"));
+        assert_eq!(normalize_cookie("abc\r\nX-Evil: 1"), None);
+        assert_eq!(normalize_cookie("abc; evil=1"), None);
+    }
 }

@@ -49,6 +49,9 @@ type ApiResult = Result<Json<Value>, ApiError>;
 
 pub fn router(app: AppRef) -> Router {
     let assets = ServeDir::new(app.paths.assets.clone());
+    let media = Router::new()
+        .fallback_service(assets)
+        .layer(middleware::from_fn(media_guard));
     Router::new()
         .route("/api/status", get(status))
         .route("/api/window/focus", post(window_focus))
@@ -87,24 +90,71 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/sync/cancel", post(sync_cancel))
         .route("/api/settings", get(settings).post(update_settings))
         .route("/api/import", post(import_start))
-        .route("/api/import/inspect", get(import_inspect))
+        .route("/api/import/inspect", post(import_inspect))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/thumbs/img/{id}/{file}", get(thumb_img))
         .route("/thumbs/{file}", get(thumb))
-        .nest_service("/media", assets)
+        .nest("/media", media)
         .route("/", get(|h: axum::http::HeaderMap| web_file("index.html", h)))
         .route("/{file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| web_file_owned(f, h)))
         .layer(middleware::from_fn(guard))
         .with_state(app)
 }
 
-/// Rejects requests from other sites (DNS rebinding via Host, CSRF via the required `X-BM` header).
+fn valid_local_host(host: &str) -> bool {
+    let (hostname, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once(']') else { return false };
+        if after.is_empty() {
+            (h, None)
+        } else if let Some(p) = after.strip_prefix(':') {
+            (h, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = host.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (host, None)
+    };
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    matches!(hostname, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Prevents untrusted files in `Assets/` (HTML, SVG, scripts) from executing in the app's origin.
+async fn media_guard(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    let ok = resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'; img-src 'self'; media-src 'self'"),
+    );
+    if ok && !crate::items::is_image(&path) {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    }
+    resp
+}
+
+/// Rejects requests from other sites (DNS rebinding via Host, CSRF via `X-BM` and `Sec-Fetch-Site`).
 async fn guard(req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-    let hostname = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    if !matches!(hostname, "127.0.0.1" | "localhost" | "[::1]") {
+    if !valid_local_host(host) {
         return (StatusCode::FORBIDDEN, "forbidden host").into_response();
+    }
+    let path = req.uri().path();
+    if path.starts_with("/api/") || path.starts_with("/thumbs/") || path.starts_with("/media/") {
+        if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if !matches!(sfs, "same-origin" | "none") {
+                return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
+            }
+        }
     }
     if req.method() != Method::GET && req.method() != Method::HEAD && req.headers().get("x-bm").is_none() {
         return (StatusCode::FORBIDDEN, "missing X-BM header").into_response();
@@ -113,18 +163,31 @@ async fn guard(req: Request, next: Next) -> Response {
     let h = resp.headers_mut();
     h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("cross-origin-resource-policy", HeaderValue::from_static("same-origin"));
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: http: data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        );
+    }
     resp
 }
 
 // ---------- embedded UI ----------
 
-fn embedded(name: &str) -> Option<(&'static str, &'static [u8])> {
+fn embedded(name: &str) -> Option<(&'static str, &'static [u8], bool)> {
     Some(match name {
-        "index.html" => ("text/html; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"))),
-        "app.js" => ("text/javascript; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"))),
-        "style.css" => ("text/css; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/style.css.gz"))),
-        "icon.svg" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"))),
-        "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"))),
+        "index.html" => ("text/html; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz")), true),
+        "app.js" => ("text/javascript; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz")), true),
+        "style.css" => ("text/css; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/style.css.gz")), true),
+        "icon.svg" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
+        "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
+        "OFL.txt" => ("text/plain; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/OFL.txt.gz")), true),
+        "inter-latin.woff2" => ("font/woff2", include_bytes!("../web/inter-latin.woff2"), false),
+        "inter-latin-ext.woff2" => ("font/woff2", include_bytes!("../web/inter-latin-ext.woff2"), false),
         _ => return None,
     })
 }
@@ -136,14 +199,19 @@ async fn web_file_owned(name: String, headers: axum::http::HeaderMap) -> Respons
 async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
     // Development: serve straight from a folder so UI edits don't need a rebuild.
     if let Ok(dir) = std::env::var("BM_WEB_DIR") {
-        if let Some((ct, _)) = embedded(name) {
+        if let Some((ct, _, _)) = embedded(name) {
             if let Ok(bytes) = tokio::fs::read(std::path::Path::new(&dir).join(name)).await {
                 return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], bytes).into_response();
             }
         }
     }
     match embedded(name) {
-        Some((ct, gz)) => {
+        Some((ct, bytes, false)) => (
+            [(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "public, max-age=604800")],
+            bytes,
+        )
+            .into_response(),
+        Some((ct, gz, true)) => {
             let accepts_gz = headers
                 .get(header::ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok())
@@ -403,10 +471,15 @@ async fn item_download(State(app): State<AppRef>, Path(id): Path<String>, body: 
 }
 
 async fn item_refresh(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
+    if !crate::config::valid_id(&id) {
+        return Err(bad("invalid item"));
+    }
     let booth_id: Option<i64> = app.db().query_row("SELECT booth_id FROM items WHERE id=?", [&id], |r| r.get(0))?;
+    let mut delisted = false;
     if let Some(b) = booth_id {
         let ok = crate::items::refresh_item(&app, &id, b as u64).await?;
         if !ok {
+            delisted = true;
             app.toast("warn", "This item is no longer available on BOOTH.");
         }
     }
@@ -414,7 +487,7 @@ async fn item_refresh(State(app): State<AppRef>, Path(id): Path<String>) -> ApiR
     let id2 = id.clone();
     tokio::task::spawn_blocking(move || crate::scan::scan(&app2, Some(&id2))).await.ok();
     app.item_changed(&id);
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "delisted": delisted })))
 }
 
 /// Parses a Booth item URL (any language prefix or shop subdomain) or a bare item id.
@@ -473,6 +546,9 @@ async fn add_item(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult 
 /// Deletes a custom item or one added by link, moving its folder in Assets to the Recycle Bin.
 /// Library items come back on sync, so they can't be deleted.
 async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
+    if !crate::config::valid_id(&id) {
+        return Err(bad("invalid item"));
+    }
     let source: Option<String> = app.db().query_row("SELECT source FROM items WHERE id=?", [&id], |r| r.get(0)).optional()?;
     match source.as_deref() {
         None => return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into())),
@@ -611,8 +687,15 @@ async fn labels_assign(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRe
 }
 
 async fn item_open(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
+    if !crate::config::valid_id(&id) {
+        return Err(bad("invalid item"));
+    }
+    let exists = app.db().query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_some();
+    if !exists {
+        return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
+    }
     let dir = app.paths.item_dir(&id);
-    if !dir.starts_with(&app.paths.assets) || id.contains("..") {
+    if !dir.starts_with(&app.paths.assets) || dir == app.paths.assets {
         return Err(bad("invalid item"));
     }
     std::fs::create_dir_all(&dir).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -663,12 +746,30 @@ async fn item_relations(State(app): State<AppRef>, Path(id): Path<String>, Json(
     Ok(Json(query::detail(&app, &id)?))
 }
 
+fn safe_binary_path(app: &AppRef, item_id: &str, filename: &str) -> Option<std::path::PathBuf> {
+    if !crate::config::valid_id(item_id) || filename.is_empty() || filename.contains(['\0', '"', '\r', '\n']) {
+        return None;
+    }
+    let rel = std::path::Path::new(filename);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    let base = app.paths.item_dir(item_id).join("Binary");
+    let p = base.join(rel);
+    if !p.exists() {
+        return None;
+    }
+    let canon_base = std::fs::canonicalize(&base).ok()?;
+    let canon_p = std::fs::canonicalize(&p).ok()?;
+    canon_p.starts_with(&canon_base).then_some(canon_p)
+}
+
 async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path<(i64, String)>) -> ApiResult {
     let (item_id, filename): (String, Option<String>) = app
         .db()
         .query_row("SELECT item_id, filename FROM downloadables WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| ApiError(StatusCode::NOT_FOUND, "file not found".into()))?;
-    let file_path = filename.as_ref().map(|f| app.paths.item_dir(&item_id).join("Binary").join(f));
+    let file_path = filename.as_deref().and_then(|f| safe_binary_path(&app, &item_id, f));
     match action.as_str() {
         "download" => {
             if !app.booth.has_cookie() {
@@ -685,11 +786,11 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
             app.db().execute("UPDATE downloadables SET state='available' WHERE id=? AND state='ignored'", [id])?;
         }
         "reveal" => {
-            let p = file_path.filter(|p| p.exists()).ok_or_else(|| bad("The file is not on disk."))?;
+            let p = file_path.ok_or_else(|| bad("The file is not on disk."))?;
             reveal(&p);
         }
         "delete" => {
-            if let Some(p) = file_path.filter(|p| p.exists()) {
+            if let Some(p) = file_path {
                 std::fs::remove_file(&p).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
             let db = app.db();
@@ -720,11 +821,16 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
     Ok(Json(query::downloadable(&app, id)?))
 }
 
-fn reveal(path: &std::path::Path) {
+pub fn reveal(path: &std::path::Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+        let disp = path.to_string_lossy();
+        let cleaned = disp.strip_prefix(r"\\?\").unwrap_or(&disp);
+        if cleaned.chars().any(|c| c == '"' || c.is_control()) {
+            return;
+        }
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{cleaned}\"")).spawn();
     }
     #[cfg(not(windows))]
     {
@@ -826,8 +932,8 @@ async fn sync_cancel(State(app): State<AppRef>) -> ApiResult {
 
 // ---------- import ----------
 
-async fn import_inspect(State(app): State<AppRef>, Query(p): Query<HashMap<String, String>>) -> ApiResult {
-    let path = p.get("path").cloned().unwrap_or_default();
+async fn import_inspect(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let path = b.get("path").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(Json(tokio::task::spawn_blocking(move || crate::import::inspect(&app, &path)).await.map_err(|e| bad(&e.to_string()))?))
 }
 
@@ -964,6 +1070,13 @@ async fn upload_to_item(State(app): State<AppRef>, Path(id): Path<String>, Query
 
 /// Re-reads an item's folder (files, images, descriptor), then refreshes thumbnail and relations.
 async fn rescan_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
+    if !crate::config::valid_id(&id) {
+        return Err(bad("invalid item"));
+    }
+    let exists = app.db().query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_some();
+    if !exists {
+        return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
+    }
     let a = app.clone();
     let i = id.clone();
     tokio::task::spawn_blocking(move || {
@@ -1006,7 +1119,13 @@ async fn translate_start(State(app): State<AppRef>) -> ApiResult {
 /// returns the chosen folder, or `null` when the user cancels.
 async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
     let title = b.get("title").and_then(Value::as_str).unwrap_or("Choose a folder").to_string();
-    let start = b.get("start").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    let start = b
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| !crate::config::is_unc_path(p));
     #[cfg(all(windows, feature = "window"))]
     {
         let picked = tokio::task::spawn_blocking(move || crate::window::pick_folder(&title, start.as_deref()))

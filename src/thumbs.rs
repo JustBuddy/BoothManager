@@ -92,12 +92,22 @@ fn to_rgb_on_dark(img: DynamicImage) -> image::RgbImage {
     out
 }
 
+fn open_image_bounded(path: &std::path::Path) -> Result<DynamicImage> {
+    let mut reader = image::ImageReader::open(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
 /// Generates a cached `Mini` (128×128 square) or `View` (<=1600px contain) JPEG for a local item image.
 pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant: Variant) -> Result<PathBuf> {
     if out.exists() {
         return Ok(out.to_path_buf());
     }
-    let img = image::open(src_path).map_err(|e| anyhow!("{}: {e}", src_path.display()))?;
+    let img = open_image_bounded(src_path)?;
     let (resized, quality) = match variant {
         Variant::Mini => {
             let (w, h) = img.dimensions();
@@ -156,17 +166,28 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         return Ok(Some(out));
     }
     let src_path = app.paths.item_dir(id).join(&src);
-    let img = image::open(&src_path).map_err(|e| anyhow!("{}: {e}", src_path.display()))?;
+    let img = open_image_bounded(&src_path)?;
     let thumb = square(&img).to_rgb8();
     let accent = accent_color(&thumb);
-    let tmp = out.with_extension("jpg.tmp");
-    {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
+    let write_res: Result<()> = (|| {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(f);
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 85);
         thumb.write_with_encoder(enc)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, &out)?;
+    if let Err(e) = std::fs::rename(&tmp, &out) {
+        let _ = std::fs::remove_file(&tmp);
+        if !out.exists() {
+            return Err(e.into());
+        }
+    }
     std::fs::write(&stamp, v.to_string())?;
     app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;
     Ok(Some(out))

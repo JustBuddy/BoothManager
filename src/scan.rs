@@ -72,6 +72,9 @@ fn list_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64, i64)>) {
 }
 
 pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
+    if !crate::config::valid_id(id) {
+        anyhow::bail!("invalid item id");
+    }
     let dir = app.paths.item_dir(id);
     let exists = dir.is_dir();
     let booth_id: Option<u64> = id.parse().ok();

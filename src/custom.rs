@@ -7,7 +7,11 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt;
+
+static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
 fn slugify(s: &str, max: usize) -> String {
     let mut slug = String::new();
@@ -124,11 +128,18 @@ pub fn create(app: &AppRef, b: &Value) -> Result<String> {
 }
 
 fn custom_dir(app: &AppRef, id: &str) -> Result<PathBuf> {
+    if !crate::config::valid_id(id) {
+        bail!("Invalid item id.");
+    }
     let source: Option<String> = app.db().query_row("SELECT source FROM items WHERE id=?", [id], |r| r.get(0)).ok();
     if source.as_deref() != Some("custom") {
         bail!("Only custom items can be edited.");
     }
-    Ok(app.paths.item_dir(id))
+    let dir = app.paths.item_dir(id);
+    if !dir.starts_with(&app.paths.assets) || dir == app.paths.assets {
+        bail!("Invalid item folder.");
+    }
+    Ok(dir)
 }
 
 /// Saves edited details into the item's descriptor (creating one if the folder had none).
@@ -149,12 +160,17 @@ pub fn update(app: &AppRef, id: &str, b: &Value) -> Result<()> {
 pub fn remove_file(app: &AppRef, id: &str, kind: &str, name: &str) -> Result<()> {
     let dir = custom_dir(app, id)?;
     let base = match kind {
-        "image" => dir,
+        "image" => {
+            if name.contains(['/', '\\']) || !is_image(name) {
+                bail!("Invalid image name.");
+            }
+            dir
+        }
         "file" => dir.join("Binary"),
         _ => bail!("kind must be image or file"),
     };
     // Every path segment must be a plain name: nothing may point outside the item folder.
-    let mut path = base;
+    let mut path = base.clone();
     for seg in name.split(['/', '\\']) {
         if safe_file_name(seg).as_deref() != Some(seg) {
             bail!("Invalid file name.");
@@ -164,7 +180,11 @@ pub fn remove_file(app: &AppRef, id: &str, kind: &str, name: &str) -> Result<()>
     if !path.is_file() {
         bail!("{name} is not there anymore.");
     }
-    if !recycle(&path)? {
+    let (canon_base, canon_path) = (std::fs::canonicalize(&base)?, std::fs::canonicalize(&path)?);
+    if !canon_path.starts_with(&canon_base) {
+        bail!("Invalid file path.");
+    }
+    if !recycle(&canon_path)? {
         bail!("Cancelled.");
     }
     crate::scan::scan_item(app, id)
@@ -204,6 +224,7 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
 pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Option<u32>, body: axum::body::Body) -> Result<Value> {
     let dir = custom_dir(app, id)?;
     let name = safe_file_name(name).context("That file name can't be used.")?;
+    let is_img = kind == "image";
     let (dir, name) = match kind {
         "image" => {
             if !is_image(&name) {
@@ -216,15 +237,29 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
         _ => bail!("kind must be image or file"),
     };
     tokio::fs::create_dir_all(&dir).await?;
-    let part = dir.join(format!(".{name}.upload"));
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
     let res: Result<u64> = async {
         let mut f = tokio::fs::File::create(&part).await?;
         let mut size = 0u64;
+        let mut head = Vec::with_capacity(16);
         let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.context("upload interrupted")?;
             size += chunk.len() as u64;
+            if is_img {
+                if size > MAX_IMAGE_BYTES as u64 {
+                    bail!("Image is larger than 30 MB.");
+                }
+                if head.len() < 16 {
+                    let take = (16 - head.len()).min(chunk.len());
+                    head.extend_from_slice(&chunk[..take]);
+                }
+            }
             f.write_all(&chunk).await?;
+        }
+        if is_img && detect_image_ext(&head, "").is_none() {
+            bail!("{name} is not a supported image (JPG, PNG, WebP or GIF).");
         }
         f.flush().await?;
         Ok(size)
@@ -268,24 +303,10 @@ fn detect_image_ext(bytes: &[u8], content_type: &str) -> Option<&'static str> {
 
 /// Downloads a remote image URL into a custom item's folder as `image<index>.<ext>`.
 pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Result<Value> {
-    const MAX_BYTES: usize = 30 * 1024 * 1024;
     let dir = custom_dir(app, id)?;
-    let parsed = url::Url::parse(url.trim()).context("Invalid image URL.")?;
-    if !matches!(parsed.scheme(), "https" | "http") {
-        bail!("Image URL must use https:// or http://.");
-    }
-    if let Some(host) = parsed.host_str() {
-        let h = host.to_ascii_lowercase();
-        if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" || h.ends_with(".local") {
-            bail!("Refusing to fetch image from local host.");
-        }
-    }
     let resp = app
         .booth
-        .anon
-        .get(parsed)
-        .header(reqwest::header::ACCEPT, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8")
-        .send()
+        .get_public(url.trim(), "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", false)
         .await
         .context("Could not download image.")?;
     let st = resp.status();
@@ -302,7 +323,7 @@ pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Re
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Image download interrupted.")?;
-        if bytes.len() + chunk.len() > MAX_BYTES {
+        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
             bail!("Image is larger than 30 MB.");
         }
         bytes.extend_from_slice(&chunk);
@@ -310,7 +331,8 @@ pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Re
     let ext = detect_image_ext(&bytes, &ct).context("The downloaded file is not a supported image (JPG, PNG, WebP or GIF).")?;
     tokio::fs::create_dir_all(&dir).await?;
     let name = format!("image{index}.{ext}");
-    let part = dir.join(format!(".{name}.upload"));
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
     tokio::fs::write(&part, &bytes).await?;
     let target = free_path(&dir, &name);
     if let Err(e) = tokio::fs::rename(&part, &target).await {
@@ -357,7 +379,11 @@ pub fn recycle(path: &Path) -> Result<bool> {
 
 #[cfg(not(windows))]
 pub fn recycle(path: &Path) -> Result<bool> {
-    std::fs::remove_dir_all(path)?;
+    if path.is_file() || path.is_symlink() {
+        std::fs::remove_file(path)?;
+    } else {
+        std::fs::remove_dir_all(path)?;
+    }
     Ok(true)
 }
 

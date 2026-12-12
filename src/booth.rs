@@ -1,8 +1,9 @@
 //! HTTP access to BOOTH: session validation, library pages, item JSON, downloadable redirects.
 
 use anyhow::{anyhow, bail, Result};
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -155,8 +156,11 @@ impl Booth {
             if st.is_redirection() {
                 let loc = location(&resp, &url)?;
                 let u = url::Url::parse(&loc)?;
-                // Locale redirects stay on /settings; anything else (sign-in page) means logged out.
-                if u.host_str() == Some("accounts.booth.pm") && u.path().trim_end_matches('/').ends_with("/settings") {
+                // Locale redirects stay on /settings over HTTPS; anything else (sign-in page) means logged out.
+                if u.scheme() == "https"
+                    && u.host_str() == Some("accounts.booth.pm")
+                    && u.path().trim_end_matches('/').ends_with("/settings")
+                {
                     url = loc;
                     continue;
                 }
@@ -180,7 +184,10 @@ impl Booth {
         let st = resp.status();
         if st.is_redirection() {
             let loc = location(&resp, url).unwrap_or_default();
-            if loc.contains("sign_in") || !loc.contains("accounts.booth.pm") {
+            let Ok(u) = url::Url::parse(&loc) else {
+                return Err(BoothError::NotLoggedIn.into());
+            };
+            if u.scheme() != "https" || u.host_str() != Some("accounts.booth.pm") || u.path().contains("sign_in") {
                 return Err(BoothError::NotLoggedIn.into());
             }
             // e.g. locale redirect: follow once
@@ -236,6 +243,10 @@ impl Booth {
             if loc.contains("sign_in") || loc.contains("accounts.booth.pm/users") {
                 return Err(BoothError::NotLoggedIn.into());
             }
+            let u = url::Url::parse(&loc)?;
+            if u.scheme() != "https" {
+                bail!("BOOTH returned a non-HTTPS download link");
+            }
             return Ok(loc);
         }
         if st == StatusCode::NOT_FOUND || st == StatusCode::FORBIDDEN {
@@ -243,6 +254,102 @@ impl Booth {
         }
         bail!("BOOTH answered {st} instead of a download link")
     }
+
+    /// Fetches a public URL (e.g. preview image) while blocking SSRF to loopback/private/link-local
+    /// addresses on both the initial request and every redirect hop.
+    pub async fn get_public(&self, url: &str, accept: &str, adult_cookie: bool) -> Result<Response> {
+        let mut cur = url.to_string();
+        for _ in 0..=5 {
+            let parsed = validate_public_url(&cur).await?;
+            let mut req = self.http.get(parsed).header(ACCEPT, accept);
+            if adult_cookie {
+                req = req.header(COOKIE, "adult=t");
+            }
+            let resp = req.send().await?;
+            if resp.status().is_redirection() {
+                cur = location(&resp, &cur)?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        bail!("Too many redirects.")
+    }
+}
+
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (b & 0xc0) == 64)
+                || a >= 240)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+            if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s0 = segs[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00
+                || (s0 & 0xffc0) == 0xfe80
+                || (s0 & 0xffc0) == 0xfec0)
+        }
+    }
+}
+
+async fn validate_public_url(raw: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(raw).map_err(|_| anyhow!("Invalid URL."))?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        bail!("URL must use https:// or http://.");
+    }
+    let host = parsed.host().ok_or_else(|| anyhow!("URL has no host."))?;
+    match host {
+        url::Host::Ipv4(v4) => {
+            if !is_public_ip(IpAddr::V4(v4)) {
+                bail!("Refusing to fetch from a local or private address.");
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if !is_public_ip(IpAddr::V6(v6)) {
+                bail!("Refusing to fetch from a local or private address.");
+            }
+        }
+        url::Host::Domain(d) => {
+            let h = d.trim_end_matches('.').to_ascii_lowercase();
+            if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+                bail!("Refusing to fetch from local host.");
+            }
+            let port = parsed.port_or_known_default().unwrap_or(443);
+            let mut resolved = false;
+            for addr in tokio::net::lookup_host((h.as_str(), port)).await? {
+                resolved = true;
+                if !is_public_ip(addr.ip()) {
+                    bail!("Refusing to fetch from a local or private address.");
+                }
+            }
+            if !resolved {
+                bail!("Could not resolve host.");
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn location(resp: &Response, base: &str) -> Result<String> {
@@ -261,4 +368,34 @@ fn retry_after(resp: &Response) -> Option<Duration> {
 
 pub fn is_not_logged_in(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<BoothError>(), Some(BoothError::NotLoggedIn))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_public_ip;
+    use std::net::IpAddr;
+
+    #[test]
+    fn public_ip_filter() {
+        assert!(is_public_ip("8.8.8.8".parse::<IpAddr>().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse::<IpAddr>().unwrap()));
+        for bad in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+        ] {
+            assert!(!is_public_ip(bad.parse::<IpAddr>().unwrap()), "{bad} should be rejected");
+        }
+    }
 }

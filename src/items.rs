@@ -3,6 +3,7 @@
 use crate::db::{now, parse_price};
 use crate::state::AppRef;
 use anyhow::Result;
+use futures_util::StreamExt;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -198,19 +199,36 @@ pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool>
 }
 
 async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
+    const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
     let dir = app.paths.item_dir(id);
     for url in urls {
-        let Some(name) = image_file_name(url) else { continue };
+        let Some(raw_name) = image_file_name(url) else { continue };
+        let Some(name) = crate::custom::safe_file_name(&raw_name).filter(|n| is_image(n)) else { continue };
         let target = dir.join(&name);
         if target.exists() {
             continue;
         }
         let res = async {
-            let resp = app.booth.anon.get(url).header("Cookie", "adult=t").send().await?.error_for_status()?;
-            let bytes = resp.bytes().await?;
-            let tmp = dir.join(format!(".{name}.tmp"));
+            let resp = app
+                .booth
+                .get_public(url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", true)
+                .await?
+                .error_for_status()?;
+            let mut bytes = Vec::new();
+            let mut stream = resp.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+                    anyhow::bail!("image exceeds 30 MB limit");
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
             tokio::fs::write(&tmp, &bytes).await?;
-            tokio::fs::rename(&tmp, &target).await?;
+            if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e.into());
+            }
             anyhow::Ok(())
         }
         .await;

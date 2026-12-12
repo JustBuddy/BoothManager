@@ -213,7 +213,9 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
     HWND.store(window.hwnd(), Ordering::SeqCst);
 
     // Keep WebView2's profile inside the portable folder instead of next to the exe.
+    // External verification popups use a separate context so third-party cookies/storage stay isolated.
     let mut ctx = WebContext::new(Some(app.paths.data.join("webview")));
+    let mut fetch_ctx = WebContext::new(Some(app.paths.data.join("webview-fetch")));
     let origin = url.trim_end_matches('/').to_string();
     let assets = app.paths.assets.clone();
     let nav_origin = origin.clone();
@@ -237,8 +239,12 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             false
         })
         .with_new_window_req_handler(move |u, _| {
-            // Links with target=_blank: local files open in their default app, web pages in the browser.
+            // Links with target=_blank: safe local files open in their default app; executables/scripts
+            // are revealed in Explorer instead of launched directly; web pages open in the browser.
             match media_path(&u, &origin, &assets) {
+                Some(p) if is_dangerous_executable(&p) => {
+                    crate::server::reveal(&p);
+                }
                 Some(p) => {
                     let _ = open::that_detached(p);
                 }
@@ -348,10 +354,11 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                     }
                 };
                 let ipc_proxy = PROXY.get().map(|p| p.lock().unwrap().clone());
-                let pwv = WebViewBuilder::new_with_web_context(&mut ctx)
+                let pwv = WebViewBuilder::new_with_web_context(&mut fetch_ctx)
                     .with_url(&url)
                     .with_background_color((0x0b, 0x0b, 0x0d, 255))
                     .with_initialization_script(FETCH_INIT_JS)
+                    .with_navigation_handler(|u| is_allowed_fetch_nav(&u))
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                     .with_ipc_handler(move |req| {
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else { return };
@@ -403,7 +410,69 @@ fn busy(app: &AppRef) -> bool {
 }
 
 fn is_local(u: &str, origin: &str) -> bool {
-    u == origin || u.starts_with(&format!("{origin}/")) || u.starts_with("about:") || u.starts_with("data:")
+    u == origin
+        || u.starts_with(&format!("{origin}/"))
+        || u.starts_with(&format!("blob:{origin}/"))
+        || u == "about:blank"
+}
+
+fn is_allowed_fetch_nav(u: &str) -> bool {
+    if u == "about:blank" {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(u) else { return false };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false };
+    let h = host.to_ascii_lowercase();
+    matches!(h.as_str(), "gumroad.com" | "gum.co" | "jinxxy.com" | "payhip.com" | "cloudflare.com")
+        || h.ends_with(".gumroad.com")
+        || h.ends_with(".jinxxy.com")
+        || h.ends_with(".payhip.com")
+        || h.ends_with(".cloudflare.com")
+}
+
+fn is_dangerous_executable(p: &Path) -> bool {
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "msi"
+            | "msp"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "scr"
+            | "pif"
+            | "ps1"
+            | "psm1"
+            | "psd1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "hta"
+            | "lnk"
+            | "url"
+            | "reg"
+            | "inf"
+            | "cpl"
+            | "msc"
+            | "jar"
+            | "dll"
+            | "ocx"
+            | "sys"
+            | "chm"
+            | "application"
+            | "appref-ms"
+            | "gadget"
+            | "vb"
+            | "scf"
+            | "settingcontent-ms"
+    )
 }
 
 fn open_external(u: &str) {
@@ -422,7 +491,12 @@ fn media_path(u: &str, origin: &str, assets: &Path) -> Option<PathBuf> {
         return None;
     }
     let p = assets.join(rel);
-    p.exists().then_some(p)
+    if !p.is_file() {
+        return None;
+    }
+    let canon_assets = std::fs::canonicalize(assets).ok()?;
+    let canon_p = std::fs::canonicalize(&p).ok()?;
+    canon_p.starts_with(&canon_assets).then_some(canon_p)
 }
 
 fn wide(s: &str) -> Vec<u16> {

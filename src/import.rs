@@ -24,6 +24,9 @@ enum Entry {
 
 /// Accepts the BoothDownloader folder or its `BoothDownloaderOut` subfolder.
 fn resolve(path: &Path) -> Result<PathBuf> {
+    if crate::config::is_unc_path(path) {
+        bail!("Network/UNC paths are not supported for import.");
+    }
     let p = path.to_path_buf();
     if !p.is_dir() {
         bail!("Folder not found: {}", p.display());
@@ -47,7 +50,7 @@ fn entries(out: &Path) -> Result<Vec<Entry>> {
     let mut v = Vec::new();
     for e in fs::read_dir(out)?.flatten() {
         let Ok(name) = e.file_name().into_string() else { continue };
-        if name.starts_with('.') || name.starts_with('_') {
+        if name.starts_with('.') || name.starts_with('_') || !crate::config::valid_id(&name) {
             continue;
         }
         let ft = e.file_type()?;
@@ -187,10 +190,13 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
         let db = app.db();
         let t = now();
         for (id, v) in items {
+            if !crate::config::valid_id(id) {
+                continue;
+            }
             let mut seen = Vec::new();
             if let Some(files) = v.get("DownloadableFiles").and_then(Value::as_object) {
                 for (pos, (url, f)) in files.iter().enumerate() {
-                    let (Some(c), Some(f)) = (dl_re.captures(url), f.as_str()) else { continue };
+                    let (Some(c), Some(f)) = (dl_re.captures(url), f.as_str().and_then(crate::custom::safe_file_name)) else { continue };
                     let dl: i64 = c[1].parse().unwrap_or(0);
                     seen.push(dl);
                     db.execute(
@@ -328,11 +334,15 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
         let e = e?;
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let from = e.path();
         let to = dst.join(e.file_name());
-        if e.file_type()?.is_dir() {
+        if ft.is_dir() {
             copy_tree(&from, &to, remove_src)?;
-        } else {
+        } else if ft.is_file() {
             let same = to.exists() && fs::metadata(&to)?.len() == e.metadata()?.len();
             if !to.exists() {
                 let tmp = to.with_extension("bm-import.tmp");
@@ -359,11 +369,21 @@ fn remove_empty_dirs(p: &Path) {
 }
 
 fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
+    const MAX_ENTRIES: usize = 5_000;
+    const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
     let f = fs::File::open(zip_path)?;
     let mut z = zip::ZipArchive::new(io::BufReader::new(f))?;
+    if z.len() > MAX_ENTRIES {
+        bail!("Archive has too many entries ({})", z.len());
+    }
     fs::create_dir_all(dst)?;
+    let mut total_bytes = 0u64;
     for i in 0..z.len() {
-        let mut entry = z.by_index(i)?;
+        let entry = z.by_index(i)?;
+        // Skip symlinks stored in zip archives.
+        if entry.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
+            continue;
+        }
         let Some(rel) = entry.enclosed_name() else { continue };
         let target = dst.join(rel);
         if entry.is_dir() {
@@ -376,11 +396,30 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
+        let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+        if remaining == 0 {
+            bail!("Archive exceeds maximum extracted size.");
+        }
         let tmp = target.with_extension("bm-import.tmp");
-        let mut out = fs::File::create(&tmp)?;
-        io::copy(&mut entry, &mut out)?;
-        drop(out);
-        fs::rename(&tmp, &target)?;
+        let copied = {
+            let mut out = fs::File::create(&tmp)?;
+            let mut limited = io::Read::take(entry, remaining.saturating_add(1));
+            io::copy(&mut limited, &mut out)
+        };
+        match copied {
+            Ok(n) if n <= remaining => {
+                total_bytes += n;
+                fs::rename(&tmp, &target)?;
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp);
+                bail!("Archive exceeds maximum extracted size.");
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        }
     }
     if mode == Mode::Move {
         fs::remove_file(zip_path)?;

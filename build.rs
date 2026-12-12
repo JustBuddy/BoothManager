@@ -15,7 +15,7 @@ fn main() {
     };
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out = Path::new(&out_dir);
-    for name in ["index.html", "app.js", "style.css", "icon.svg"] {
+    for name in ["index.html", "app.js", "style.css", "icon.svg", "OFL.txt"] {
         let src = Path::new("web").join(name);
         println!("cargo:rerun-if-changed={}", src.display());
         let raw = std::fs::read(&src).expect("read web asset");

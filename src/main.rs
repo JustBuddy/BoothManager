@@ -364,7 +364,8 @@ async fn diagnose(app: AppRef, save_html: bool) -> Result<()> {
             if save_html {
                 let dir = app.paths.data.join("debug");
                 std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join(format!("{name}-{page_no}.html")), &html)?;
+                let out = dir.join(format!("{name}-{page_no}.html"));
+                crate::config::write_private(&out, html.as_bytes())?;
             }
             let p = library::parse_page(&html);
             println!("  {name} page {page_no}: {} cards (last page {:?}, next {})", p.cards.len(), p.max_page, p.has_next);
@@ -386,6 +387,9 @@ async fn diagnose(app: AppRef, save_html: bool) -> Result<()> {
         let dls: usize = all.iter().map(|c| c.downloads.len()).sum();
         let labelled: usize = all.iter().map(|c| c.downloads.iter().filter(|d| d.1.is_some()).count()).sum();
         println!("  {name}: {cards} items ({named} named, {shops} with shop), {dls} files ({labelled} with a file name)");
+    }
+    if save_html {
+        println!("  Note: saved HTML in {} contains account data; delete it after debugging.", app.paths.data.join("debug").display());
     }
     Ok(())
 }

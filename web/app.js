@@ -2,16 +2,9 @@
 // All API data is untrusted: only DOM nodes / textContent are used, never innerHTML.
 
 const URLQ = new URLSearchParams(location.search);
-if (URLQ.get('mock') === '1') {
+const IS_MOCK = URLQ.get('mock') === '1';
+if (IS_MOCK) {
   try { await import('./mock.js'); } catch (e) { console.error('mock.js failed to load', e); }
-}
-
-// Web font is optional: injected here so a missing network never blocks first paint.
-{
-  const l = document.createElement('link');
-  l.rel = 'stylesheet';
-  l.href = 'https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap';
-  document.head.append(l);
 }
 
 /* ============================================================ utils */
@@ -141,7 +134,8 @@ function safeUrl(u) {
 }
 function imgSrc(u) {
   if (!u || typeof u !== 'string') return null;
-  if (u.startsWith('data:image/')) return u;
+  if (/^data:image\/(?:png|jpe?g|webp|gif);/i.test(u)) return u;
+  if (IS_MOCK && u.startsWith('data:image/svg+xml,')) return u;
   if (u.startsWith('//')) return null;
   return safeUrl(u) ? u : null;
 }
@@ -351,6 +345,7 @@ document.addEventListener('pointerdown', (e) => {
 /* ============================================================ context menus */
 // items: { label, icon, run, danger, disabled, hint } or '-' (separator); falsy entries are skipped.
 let ctxMenu = null;
+let ctxDismissedAt = 0;
 function closeMenu() {
   if (!ctxMenu) return;
   const m = ctxMenu;
@@ -394,7 +389,7 @@ function showMenu(e, items, { title, target } = {}) {
   });
   if (!e.clientX && !e.clientY) menu.querySelector('.ctx-i:not(:disabled)')?.focus();
 }
-document.addEventListener('pointerdown', (e) => { if (ctxMenu && !ctxMenu.el.contains(e.target)) closeMenu(); }, true);
+document.addEventListener('pointerdown', (e) => { if (ctxMenu && !ctxMenu.el.contains(e.target)) { ctxDismissedAt = performance.now(); closeMenu(); } }, true);
 window.addEventListener('blur', closeMenu);
 window.addEventListener('resize', closeMenu);
 document.addEventListener('scroll', closeMenu, true);
@@ -409,6 +404,56 @@ document.addEventListener('contextmenu', (e) => {
 async function copyText(text, msg = 'Copied.') {
   try { await navigator.clipboard.writeText(text); toast('success', msg); }
   catch { toast('error', 'Could not copy to the clipboard.'); }
+}
+function imageFilename(url) {
+  try {
+    const seg = decodeURIComponent(new URL(url, location.href).pathname.split('/').pop() || '');
+    if (seg && /\.[a-z0-9]{2,5}$/i.test(seg)) return seg;
+  } catch { /* ignore */ }
+  return 'image.png';
+}
+async function copyImage(imgEl, url) {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+    toast('error', 'Image clipboard copy is not supported here.');
+    return;
+  }
+  const safe = imgSrc(url);
+  if (!safe) { toast('error', 'Could not copy image to the clipboard.'); return; }
+  const sameOrigin = (() => { try { return new URL(safe, location.href).origin === location.origin; } catch { return false; } })();
+  const toPngBlob = () => new Promise((resolve, reject) => {
+    const draw = (im) => {
+      try {
+        const w = im.naturalWidth, h = im.naturalHeight;
+        if (!w || !h) { reject(new Error('Image not loaded')); return; }
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(im, 0, 0);
+        c.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png');
+      } catch (err) { reject(err); }
+    };
+    if (sameOrigin && imgEl?.complete && imgEl.naturalWidth) { draw(imgEl); return; }
+    const im = new Image();
+    if (!sameOrigin) im.crossOrigin = 'anonymous';
+    im.onload = () => draw(im);
+    im.onerror = () => reject(new Error('Could not load image'));
+    im.src = safe;
+  });
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': toPngBlob() })]);
+    toast('success', 'Image copied to clipboard.');
+  } catch {
+    toast('error', 'Could not copy image to the clipboard.');
+  }
+}
+function downloadImage(url) {
+  const safe = safeUrl(url);
+  if (!safe) return;
+  const sameOrigin = (() => { try { return new URL(safe, location.href).origin === location.origin; } catch { return false; } })();
+  if (!sameOrigin) { openExternal(safe); return; }
+  const a = h('a', { href: safe, download: imageFilename(safe), hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
 }
 function openExternal(url) { if (safeUrl(url)) window.open(url, '_blank', 'noopener,noreferrer'); }
 
@@ -788,14 +833,18 @@ async function openCustomWizard(edit = null, prefetched = null) {
     for (const file of ok) { const src = URL.createObjectURL(file); blobs.push(src); imgs.push({ file, src, name: file.name }); }
     drawImgs();
   };
+  const wizImgSrc = (im) => (im?.file ? im.src : imgSrc(im?.src));
   function drawImgs() {
-    fill(imgGrid, ...imgs.map((im, i) => h('div', { class: 'wiz-img' + (i === 0 ? ' cover' : '') },
-      h('img', { src: im.src, alt: '', draggable: 'false', referrerpolicy: 'no-referrer' }),
-      i === 0 ? h('span', { class: 'wiz-cover', text: 'Cover' }) : null,
-      h('div', { class: 'wiz-img-a' },
-        // New images can be reordered (they are named by position). Existing ones keep their file names.
-        !isEdit && i > 0 ? h('button', { type: 'button', class: 'icon-btn', title: 'Make cover', 'aria-label': 'Make cover', onclick: () => { imgs.unshift(...imgs.splice(i, 1)); drawImgs(); } }, icon('star')) : null,
-        h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove image', onclick: () => { const [x] = imgs.splice(i, 1); if (!x.file && !x.remoteUrl) removed.images.push(x.name); drawImgs(); } }, icon('x'))))));
+    fill(imgGrid, ...imgs.map((im, i) => {
+      const src = wizImgSrc(im);
+      return h('div', { class: 'wiz-img' + (i === 0 ? ' cover' : '') },
+        src ? h('img', { src, alt: '', draggable: 'false', referrerpolicy: 'no-referrer' }) : h('div', { class: 'ph' }, icon('image')),
+        i === 0 ? h('span', { class: 'wiz-cover', text: 'Cover' }) : null,
+        h('div', { class: 'wiz-img-a' },
+          // New images can be reordered (they are named by position). Existing ones keep their file names.
+          !isEdit && i > 0 ? h('button', { type: 'button', class: 'icon-btn', title: 'Make cover', 'aria-label': 'Make cover', onclick: () => { imgs.unshift(...imgs.splice(i, 1)); drawImgs(); } }, icon('star')) : null,
+          h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove image', onclick: () => { const [x] = imgs.splice(i, 1); if (!x.file && !x.remoteUrl) removed.images.push(x.name); drawImgs(); } }, icon('x'))));
+    }));
   }
   drawImgs();
   const imagesPane = h('div', {},
@@ -840,9 +889,10 @@ async function openCustomWizard(edit = null, prefetched = null) {
     if (isEdit && newImgs) imgDetails.push(`${newImgs} new`);
     else if (!isEdit && remoteImgs && newImgs) imgDetails.push(`${newImgs} local`);
     if (isEdit && removed.images.length) imgDetails.push(`${removed.images.length} removed`);
+    const coverSrc = imgs[0] ? wizImgSrc(imgs[0]) : null;
     fill(reviewPane,
       h('div', { class: 'wiz-sum' },
-        imgs[0] ? h('img', { src: imgs[0].src, alt: '', referrerpolicy: 'no-referrer' }) : h('div', { class: 'ph' }, icon('image')),
+        coverSrc ? h('img', { src: coverSrc, alt: '', referrerpolicy: 'no-referrer' }) : h('div', { class: 'ph' }, icon('image')),
         h('div', { class: 'wiz-sum-t' },
           h('b', { text: f.name.trim() || '(no name)' }),
           row('Creator', f.author.trim()), row('Type', f.is_avatar ? 'Avatar' : 'Asset'),
@@ -2063,7 +2113,7 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     { label: 'Rename...', icon: 'edit', run: () => renameDialog(it) },
     { label: 'Copy name', icon: 'copy', run: () => copyText(itemName(it), 'Name copied.') },
     fullName(it) !== itemName(it) && { label: 'Copy full title', icon: 'copy', run: () => copyText(fullName(it), 'Title copied.') },
-    it.booth_id && it.source !== 'custom' && { label: 'Refresh from Booth', icon: 'sync', run: () => refreshItem(id) },
+    it.booth_id && it.source !== 'custom' && { label: 'Refresh from Booth', icon: 'sync', disabled: refreshingItems.has(id), run: () => refreshItem(id) },
     it.source === 'custom' && { label: 'Edit item', icon: 'edit', run: () => openCustomWizard(it.id) },
     ...extra,
     (it.source === 'manual' || it.source === 'custom') && '-',
@@ -2162,8 +2212,23 @@ async function toggleHidden(it) {
 async function dismissUpdate(id) {
   try { const r = await post('/api/items/' + ipath(id), { dismiss_update: true }); patchCard(r); if (S.openId === r.id) setDetail(r); } catch { /* toasted */ }
 }
-async function refreshItem(id) {
-  try { await post(`/api/items/${ipath(id)}/refresh`); toast('info', 'Refreshing from Booth...'); } catch { /* toasted */ }
+const refreshingItems = new Set();
+async function refreshItem(id, btn = null) {
+  id = String(id);
+  if (refreshingItems.has(id)) return;
+  refreshingItems.add(id);
+  const lbl = btn?.querySelector('span');
+  if (btn) { btn.disabled = true; if (lbl) lbl.textContent = 'Refreshing...'; }
+  toast('info', 'Refreshing from Booth...');
+  try {
+    const r = await post(`/api/items/${ipath(id)}/refresh`);
+    if (S.openId === id) refreshOpen();
+    if (!r?.delisted) toast('success', 'Refreshed from Booth.');
+  } catch { /* toasted */ }
+  finally {
+    refreshingItems.delete(id);
+    if (btn && btn.isConnected) { btn.disabled = false; if (lbl) lbl.textContent = 'Refresh from Booth'; }
+  }
 }
 async function removeItem(it) {
   const custom = it.source === 'custom';
@@ -2218,23 +2283,38 @@ function gridKey(e) {
 }
 
 /* ============================================================ carousel + fullscreen viewer */
-function openViewer(images, start, onClose) {
+function openViewer(images, start, onChange) {
   const ov = makeOverlay('viewer-ov');
   let i = start;
   const img = h('img', { alt: '', draggable: 'false' });
   const counter = h('div', { class: 'v-count' });
   const show = () => { img.src = images[i]; counter.textContent = images.length > 1 ? `${i + 1} / ${images.length}` : ''; };
-  const go = (d) => { i = (i + d + images.length) % images.length; show(); };
+  const go = (d) => { i = (i + d + images.length) % images.length; show(); onChange?.(i); };
   const layer = {
     lock: true, close: finish,
     key(e) { if (images.length < 2) return false; if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'ArrowRight') go(1); else return false; return true; },
   };
-  function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); onClose?.(i); }
+  function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
   const nav = (cls, ic, d, label) => h('button', { class: 'v-btn ' + cls, type: 'button', 'aria-label': label, onclick: (e) => { e.stopPropagation(); go(d); } }, icon(ic));
-  ov.append(img, counter,
+  add(ov, [img, counter,
     h('button', { class: 'v-close icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x')),
-    images.length > 1 ? [nav('prev', 'chevL', -1, 'Previous image'), nav('next', 'chevR', 1, 'Next image')] : null);
-  ov.addEventListener('click', (e) => { if (e.target === ov || e.target === img) finish(); });
+    images.length > 1 ? [nav('prev', 'chevL', -1, 'Previous image'), nav('next', 'chevR', 1, 'Next image')] : null]);
+  ov.addEventListener('click', (e) => {
+    if (performance.now() - ctxDismissedAt < 350) return;
+    if (e.target === ov || e.target === img) finish();
+  });
+  ov.addEventListener('contextmenu', (e) => {
+    if (e.target !== img && e.target !== ov) return;
+    const src = images[i];
+    showMenu(e, [
+      { label: 'Copy image', icon: 'copy', run: () => copyImage(img, src) },
+      safeUrl(src) && { label: 'Download image', icon: 'download', run: () => downloadImage(src) },
+      safeUrl(src) && { label: 'Open image', icon: 'external', run: () => window.open(safeUrl(src), '_blank', 'noopener,noreferrer') },
+      images.length > 1 && '-',
+      images.length > 1 && { label: 'Next image', icon: 'chevR', run: () => go(1) },
+      images.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
+    ]);
+  });
   ov.addEventListener('wheel', (e) => { e.preventDefault(); if (images.length > 1) go(e.deltaY > 0 || e.deltaX > 0 ? 1 : -1); }, { passive: false });
   show(); pushLayer(layer); showOv(ov);
 }
@@ -2373,12 +2453,13 @@ function makeCarousel() {
     clearTimeout(moveTimer);
     moveTimer = setTimeout(() => track.classList.remove('moving'), 450);
   }
-  function render(smoothStrip = true) {
+  function render(smoothStrip = true, instant = false) {
     clearTimeout(preloadTimer);
     root.classList.toggle('none', !imgs.length);
     root.classList.toggle('single', imgs.length < 2);
-    track.style.transition = '';
+    track.style.transition = instant ? 'none' : '';
     track.style.transform = `translate3d(${-idx * 100}%,0,0)`;
+    if (instant) { void track.offsetWidth; track.style.transition = ''; }
     [...track.children].forEach((sl, i) => sl.classList.toggle('cur', i === idx));
     if (imgs.length) {
       const curIm = track.children[idx].firstChild;
@@ -2406,7 +2487,7 @@ function makeCarousel() {
       fill(dots, ...imgs.map((_, i) => h('button', { type: 'button', class: 'dot' + (i === idx ? ' on' : ''), 'aria-label': 'Image ' + (i + 1), onclick: () => goto(i) })));
     } else fill(dots, h('span', { class: 'dot-n', text: `${idx + 1} / ${imgs.length}` }));
   }
-  function goto(i) { if (!imgs.length) return; const n = ((i % imgs.length) + imgs.length) % imgs.length; if (n !== idx) moving(); idx = n; render(true); }
+  function goto(i, instant = false) { if (!imgs.length) return; const n = ((i % imgs.length) + imgs.length) % imgs.length; if (n !== idx && !instant) moving(); idx = n; render(!instant, instant); }
   function go(d) { goto(idx + d); }
 
   stage.addEventListener('pointerdown', (e) => {
@@ -2433,7 +2514,7 @@ function makeCarousel() {
       if (!cancel && (Math.abs(d.dx) > stage.clientWidth * 0.18 || Math.abs(v) > 0.5)) go(d.dx < 0 ? 1 : -1);
       else render(true);
     } else if (!cancel && Math.abs(e.clientX - d.x) < 6 && Math.abs(e.clientY - d.y) < 6) {
-      openViewer(imgs, idx, (i) => goto(i));
+      openViewer(imgs, idx, (i) => goto(i, true));
     }
   };
   stage.addEventListener('pointerup', (e) => end(e, false));
@@ -2465,9 +2546,12 @@ function makeCarousel() {
 
   stage.addEventListener('contextmenu', (e) => {
     if (!imgs.length) return;
+    const src = imgs[idx];
     showMenu(e, [
-      { label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i)) },
-      { label: 'Open image', icon: 'external', run: () => window.open(imgs[idx], '_blank', 'noopener') },
+      { label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i, true)) },
+      { label: 'Copy image', icon: 'copy', run: () => copyImage(null, src) },
+      safeUrl(src) && { label: 'Download image', icon: 'download', run: () => downloadImage(src) },
+      safeUrl(src) && { label: 'Open image', icon: 'external', run: () => window.open(safeUrl(src), '_blank', 'noopener,noreferrer') },
       imgs.length > 1 && '-',
       imgs.length > 1 && { label: 'Next image', icon: 'chevR', run: () => go(1) },
       imgs.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
@@ -2788,7 +2872,7 @@ function fileMenu(d) {
     d.state === 'available' && !d.removed && { label: 'Download', icon: 'download', run: act('download'), ...need },
     d.state === 'failed' && !d.removed && { label: 'Retry', icon: 'retry', run: act('download'), ...need },
     (d.state === 'queued' || d.state === 'downloading') && { label: 'Cancel download', icon: 'x', run: act('cancel') },
-    d.state === 'done' && d.url && { label: 'Open file', icon: 'external', run: () => window.open(d.url, '_blank', 'noopener') },
+    d.state === 'done' && safeUrl(d.url) && { label: 'Open file', icon: 'external', run: () => window.open(safeUrl(d.url), '_blank', 'noopener,noreferrer') },
     d.state === 'done' && { label: 'Show in folder', icon: 'folder', run: act('reveal') },
     '-',
     (d.state === 'available' || d.state === 'failed') && !d.removed && { label: 'Ignore', icon: 'eye', run: act('ignore') },
@@ -2836,9 +2920,8 @@ function renderFiles() {
       try { const r = await post(`/api/items/${ipath(d.id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); refreshOpen(); } catch { /* toasted */ }
     } }, icon('download'), h('span', { text: 'Download all' }))),
     h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })),
-    h('button', { class: 'btn sm', type: 'button', disabled: d._stub || d.source === 'custom', title: 'Refetch metadata and images from Booth', onclick: async () => {
-      try { await post(`/api/items/${ipath(d.id)}/refresh`); toast('info', 'Refreshing from Booth...'); } catch { /* toasted */ }
-    } }, icon('sync'), h('span', { text: 'Refresh from Booth' })));
+    h('button', { class: 'btn sm', type: 'button', disabled: d._stub || d.source === 'custom' || refreshingItems.has(d.id), title: 'Refetch metadata and images from Booth', onclick: (e) => refreshItem(d.id, e.currentTarget) },
+      icon('sync'), h('span', { text: refreshingItems.has(d.id) ? 'Refreshing...' : 'Refresh from Booth' })));
   const upd = d.has_update ? h('div', { class: 'upd-box' }, icon('alert'),
     h('span', {}, h('b', { text: 'Update available. ' }), 'New files were added after you first downloaded this item (marked NEW).'),
     h('button', { class: 'btn sm', type: 'button', onclick: async () => {
@@ -2852,7 +2935,7 @@ function renderFiles() {
   const localBox = locals.length ? h('div', {},
     h('div', { class: 'lbl sec', text: custom ? 'Files' : 'Local extra files' }),
     h('div', { class: 'files' }, locals.map((f) => h('div', { class: 'file st-done', oncontextmenu: (e) => showMenu(e, [
-      safeUrl(f.url) && { label: 'Open file', icon: 'external', run: () => window.open(f.url, '_blank', 'noopener') },
+      safeUrl(f.url) && { label: 'Open file', icon: 'external', run: () => window.open(safeUrl(f.url), '_blank', 'noopener,noreferrer') },
       { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) },
       '-',
       { label: 'Copy file name', icon: 'copy', run: () => copyText(f.name, 'File name copied.') },
@@ -3397,7 +3480,7 @@ function secImport() {
     checkBtn.disabled = true; goBtn.disabled = true;
     fill(result, h('div', { class: 'form-msg', text: 'Checking...' }));
     try {
-      const r = await api('/api/import/inspect?path=' + encodeURIComponent(p), { quiet: true });
+      const r = await post('/api/import/inspect', { path: p }, { quiet: true });
       st.info = r;
       if (!r?.ok) { fill(result, h('div', { class: 'form-msg err', text: r?.error || 'Not a BoothDownloader folder.' })); return; }
       const count = (r.folders || 0) + (r.zips || 0);
@@ -3725,6 +3808,19 @@ function secAbout() {
   const kb = (k, d) => h('div', { class: 'kb-row' }, h('kbd', { text: k }), h('span', { text: d }));
   UPD.el = h('div', { class: 'upd-status', 'aria-live': 'polite' });
   renderUpdateCard();
+  const oflBody = h('pre', { class: 'upd-body lic-pre', text: 'Loading…' });
+  let oflLoaded = false;
+  const oflBox = h('details', { class: 'upd-notes', ontoggle: async (e) => {
+    if (!e.currentTarget.open || oflLoaded) return;
+    oflLoaded = true;
+    try {
+      const r = await fetch('OFL.txt');
+      if (!r.ok) throw new Error();
+      oflBody.textContent = await r.text();
+    } catch {
+      oflBody.textContent = 'Inter — Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter), licensed under SIL Open Font License 1.1.';
+    }
+  } }, h('summary', { text: 'Inter font license (SIL OFL 1.1)' }), oflBody);
   return h('div', {}, secTitle('About'),
     h('div', { class: 'about-head' }, h('img', { src: 'icon.svg', alt: '', width: 48, height: 48 }),
       h('div', {},
@@ -3735,6 +3831,7 @@ function secAbout() {
     field('Check for updates automatically', 'Checks GitHub Releases on startup and every 12 hours.', switchEl(s.check_updates !== false, (v) => saveSetting({ check_updates: v }), 'Check for updates automatically')),
     h('p', { class: 'muted sec', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; network traffic only goes to booth.pm, GitHub for update checks (which you can turn off above), and your chosen translation service if enabled.' }),
     h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
+    oflBox,
     h('div', { class: 'lbl sec', text: 'Keyboard' }),
     kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Enter', 'Open the selected card'),
     kb('Ctrl+click', 'Select several cards (Shift+click for a range)'), kb('Ctrl+A', 'Select every card'),
