@@ -90,8 +90,8 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/logout", post(logout))
         .route("/thumbs/{file}", get(thumb))
         .nest_service("/media", assets)
-        .route("/", get(|| web_file("index.html")))
-        .route("/{file}", get(|Path(f): Path<String>| web_file_owned(f)))
+        .route("/", get(|h: axum::http::HeaderMap| web_file("index.html", h)))
+        .route("/{file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| web_file_owned(f, h)))
         .layer(middleware::from_fn(guard))
         .with_state(app)
 }
@@ -117,20 +117,20 @@ async fn guard(req: Request, next: Next) -> Response {
 
 fn embedded(name: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match name {
-        "index.html" => ("text/html; charset=utf-8", include_bytes!("../web/index.html")),
-        "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
-        "style.css" => ("text/css; charset=utf-8", include_bytes!("../web/style.css")),
-        "icon.svg" => ("image/svg+xml", include_bytes!("../web/icon.svg")),
-        "favicon.ico" => ("image/svg+xml", include_bytes!("../web/icon.svg")),
+        "index.html" => ("text/html; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz"))),
+        "app.js" => ("text/javascript; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz"))),
+        "style.css" => ("text/css; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/style.css.gz"))),
+        "icon.svg" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"))),
+        "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz"))),
         _ => return None,
     })
 }
 
-async fn web_file_owned(name: String) -> Response {
-    web_file(&name).await
+async fn web_file_owned(name: String, headers: axum::http::HeaderMap) -> Response {
+    web_file(&name, headers).await
 }
 
-async fn web_file(name: &str) -> Response {
+async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
     // Development: serve straight from a folder so UI edits don't need a rebuild.
     if let Ok(dir) = std::env::var("BM_WEB_DIR") {
         if let Some((ct, _)) = embedded(name) {
@@ -140,15 +140,56 @@ async fn web_file(name: &str) -> Response {
         }
     }
     match embedded(name) {
-        Some((ct, bytes)) => ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], bytes).into_response(),
+        Some((ct, gz)) => {
+            let accepts_gz = headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.contains("gzip"));
+            if accepts_gz {
+                (
+                    [
+                        (header::CONTENT_TYPE, ct),
+                        (header::CONTENT_ENCODING, "gzip"),
+                        (header::VARY, "Accept-Encoding"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    gz,
+                )
+                    .into_response()
+            } else {
+                use std::io::Read;
+                let mut dec = flate2::read::GzDecoder::new(gz);
+                let mut raw = Vec::new();
+                let _ = dec.read_to_end(&mut raw);
+                ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], raw).into_response()
+            }
+        }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
 
-async fn thumb(State(app): State<AppRef>, Path(file): Path<String>) -> Response {
+async fn thumb(State(app): State<AppRef>, Path(file): Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
     let Some(id) = file.strip_suffix(".jpg").map(str::to_string) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Lock-free fast path: when ?v=<stamp> matches the on-disk stamp, serve the JPEG without touching SQLite or thumb_sem.
+    if let Some(v) = q.get("v") {
+        let stamp_p = crate::thumbs::stamp_path(&app, &id);
+        if let Ok(cur) = tokio::fs::read_to_string(&stamp_p).await {
+            if cur.trim() == v.as_str() {
+                if let Ok(bytes) = tokio::fs::read(crate::thumbs::thumb_path(&app, &id)).await {
+                    return (
+                        [
+                            (header::CONTENT_TYPE, "image/jpeg"),
+                            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                        ],
+                        bytes,
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let _permit = app.thumb_sem.acquire().await;
     let app2 = app.clone();
     let res = tokio::task::spawn_blocking(move || crate::thumbs::ensure(&app2, &id)).await;
@@ -739,9 +780,9 @@ async fn settings(State(app): State<AppRef>) -> Json<Value> {
 
 /// A second launch asks the running instance to show its window.
 async fn window_focus() -> Json<Value> {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "window"))]
     let ok = crate::window::focus();
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "window")))]
     let ok = false;
     Json(json!({ "ok": ok }))
 }
@@ -839,7 +880,7 @@ async fn translate_start(State(app): State<AppRef>) -> ApiResult {
 async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
     let title = b.get("title").and_then(Value::as_str).unwrap_or("Choose a folder").to_string();
     let start = b.get("start").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "window"))]
     {
         let picked = tokio::task::spawn_blocking(move || crate::window::pick_folder(&title, start.as_deref()))
             .await
@@ -847,7 +888,7 @@ async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.into()))?;
         Ok(Json(json!({ "path": picked.map(|p| p.to_string_lossy().into_owned()) })))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, feature = "window")))]
     {
         let _ = (title, start);
         Err(ApiError(StatusCode::NOT_IMPLEMENTED, "The folder picker is only available on Windows.".into()))

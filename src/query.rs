@@ -109,12 +109,8 @@ fn thumb_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &
     remote.into_iter().next().or_else(|| card.clone())
 }
 
-pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
-    let sql = format!("{SUMMARY_SQL} {where_sql}");
-    let mut st = conn.prepare(&sql)?;
-    let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
-    all_args.extend_from_slice(args);
-    let rows = st.query_map(all_args.as_slice(), |r| {
+fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql], adult: &Option<Regex>) -> Result<Vec<Summary>> {
+    let rows = st.query_map(args, |r| {
         let id: String = r.get(0)?;
         let thumb_src: Option<String> = r.get(7)?;
         let images: String = r.get(10)?;
@@ -190,10 +186,70 @@ pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql
         .collect())
 }
 
+pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
+    let sql = format!("{SUMMARY_SQL} {where_sql}");
+    let mut st = conn.prepare(&sql)?;
+    let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
+    all_args.extend_from_slice(args);
+    map_summary_rows(&mut st, all_args.as_slice(), adult)
+}
+
+/// Fetches summaries for a specific set of item IDs in one indexed query (no full-table GROUP BY scans).
+fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: &[&str]) -> Result<HashMap<String, Summary>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut uniq: Vec<&str> = Vec::with_capacity(ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            uniq.push(id);
+        }
+    }
+    let mut map = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(400) {
+        let ph: String = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
+                    i.thumb_src, i.thumb_v, i.card_thumb, i.images, i.accent, i.is_avatar, i.is_adult, i.price, i.wish_count,
+                    i.published_at, i.added_at, i.library_order, i.favorite, i.delisted,
+                    COALESCE(lf.bytes, 0), COALESCE(lf.n, 0),
+                    COALESCE(d.total, 0), COALESCE(d.done, 0), COALESCE(d.active, 0), COALESCE(d.upd, 0),
+                    COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
+                    i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
+                    (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
+                       FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id)
+             FROM items i
+             LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
+             LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
+             LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files WHERE item_id IN ({ph}) GROUP BY item_id) lf ON lf.item_id = i.id
+             LEFT JOIN (SELECT item_id,
+                           SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,
+                           SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END) done,
+                           SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
+                           SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
+                        FROM downloadables WHERE item_id IN ({ph}) GROUP BY item_id) d ON d.item_id = i.id
+             LEFT JOIN (SELECT src, COUNT(*) n FROM relations WHERE src IN ({ph}) GROUP BY src) rs ON rs.src = i.id
+             LEFT JOIN (SELECT dst, COUNT(*) n FROM relations WHERE dst IN ({ph}) GROUP BY dst) rd ON rd.dst = i.id
+             WHERE i.id IN ({ph})"
+        );
+        let mut st = conn.prepare(&sql)?;
+        let mut all_args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
+        all_args.push(&lang);
+        for id in chunk {
+            all_args.push(id);
+        }
+        for s in map_summary_rows(&mut st, all_args.as_slice(), adult)? {
+            map.insert(s.id.clone(), s);
+        }
+    }
+    Ok(map)
+}
+
 pub fn summary(app: &AppRef, id: &str) -> Option<Summary> {
     let adult = adult_regex(&app.cfg().adult_keywords);
     let lang = app.lang();
-    summaries(&app.db(), &lang, &adult, "WHERE i.id = ?2", &[&id]).ok()?.into_iter().next()
+    summaries_for_ids(&app.db(), &lang, &adult, &[id]).ok()?.remove(id)
 }
 
 // ---------- search ----------
@@ -300,6 +356,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         }
     }
 
+    let mut cached_labels: Option<Vec<crate::labels::Label>> = None;
     for term in tokenize(get("q")) {
         let v = term.value.to_lowercase();
         let keep: Box<dyn Fn(&Summary) -> bool> = match term.key.as_deref() {
@@ -318,7 +375,10 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
             }
             Some("label") => {
                 // The label with exactly that name, otherwise every label whose name contains it.
-                let all = crate::labels::list(&db)?;
+                let all = match &cached_labels {
+                    Some(l) => l,
+                    None => cached_labels.insert(crate::labels::list(&db)?),
+                };
                 let exact: Vec<i64> = all.iter().filter(|l| l.name.to_lowercase() == v).map(|l| l.id).collect();
                 let ids: HashSet<i64> = if exact.is_empty() {
                     all.iter().filter(|l| l.name.to_lowercase().contains(&v)).map(|l| l.id).collect()
@@ -416,12 +476,12 @@ static FACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)face[\s_-]*trac
 static QUEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bquest\b|android|クエスト|モバイル").unwrap());
 static MOCHI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)mochifitt|モチフィッタ").unwrap());
 
-fn mini(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: &[String]) -> Result<Vec<Value>> {
-    let mut out = Vec::new();
+fn mini_from_map(map: &HashMap<String, Summary>, ids: &[String]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(ids.len());
     for id in ids {
-        if let Some(s) = summaries(conn, lang, adult, "WHERE i.id = ?2", &[id])?.into_iter().next() {
+        if let Some(s) = map.get(id) {
             // Full summaries: related tiles get the same context menu as grid cards.
-            out.push(serde_json::to_value(&s)?);
+            out.push(serde_json::to_value(s)?);
         }
     }
     Ok(out)
@@ -510,9 +570,11 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
         }
         None => vec![],
     };
-    let avatars = mini(&db, &lang, &adult, &avatar_ids)?;
-    let assets = mini(&db, &lang, &adult, &asset_ids)?;
-    let more = mini(&db, &lang, &adult, &shop_ids)?;
+    let all_rel_ids: Vec<&str> = avatar_ids.iter().chain(asset_ids.iter()).chain(shop_ids.iter()).map(String::as_str).collect();
+    let rel_map = summaries_for_ids(&db, &lang, &adult, &all_rel_ids)?;
+    let avatars = mini_from_map(&rel_map, &avatar_ids)?;
+    let assets = mini_from_map(&rel_map, &asset_ids)?;
+    let more = mini_from_map(&rel_map, &shop_ids)?;
     drop(db);
 
     let desc = description.clone().unwrap_or_default();

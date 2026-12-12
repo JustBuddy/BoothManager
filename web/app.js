@@ -468,7 +468,7 @@ const el = {
   filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
   filters: $('#filters'), empty: $('#empty'), grid: $('#grid'),
 };
-document.documentElement.style.setProperty('--card-size', prefs.size + 'px');
+el.grid.style.setProperty('--card-size', prefs.size + 'px');
 document.body.classList.toggle('adult-blur', prefs.adult === 'blur');
 new ResizeObserver(() => document.documentElement.style.setProperty('--head-h', el.top.offsetHeight + 'px')).observe(el.top);
 
@@ -1263,9 +1263,9 @@ async function bulkFavorite(items, fav) {
 function selMenu() {
   const items = pickedItems();
   return [
-    { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, pickedItems()) },
-    items.some((it) => !it.favorite) && { label: 'Add to favorites', icon: 'star', run: () => bulkFavorite(pickedItems(), true) },
-    items.some((it) => it.favorite) && { label: 'Remove from favorites', icon: 'star', run: () => bulkFavorite(pickedItems(), false) },
+    { label: 'Labels...', icon: 'tag', run: () => openLabelPicker(ctxPoint, items) },
+    items.some((it) => !it.favorite) && { label: 'Add to favorites', icon: 'star', run: () => bulkFavorite(items, true) },
+    items.some((it) => it.favorite) && { label: 'Remove from favorites', icon: 'star', run: () => bulkFavorite(items, false) },
     '-',
     SEL.size < S.items.length && { label: 'Select all', icon: 'check', run: pickAll },
     { label: 'Clear selection', icon: 'x', run: clearPicked },
@@ -1377,13 +1377,17 @@ function syncOrder() {
   btnOrder.setAttribute('aria-label', btnOrder.title + ' (toggle)');
 }
 syncOrder();
+const savePrefsDebounced = debounce(savePrefs, 250);
+let sizeRaf = 0;
 const sizeOut = h('span', { class: 'muted small tnum', text: prefs.size + 'px' });
 const sizeRange = h('input', { type: 'range', min: 160, max: 400, step: 10, value: prefs.size, 'aria-label': 'Card size',
   oninput: () => {
-    prefs.size = +sizeRange.value; sizeOut.textContent = prefs.size + 'px';
-    document.documentElement.style.setProperty('--card-size', prefs.size + 'px');
-    savePrefs();
-  } });
+    prefs.size = +sizeRange.value;
+    sizeOut.textContent = prefs.size + 'px';
+    if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; el.grid.style.setProperty('--card-size', prefs.size + 'px'); });
+    savePrefsDebounced();
+  },
+  onchange: () => savePrefs() });
 const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => {
   prefs.english = !prefs.english; savePrefs(); tglEn.setAttribute('aria-checked', String(prefs.english));
   refreshNames();
@@ -1519,9 +1523,14 @@ function refreshNames() {
   S.items.forEach((it, i) => {
     const c = cells[i]; if (!c) return;
     const n = itemName(it);
-    c.querySelector('.name').textContent = n;
-    c.querySelector('.card').title = n;
-    c.querySelector('.shop').textContent = shopName(it) || ' ';
+    const nameEl = c.querySelector('.name');
+    if (nameEl.textContent !== n) nameEl.textContent = n;
+    const full = fullName(it);
+    const cardEl = c.querySelector('.card');
+    if (cardEl.title !== full) cardEl.title = full;
+    const sh = shopName(it) || ' ';
+    const shopEl = c.querySelector('.shop');
+    if (shopEl.textContent !== sh) shopEl.textContent = sh;
   });
   if (S.detail) renderHead();
 }
@@ -1536,11 +1545,20 @@ function renderGrid() {
   fill(grid);
   const items = S.items;
   let i = 0;
+  // Time-budgeted chunked mount: stay under ~4 ms per frame so 144 Hz scrolling/sorting never drops frames.
   const step = () => {
     if (token !== renderToken) return;
+    const t0 = performance.now();
+    const budget = i === 0 ? 4.5 : 3.8;
+    const maxBatch = i === 0 ? 32 : 48;
     const frag = document.createDocumentFragment();
-    const end = Math.min(i + (i === 0 ? 60 : 120), items.length);
-    for (; i < end; i++) { const c = makeCell(items[i], i); cells.push(c); frag.append(c); }
+    let count = 0;
+    while (i < items.length && count < maxBatch) {
+      const c = makeCell(items[i], i);
+      cells.push(c); frag.append(c);
+      i++; count++;
+      if ((count & 3) === 0 && performance.now() - t0 >= budget) break;
+    }
     grid.append(frag);
     if (i < items.length) requestAnimationFrame(step);
     else grid.style.minHeight = '';
@@ -1611,7 +1629,10 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   S.total = r?.total ?? items.length;
   S.loaded = true;
   renderEmpty(); updateCount();
-  if (!S.idsFull) collectAllIds();
+  if (!S.idsFull) {
+    if (!isFiltered()) S.idsFull = true;
+    else collectAllIds();
+  }
 }
 // Knowing every library id lets descriptions link to in-app items.
 async function collectAllIds() {
@@ -1840,7 +1861,7 @@ async function removeItem(it) {
     toast('success', custom ? 'Deleted. The folder is in the Recycle Bin.' : 'Removed.');
   } catch { /* toasted */ }
 }
-el.grid.addEventListener('mousemove', () => { cells[selIdx]?.classList.remove('sel'); });
+el.grid.addEventListener('mousemove', () => { if (selIdx >= 0) cells[selIdx]?.classList.remove('sel'); });
 function selectCell(i, scroll = true, mark = true) {
   i = Math.max(0, Math.min(cells.length - 1, i));
   if (!cells[i]) return;
@@ -1897,14 +1918,66 @@ function openViewer(images, start, onClose) {
 
 function makeCarousel() {
   const root = h('div', { class: 'car' });
-  const bg = h('img', { class: 'car-bg', alt: '', draggable: 'false', 'aria-hidden': 'true' });
+  const bgA = h('canvas', { class: 'car-bg', width: 128, height: 128, 'aria-hidden': 'true' });
+  const bgB = h('canvas', { class: 'car-bg', width: 128, height: 128, 'aria-hidden': 'true' });
+  const bgs = h('div', { class: 'car-bgs', 'aria-hidden': 'true' }, bgA, bgB);
   const track = h('div', { class: 'car-track' });
   const prev = h('button', { class: 'car-btn prev', type: 'button', 'aria-label': 'Previous image', onclick: () => go(-1) }, icon('chevL'));
   const next = h('button', { class: 'car-btn next', type: 'button', 'aria-label': 'Next image', onclick: () => go(1) }, icon('chevR'));
   const dots = h('div', { class: 'car-dots' });
   const empty = h('div', { class: 'car-empty' }, icon('image'), h('span', { text: 'No images' }));
-  root.append(bg, track, prev, next, dots, empty);
-  let imgs = [], idx = 0, drag = null, lastWheel = 0;
+  root.append(bgs, track, prev, next, dots, empty);
+  let imgs = [], idx = 0, drag = null, lastWheel = 0, bgCur = 0, bgToken = 0, bgSrc = null, bgFadeTimer = 0;
+
+  // Bake the blur once onto a small 128x128 canvas and crossfade two layers via pure GPU opacity.
+  function paintBg(canvas, im) {
+    const ctx = canvas.getContext('2d');
+    if (!ctx || !im.naturalWidth || !im.naturalHeight) return;
+    const w = canvas.width, h = canvas.height, pad = 18;
+    const dw = w + pad * 2, dh = h + pad * 2;
+    const boxRatio = (root.clientWidth || 1) / (root.clientHeight || 1);
+    const imgRatio = im.naturalWidth / im.naturalHeight;
+    let sx = 0, sy = 0, sw = im.naturalWidth, sh = im.naturalHeight;
+    if (imgRatio > boxRatio) { sw = sh * boxRatio; sx = (im.naturalWidth - sw) / 2; }
+    else { sh = sw / boxRatio; sy = (im.naturalHeight - sh) / 2; }
+    ctx.clearRect(0, 0, w, h);
+    ctx.filter = 'blur(9px) brightness(0.45)';
+    ctx.drawImage(im, sx, sy, sw, sh, -pad, -pad, dw, dh);
+    ctx.filter = 'none';
+  }
+  function setBg(src, slideImg) {
+    if (!src) {
+      bgSrc = null; bgToken++; clearTimeout(bgFadeTimer);
+      bgA.classList.remove('on'); bgB.classList.remove('on');
+      return;
+    }
+    if (src === bgSrc) return;
+    bgSrc = src;
+    const tok = ++bgToken;
+    const show = (im) => {
+      if (tok !== bgToken) return;
+      clearTimeout(bgFadeTimer);
+      const layers = [bgA, bgB];
+      const nextIdx = 1 - bgCur;
+      const incoming = layers[nextIdx], outgoing = layers[bgCur];
+      paintBg(incoming, im);
+      // Place incoming on top while still at opacity 0, then fade it in over outgoing (no brightness dip).
+      incoming.style.transition = 'none';
+      incoming.classList.remove('on');
+      bgs.append(incoming);
+      void incoming.offsetWidth;
+      incoming.style.transition = '';
+      incoming.classList.add('on');
+      bgCur = nextIdx;
+      bgFadeTimer = setTimeout(() => { if (bgCur === nextIdx) outgoing.classList.remove('on'); }, 380);
+    };
+    if (slideImg && slideImg.complete && slideImg.naturalWidth > 0) { show(slideImg); return; }
+    const im = slideImg || new Image();
+    if (!slideImg) { im.decoding = 'async'; im.src = src; }
+    const ready = () => { if (im.naturalWidth > 0) show(im); };
+    if (im.decode) im.decode().then(ready, () => im.addEventListener('load', ready, { once: true }));
+    else im.addEventListener('load', ready, { once: true });
+  }
 
   function set(list) {
     // Keep showing the previous first image (e.g. the thumbnail) until the new one has loaded.
@@ -1937,7 +2010,7 @@ function makeCarousel() {
       const im = track.children[i].firstChild;
       if (!im.getAttribute('src')) im.src = imgs[i];
     }
-    if (imgs[idx]) bg.src = imgs[idx]; else bg.removeAttribute('src');
+    setBg(imgs[idx] || null, track.children[idx]?.firstChild || null);
     if (imgs.length <= 14) {
       fill(dots, ...imgs.map((_, i) => h('button', { type: 'button', class: 'dot' + (i === idx ? ' on' : ''), 'aria-label': 'Image ' + (i + 1), onclick: () => goto(i) })));
     } else fill(dots, h('span', { class: 'dot-n', text: `${idx + 1} / ${imgs.length}` }));
@@ -2036,6 +2109,12 @@ function setTab(k, resetScroll = true) {
   prefs.tab = k; savePrefs();
   for (const [kk, b] of Object.entries(M.tabBtns)) { b.classList.toggle('on', kk === k); b.setAttribute('aria-selected', String(kk === k)); }
   M.pFiles.hidden = k !== 'files'; M.pDetails.hidden = k !== 'details'; M.pDesc.hidden = k !== 'desc';
+  // Lazily render tabs only when visible so opening an item with 100+ linked assets never stalls the open frame.
+  if (S.detail) {
+    if (k === 'files' && M.dirtyFiles) { M.dirtyFiles = false; renderFiles(); }
+    else if (k === 'details' && M.dirtyDetails) { M.dirtyDetails = false; renderDetails(); }
+    else if (k === 'desc' && M.dirtyDesc) { M.dirtyDesc = false; renderDesc(); }
+  }
   if (resetScroll) M.body.scrollTop = 0;
 }
 
@@ -2116,19 +2195,20 @@ function renderModal(full) {
   const d = S.detail;
   if (!d || !M.ov) return;
   const scrollTop = M.body.scrollTop;
+  const activeTab = prefs.tab in M.tabBtns ? prefs.tab : 'files';
   const renaming = M.head?.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
   if (full || !renaming) renderHead();
   const key = d.id + '|' + (d.images || []).join('|');
   if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images); }
   M.car.setAdult(d.is_adult);
-  renderFiles();
+  M.dirtyFiles = true;
   const editing = M.pDetails.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
   const dKey = JSON.stringify([d.id, d._stub, d.shop_name, d.shop_name_en, d.avatars, d.assets, d.tags, d.note, d.aliases, d.more_by_shop]);
-  if (full || (!editing && dKey !== M.detailsKey)) { M.detailsKey = dKey; renderDetails(); }
+  if (full || (!editing && dKey !== M.detailsKey)) { M.detailsKey = dKey; M.dirtyDetails = true; }
   const descKey = JSON.stringify([d.id, d._stub, d.description, d.description_en]);
-  if (full || descKey !== M.descKey) { M.descKey = descKey; renderDesc(); }
+  if (full || descKey !== M.descKey) { M.descKey = descKey; M.dirtyDesc = true; }
   { const n = (d.downloadables?.length || 0) + (d.local_files?.length || 0); M.tabBtns.files.querySelector('.tc').textContent = n ? String(n) : ''; }
-  setTab(prefs.tab in M.tabBtns ? prefs.tab : 'files', full);
+  setTab(activeTab, full);
   if (!full) M.body.scrollTop = scrollTop;
 }
 

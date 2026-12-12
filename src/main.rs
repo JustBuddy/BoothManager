@@ -22,7 +22,7 @@ mod sync;
 mod thumbs;
 mod translate;
 mod update;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "window"))]
 mod window;
 
 use anyhow::{Context, Result};
@@ -124,7 +124,7 @@ fn attach_console() {
 
 /// Reports a fatal error where the user can see it: the terminal for commands, a message box otherwise.
 fn fail(e: &anyhow::Error, gui: bool) -> ! {
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "window"))]
     if gui {
         window::error_box(&format!("BoothManager could not start.\n\n{e:#}"));
         std::process::exit(1);
@@ -164,9 +164,9 @@ fn main() {
             }
         }
         Started::Serving { app, url, ui } => match ui {
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "window"))]
             Ui::Window => window::run(rt, app, url),
-            #[cfg(not(windows))]
+            #[cfg(not(all(windows, feature = "window")))]
             Ui::Window => {
                 let _ = open::that_detached(&url);
                 rt.block_on(wait_for_quit(app));
@@ -205,6 +205,7 @@ async fn start(args: Args) -> Result<Started> {
     }
     let conn = db::open(&paths.db).context("opening database/library.db")?;
     let app = App::new(paths, conn, cfg.clone());
+    let _ = db::compact_fts(&app.db(), &app.lang());
 
     if args.headless_sync {
         headless_sync(app).await?;

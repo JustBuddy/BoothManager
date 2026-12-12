@@ -18,6 +18,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         r#"
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
+        PRAGMA auto_vacuum=INCREMENTAL;
         CREATE TABLE IF NOT EXISTS items(
             id TEXT PRIMARY KEY,
             booth_id INTEGER,
@@ -64,12 +65,15 @@ pub fn open(path: &Path) -> Result<Connection> {
             in_card INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS dl_item ON downloadables(item_id);
+        CREATE INDEX IF NOT EXISTS dl_state ON downloadables(state, removed);
+        CREATE INDEX IF NOT EXISTS items_shop ON items(shop_name);
         CREATE TABLE IF NOT EXISTS local_files(
             item_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
             PRIMARY KEY(item_id, name)
         );
         -- src = asset, dst = avatar it is made for
         CREATE TABLE IF NOT EXISTS relations(src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(src, dst));
+        CREATE INDEX IF NOT EXISTS rel_dst ON relations(dst);
         CREATE TABLE IF NOT EXISTS relation_blocks(src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY(src, dst));
         CREATE TABLE IF NOT EXISTS translations(
             src TEXT NOT NULL, lang TEXT NOT NULL, text TEXT NOT NULL, provider TEXT, at INTEGER,
@@ -162,13 +166,82 @@ pub fn reindex(conn: &Connection, id: &str, lang: &str) -> Result<()> {
 }
 
 pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
-    let ids: Vec<String> = conn.prepare("SELECT id FROM items")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    type Row = (String, String, Option<String>, Option<String>, String, String, Option<String>);
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare(
+            "SELECT id, name, shop_name, description, tags, aliases, display_name FROM items",
+        )?;
+        let v = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        v
+    };
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM items_fts", [])?;
-    for id in &ids {
-        reindex(&tx, id, lang)?;
+    {
+        let mut tr_st = tx.prepare("SELECT text FROM translations WHERE src=?1 AND lang=?2")?;
+        let mut ins_st = tx.prepare("INSERT INTO items_fts(id, body) VALUES(?1, ?2)")?;
+        let lookup = |st: &mut rusqlite::Statement, src: &str| -> Option<String> {
+            st.query_row(params![src, lang], |r| r.get(0)).optional().ok().flatten()
+        };
+        for (id, name, shop, desc, tags, aliases, display) in rows {
+            let mut body = Vec::with_capacity(8);
+            body.push(id.clone());
+            if let Some(t) = lookup(&mut tr_st, &name) {
+                body.push(t);
+            }
+            body.push(name);
+            if let Some(d) = display {
+                body.push(d);
+            }
+            if let Some(s) = shop {
+                if let Some(t) = lookup(&mut tr_st, &s) {
+                    body.push(t);
+                }
+                body.push(s);
+            }
+            if let Ok(t) = serde_json::from_str::<Vec<String>>(&tags) {
+                body.extend(t);
+            }
+            if let Ok(a) = serde_json::from_str::<Vec<String>>(&aliases) {
+                body.extend(a);
+            }
+            if let Some(d) = desc {
+                if let Some(t) = lookup(&mut tr_st, &d) {
+                    body.push(t);
+                }
+                body.push(d);
+            }
+            ins_st.execute(params![id, body.join("\n")])?;
+        }
     }
+    let _ = tx.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
     tx.commit()?;
+    Ok(())
+}
+
+/// One-time maintenance for existing databases: merges fragmented FTS5 segments and reclaims dead pages.
+pub fn compact_fts(conn: &Connection, _lang: &str) -> Result<()> {
+    // Also recover if a DB was previously migrated to detail=none (trigram phrase queries need positions).
+    let sql: Option<String> = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE name='items_fts'", [], |r| r.get(0))
+        .optional()?;
+    if sql.as_deref().is_some_and(|s| s.contains("detail=none")) {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS items_fts;
+             CREATE VIRTUAL TABLE items_fts USING fts5(id UNINDEXED, body, tokenize='trigram');",
+        )?;
+        reindex_all(conn, _lang)?;
+        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+        let _ = kv_set(conn, "db_compact_v", "1");
+        return Ok(());
+    }
+    if kv_get(conn, "db_compact_v").as_deref() == Some("1") {
+        return Ok(());
+    }
+    let _ = conn.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
+    let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
+    let _ = kv_set(conn, "db_compact_v", "1");
     Ok(())
 }
 
@@ -200,5 +273,25 @@ mod tests {
         assert_eq!(parse_price("¥500"), (Some(500.0), Some("JPY".into())));
         assert_eq!(parse_price("FREE"), (Some(0.0), Some("JPY".into())));
         assert_eq!(parse_price("12.5 USD"), (Some(12.5), Some("USD".into())));
+    }
+
+    #[test]
+    fn fts_trigram_search_after_compact() {
+        let p = std::env::temp_dir().join(format!("bm-fts-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let conn = open(&p).unwrap();
+        conn.execute(
+            "INSERT INTO items(id, name, shop_name, description, added_at) VALUES('1', 'オリジナル3Dアバター', 'TestShop', 'VRChat Avatar outfit', 1)",
+            [],
+        )
+        .unwrap();
+        reindex_all(&conn, "EN").unwrap();
+        compact_fts(&conn, "EN").unwrap();
+        for q in ["\"avatar\"", "\"アバター\""] {
+            let hit: String = conn.query_row("SELECT id FROM items_fts WHERE items_fts MATCH ?", [q], |r| r.get(0)).unwrap();
+            assert_eq!(hit, "1");
+        }
+        drop(conn);
+        let _ = std::fs::remove_file(&p);
     }
 }

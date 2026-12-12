@@ -219,8 +219,12 @@ pub fn recycle(path: &Path) -> Result<bool> {
     let full = std::path::absolute(path)?;
     let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
+    #[cfg(feature = "window")]
+    let hwnd = crate::window::hwnd() as _;
+    #[cfg(not(feature = "window"))]
+    let hwnd = std::ptr::null_mut();
     let mut op = SHFILEOPSTRUCTW {
-        hwnd: crate::window::hwnd() as _,
+        hwnd,
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: std::ptr::null(),

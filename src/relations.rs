@@ -143,7 +143,7 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
     };
     let avatar_ids: HashSet<&str> = rows.iter().filter(|r| r.is_avatar).map(|r| r.id.as_str()).collect();
 
-    let mut avatars: Vec<Avatar> = Vec::new();
+    let mut avatars: Vec<(String, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
     for r in rows.iter().filter(|r| r.is_avatar) {
         let mut av = Avatar { id: r.id.clone(), groups: vec![], latin: HashSet::new(), cjk: HashSet::new(), kana_words: HashSet::new() };
         let hay = format!("{} {} {}", r.name, r.name_en.as_deref().unwrap_or(""), r.tags.join(" ")).to_lowercase();
@@ -185,15 +185,29 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
                 av.latin.insert(norm(&w));
             }
         }
-        avatars.push(av);
+        let groups_lc: Vec<String> = av.groups.into_iter().map(|g| g.to_lowercase()).collect();
+        let mut latin_single = Vec::new();
+        let mut latin_multi = Vec::new();
+        for t in av.latin {
+            if t.contains(' ') {
+                latin_multi.push(format!(" {t} "));
+            } else {
+                latin_single.push(t);
+            }
+        }
+        let cjk: Vec<String> = av.cjk.into_iter().collect();
+        let kana: Vec<String> = av.kana_words.into_iter().collect();
+        avatars.push((av.id, groups_lc, latin_single, latin_multi, cjk, kana));
     }
 
-    let mut pairs: HashMap<(String, String), &'static str> = HashMap::new();
+    let mut pairs: HashMap<(&str, &str), &'static str> = HashMap::new();
     for r in rows.iter().filter(|r| !r.is_avatar) {
         // 1. Links in the description to avatars in the library.
         for c in ITEM_LINK.captures_iter(&r.description) {
-            if avatar_ids.contains(&c[1]) && c[1] != r.id {
-                pairs.insert((r.id.clone(), c[1].to_string()), "desc");
+            if let Some(&dst) = avatar_ids.get(&c[1]) {
+                if dst != r.id {
+                    pairs.insert((r.id.as_str(), dst), "desc");
+                }
             }
         }
         // 2. Name heuristic.
@@ -207,16 +221,19 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
             r.display_name.as_deref().unwrap_or("")
         );
         let ctx_lower = ctx_raw.to_lowercase();
-        let ctx_norm = format!(" {} ", norm(&ctx_raw));
-        for av in &avatars {
-            let key = (r.id.clone(), av.id.clone());
+        let norm_s = norm(&ctx_raw);
+        let ctx_tokens: HashSet<&str> = norm_s.split_whitespace().collect();
+        let ctx_norm = format!(" {norm_s} ");
+        for (av_id, groups_lc, latin_single, latin_multi, cjk, kana) in &avatars {
+            let key = (r.id.as_str(), av_id.as_str());
             if pairs.contains_key(&key) {
                 continue;
             }
-            let hit = av.groups.iter().any(|g| ctx_lower.contains(&g.to_lowercase()))
-                || av.latin.iter().any(|t| ctx_norm.contains(&format!(" {t} ")))
-                || av.cjk.iter().any(|t| ctx_raw.contains(t.as_str()))
-                || av.kana_words.iter().any(|t| kana_word_in(&ctx_raw, t));
+            let hit = groups_lc.iter().any(|g| ctx_lower.contains(g.as_str()))
+                || latin_single.iter().any(|t| ctx_tokens.contains(t.as_str()))
+                || latin_multi.iter().any(|t| ctx_norm.contains(t.as_str()))
+                || cjk.iter().any(|t| ctx_raw.contains(t.as_str()))
+                || kana.iter().any(|t| kana_word_in(&ctx_raw, t));
             if hit {
                 pairs.insert(key, "auto");
             }
@@ -228,14 +245,18 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         let v = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         v
     };
+    let blocked_ref: HashSet<(&str, &str)> = blocked.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM relations WHERE kind<>'manual'", [])?;
     let mut n = 0;
-    for ((src, dst), kind) in pairs {
-        if blocked.contains(&(src.clone(), dst.clone())) {
-            continue;
+    {
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO relations(src, dst, kind) VALUES(?1,?2,?3)")?;
+        for ((src, dst), kind) in pairs {
+            if blocked_ref.contains(&(src, dst)) {
+                continue;
+            }
+            n += ins.execute(params![src, dst, kind])?;
         }
-        n += tx.execute("INSERT OR IGNORE INTO relations(src, dst, kind) VALUES(?,?,?)", params![src, dst, kind])?;
     }
     tx.commit()?;
     let _ = db::kv_set(conn, "relations_at", &db::now().to_string());

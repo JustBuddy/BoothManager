@@ -18,6 +18,12 @@ static FILENAME_RE: LazyLock<Regex> =
 
 const THUMB_CLASS: &str = "l-library-item-thumbnail";
 
+static SEL_A_HREF: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
+static SEL_THUMB_IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img.l-library-item-thumbnail").unwrap());
+static SEL_IMG: LazyLock<Selector> = LazyLock::new(|| Selector::parse("img").unwrap());
+static SEL_BOLD: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".font-bold, b, strong").unwrap());
+static SEL_GRAY: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".text-text-gray600").unwrap());
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Card {
     pub item_id: u64,
@@ -33,10 +39,6 @@ pub struct Page {
     pub cards: Vec<Card>,
     pub max_page: Option<u32>,
     pub has_next: bool,
-}
-
-fn sel(s: &str) -> Selector {
-    Selector::parse(s).unwrap()
 }
 
 /// Text of an element with whitespace collapsed; text nodes are joined without separators
@@ -58,12 +60,33 @@ fn dl_ids_in(html: &str) -> BTreeSet<i64> {
     DL_RE.captures_iter(html).filter_map(|c| c[1].parse().ok()).collect()
 }
 
+/// Counts distinct downloadable IDs in an element's attributes/descendants, stopping once `limit` is reached.
+fn count_dl_ids_in_el(root: &ElementRef, limit: usize) -> usize {
+    let mut found = HashSet::new();
+    for el in std::iter::once(*root).chain(root.descendants().filter_map(ElementRef::wrap)) {
+        for v in attr_values(&el) {
+            if !v.contains("downloadables/") {
+                continue;
+            }
+            for c in DL_RE.captures_iter(v) {
+                if let Ok(id) = c[1].parse::<i64>() {
+                    found.insert(id);
+                    if found.len() >= limit {
+                        return found.len();
+                    }
+                }
+            }
+        }
+    }
+    found.len()
+}
+
 pub fn parse_page(html: &str) -> Page {
     let doc = Html::parse_document(html);
     let mut page = Page::default();
 
     // Pagination: highest ?page=N linked anywhere, plus rel=next.
-    for a in doc.select(&sel("a[href]")) {
+    for a in doc.select(&SEL_A_HREF) {
         let href = a.value().attr("href").unwrap_or("");
         if let Some(c) = PAGE_RE.captures(href) {
             if let Ok(n) = c[1].parse::<u32>() {
@@ -105,7 +128,7 @@ pub fn merge_card(cards: &mut Vec<Card>, card: Card) {
 fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
     let mut out: Vec<ElementRef> = Vec::new();
     let mut seen = HashSet::new();
-    let thumbs: Vec<ElementRef> = doc.select(&sel(&format!("img.{THUMB_CLASS}"))).collect();
+    let thumbs: Vec<ElementRef> = doc.select(&SEL_THUMB_IMG).collect();
 
     if !thumbs.is_empty() {
         for t in thumbs {
@@ -114,7 +137,13 @@ fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
                 if matches!(anc.value().name(), "body" | "html") {
                     break;
                 }
-                if anc.html().matches(THUMB_CLASS).count() == 1 {
+                let thumb_n = anc
+                    .descendants()
+                    .filter_map(ElementRef::wrap)
+                    .filter(|e| e.value().classes().any(|c| c == THUMB_CLASS))
+                    .take(2)
+                    .count();
+                if thumb_n == 1 {
                     best = Some(anc);
                 } else {
                     break;
@@ -130,7 +159,7 @@ fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
     }
 
     // Fallback (layout without the thumbnail class): BoothDownloader's approach from item links.
-    for a in doc.select(&sel("a[href]")) {
+    for a in doc.select(&SEL_A_HREF) {
         let Some(id) = a.value().attr("href").and_then(|h| ITEM_RE.captures(h)).map(|c| c[1].to_string()) else {
             continue;
         };
@@ -139,8 +168,30 @@ fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
             if matches!(anc.value().name(), "body" | "html") {
                 break;
             }
-            let ids: HashSet<String> = ITEM_RE.captures_iter(&anc.html()).map(|c| c[1].to_string()).collect();
-            if ids.len() == 1 && ids.contains(&id) {
+            let mut only_this = true;
+            let mut has_this = false;
+            for el in anc.descendants().filter_map(ElementRef::wrap) {
+                for v in attr_values(&el) {
+                    if !v.contains("/items/") {
+                        continue;
+                    }
+                    for c in ITEM_RE.captures_iter(v) {
+                        if &c[1] == id {
+                            has_this = true;
+                        } else {
+                            only_this = false;
+                            break;
+                        }
+                    }
+                    if !only_this {
+                        break;
+                    }
+                }
+                if !only_this {
+                    break;
+                }
+            }
+            if has_this && only_this {
                 best = Some(anc);
             } else {
                 break;
@@ -158,9 +209,9 @@ fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
 fn parse_card(card: &ElementRef) -> Option<Card> {
     let html = card.html();
     let thumb = card
-        .select(&sel("img"))
+        .select(&SEL_IMG)
         .find(|i| i.value().classes().any(|c| c == THUMB_CLASS))
-        .or_else(|| card.select(&sel("img")).next())
+        .or_else(|| card.select(&SEL_IMG).next())
         .and_then(|i| {
             i.value()
                 .attr("src")
@@ -177,7 +228,7 @@ fn parse_card(card: &ElementRef) -> Option<Card> {
 
     // Name: longest text among the item links, else the first bold block.
     let mut name: Option<String> = None;
-    for a in card.select(&sel("a[href]")) {
+    for a in card.select(&SEL_A_HREF) {
         if a.value().attr("href").is_some_and(|h| ITEM_RE.is_match(h)) {
             let t = text_of(&a);
             if !t.is_empty() && name.as_ref().is_none_or(|n| t.len() > n.len()) {
@@ -187,14 +238,14 @@ fn parse_card(card: &ElementRef) -> Option<Card> {
     }
     if name.is_none() {
         name = card
-            .select(&sel(".font-bold, b, strong"))
+            .select(&SEL_BOLD)
             .map(|e| text_of(&e))
             .find(|t| !t.is_empty() && !DL_RE.is_match(t));
     }
 
     // Shop: a link to <shop>.booth.pm.
     let mut shop = None;
-    for a in card.select(&sel("a[href]")) {
+    for a in card.select(&SEL_A_HREF) {
         let href = a.value().attr("href").unwrap_or("");
         if let Ok(u) = url::Url::parse(href) {
             if let Some(h) = u.host_str() {
@@ -210,7 +261,7 @@ fn parse_card(card: &ElementRef) -> Option<Card> {
     }
     if shop.is_none() {
         shop = card
-            .select(&sel(".text-text-gray600"))
+            .select(&SEL_GRAY)
             .map(|e| text_of(&e))
             .find(|t| !t.is_empty());
     }
@@ -250,15 +301,14 @@ fn is_filename(t: &str) -> bool {
 fn file_label(anchor: &ElementRef, id: i64, card: &ElementRef) -> Option<String> {
     let mut prev = *anchor;
     for anc in anchor.ancestors().filter_map(ElementRef::wrap) {
-        let ids = dl_ids_in(&anc.html());
-        if ids.len() <= 1 {
+        if count_dl_ids_in_el(&anc, 2) <= 1 {
             if let Some(n) = filename_within(&anc, anchor) {
                 return Some(n);
             }
         } else {
             // The row's wrapper holds other files too: look at preceding siblings of our branch.
             for sib in prev.prev_siblings().filter_map(ElementRef::wrap) {
-                if !dl_ids_in(&sib.html()).is_empty() {
+                if count_dl_ids_in_el(&sib, 1) > 0 {
                     break;
                 }
                 if let Some(n) = filename_within(&sib, anchor) {

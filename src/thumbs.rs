@@ -13,6 +13,10 @@ pub fn thumb_path(app: &AppRef, id: &str) -> PathBuf {
     app.paths.thumbs.join(format!("{}.jpg", safe(id)))
 }
 
+pub fn stamp_path(app: &AppRef, id: &str) -> PathBuf {
+    app.paths.thumbs.join(format!("{}.v", safe(id)))
+}
+
 /// Deletes an item's thumbnail and its version stamp.
 pub fn remove(app: &AppRef, id: &str) {
     let _ = std::fs::remove_file(thumb_path(app, id));
@@ -38,14 +42,14 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
     }
     let src_path = app.paths.item_dir(id).join(&src);
     let img = image::open(&src_path).map_err(|e| anyhow!("{}: {e}", src_path.display()))?;
-    let thumb = square(&img);
+    let thumb = square(&img).to_rgb8();
     let accent = accent_color(&thumb);
     let tmp = out.with_extension("jpg.tmp");
     {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(f);
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 85);
-        thumb.to_rgb8().write_with_encoder(enc)?;
+        thumb.write_with_encoder(enc)?;
     }
     std::fs::rename(&tmp, &out)?;
     std::fs::write(&stamp, v.to_string())?;
@@ -58,15 +62,15 @@ fn square(img: &DynamicImage) -> DynamicImage {
     let s = w.min(h);
     let cropped = img.crop_imm((w - s) / 2, (h - s) / 2, s, s);
     if s > SIZE {
-        cropped.resize_exact(SIZE, SIZE, FilterType::Lanczos3)
+        cropped.resize_exact(SIZE, SIZE, FilterType::CatmullRom)
     } else {
         cropped
     }
 }
 
 /// Most "vivid" common colour: buckets of a 64×64 downscale, scored by count × saturation × value.
-fn accent_color(img: &DynamicImage) -> String {
-    let small = img.resize_exact(64, 64, FilterType::Triangle).to_rgb8();
+fn accent_color(img: &image::RgbImage) -> String {
+    let small = image::imageops::resize(img, 64, 64, FilterType::Triangle);
     let mut buckets: std::collections::HashMap<(u8, u8, u8), (u32, [u64; 3])> = Default::default();
     for p in small.pixels() {
         let [r, g, b] = p.0;
