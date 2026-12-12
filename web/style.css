@@ -801,7 +801,11 @@ body.adult-blur .rel.adult:hover .rel-th, body.adult-blur .rel.adult:focus-visib
 .rank .lbl { margin-bottom: 4px; }
 .rank-row { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; text-align: left; background: none; border: 0; border-radius: 6px; padding: 5px 6px; font-size: 0.8rem; color: #ccc; }
 .rank-row:hover { background: #1c1c21; color: #fff; }
-.rk-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rk-c { color: #888; }
+.rk-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .rk-c { color: #888; align-self: center; }
+.rk-shop { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rk-shop > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rk-ic { flex: none; width: 20px; height: 20px; border-radius: 50%; object-fit: cover; background: #0a0a0c; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1); }
+.rk-ic.ph { width: 14px; height: 14px; margin: 0 3px; background: none; box-shadow: none; color: #6e6e78; }
 .rk-bar { grid-column: 1 / -1; height: 3px; background: #1f1f24; border-radius: 2px; overflow: hidden; }
 .rk-bar i { display: block; height: 100%; background: color-mix(in srgb, var(--primary) 70%, transparent); border-radius: 2px; }
 .about-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }

@@ -4500,9 +4500,12 @@ function secLibrary() {
     const tile = (l, v, sub) => h('div', { class: 'tile' }, h('div', { class: 'tile-v', text: v }), h('div', { class: 'lbl', text: l }), sub ? h('div', { class: 'muted small', text: sub }) : null);
     const spent = Object.entries(st.spent || {});
     const maxBar = (list) => Math.max(1, ...(list || []).map((x) => x.count));
-    const rank = (title, list, onPick) => h('div', { class: 'rank' }, h('div', { class: 'lbl', text: title }),
-      (list || []).length ? (list || []).slice(0, 10).map((x) => h('button', { type: 'button', class: 'rank-row', onclick: () => onPick(x.name) },
-        h('span', { class: 'rk-n', text: x.name }), h('span', { class: 'rk-c tnum', text: String(x.count) }),
+    // withIcon: shop rows, with the shop's icon and translated name.
+    const rank = (title, list, onPick, withIcon) => h('div', { class: 'rank' }, h('div', { class: 'lbl', text: title }),
+      (list || []).length ? (list || []).slice(0, 10).map((x) => h('button', { type: 'button', class: 'rank-row', title: x.name, onclick: () => onPick(x.name) },
+        withIcon ? h('span', { class: 'rk-n rk-shop' }, shopIcon(x.icon, 'rk-ic'), h('span', { text: (prefs.english && x.name_en) || x.name }))
+          : h('span', { class: 'rk-n', text: x.name }),
+        h('span', { class: 'rk-c tnum', text: String(x.count) }),
         h('span', { class: 'rk-bar' }, h('i', { style: `width:${Math.round((x.count / maxBar(list)) * 100)}%` })))) : h('p', { class: 'muted small', text: 'No data yet.' }));
     fill(box, 
       h('div', { class: 'tiles' },
@@ -4514,7 +4517,7 @@ function secLibrary() {
       spent.length ? h('div', { class: 'spend' }, spent.map(([c, n]) => h('div', { class: 'spend-i' }, h('b', { text: fmtMoney(n, c) })))) : h('p', { class: 'muted small', text: 'No price data yet.' }),
       h('p', { class: 'muted small', text: 'Estimated from the current prices on item pages. Free items, gifts you received and items no longer for sale are left out; sales and variations may differ.' }),
       h('div', { class: 'rank-grid' },
-        rank('Top shops', st.top_shops, (n) => { closeSettings(); setQuery('shop:' + quoteVal(n)); }),
+        rank('Top shops', st.top_shops, (n) => { closeSettings(); searchFor('shop:' + quoteVal(n)); }, true),
         rank('Top tags', st.top_tags, (n) => { closeSettings(); setQuery('tag:' + quoteVal(n)); })));
   }).catch(() => fill(box, h('p', { class: 'muted', text: 'Could not load statistics.' })));
   return h('div', {}, secTitle('Library stats'), box);

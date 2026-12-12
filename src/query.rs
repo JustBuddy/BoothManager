@@ -733,6 +733,8 @@ pub fn stats(app: &AppRef) -> Result<Value> {
     let items = summaries(&db, &lang, &adult, "", &[])?;
     let mut spent: HashMap<String, f64> = HashMap::new();
     let mut shops: HashMap<String, i64> = HashMap::new();
+    // Icon and translated name per shop name, for the Top shops list.
+    let mut shop_info: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     let mut tags: HashMap<String, i64> = HashMap::new();
     for i in &items {
         // Gifts were paid for by someone else.
@@ -744,6 +746,13 @@ pub fn stats(app: &AppRef) -> Result<Value> {
         }
         if let Some(s) = &i.shop_name {
             *shops.entry(s.clone()).or_default() += 1;
+            let info = shop_info.entry(s.clone()).or_default();
+            if info.0.is_none() {
+                info.0.clone_from(&i.shop_icon);
+            }
+            if info.1.is_none() {
+                info.1.clone_from(&i.shop_name_en);
+            }
         }
         for t in &i.tags {
             *tags.entry(t.clone()).or_default() += 1;
@@ -758,6 +767,13 @@ pub fn stats(app: &AppRef) -> Result<Value> {
     let file_count: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE removed=0 OR state='done'", [], |r| r.get(0))?;
     let downloaded: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE state='done'", [], |r| r.get(0))?;
     let shop_n = shops.len();
+    let mut top_shops = top(shops, 15);
+    for s in &mut top_shops {
+        if let Some((icon, name_en)) = s["name"].as_str().and_then(|n| shop_info.get(n)) {
+            s["icon"] = json!(icon);
+            s["name_en"] = json!(name_en);
+        }
+    }
     Ok(json!({
         "items": items.len(),
         "avatars": items.iter().filter(|i| i.is_avatar).count(),
@@ -769,7 +785,7 @@ pub fn stats(app: &AppRef) -> Result<Value> {
         "downloaded_files": downloaded,
         "spent": spent,
         "shops": shop_n,
-        "top_shops": top(shops, 15),
+        "top_shops": top_shops,
         "top_tags": top(tags, 30),
         "oldest_purchase_order": items.iter().filter_map(|i| i.library_order).max(),
     }))
