@@ -32,6 +32,9 @@ pub struct Summary {
     pub shop_name: Option<String>,
     pub shop_name_en: Option<String>,
     pub thumb_url: Option<String>,
+    /// Original animated GIF URL when the item's cover is a `.gif` (used for hover animation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumb_anim_url: Option<String>,
     pub accent: Option<String>,
     pub is_avatar: bool,
     pub is_adult: bool,
@@ -101,12 +104,25 @@ LEFT JOIN (SELECT src, COUNT(*) n FROM relations GROUP BY src) rs ON rs.src = i.
 LEFT JOIN (SELECT dst, COUNT(*) n FROM relations GROUP BY dst) rd ON rd.dst = i.id
 ";
 
+fn is_gif_path(s: &str) -> bool {
+    let clean = s.split(['?', '#']).next().unwrap_or(s);
+    clean.to_ascii_lowercase().ends_with(".gif")
+}
+
 fn thumb_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> Option<String> {
     if thumb_src.is_some() {
         return Some(format!("/thumbs/{}.jpg?v={v}", enc(id)));
     }
     let remote: Vec<String> = serde_json::from_str(images).unwrap_or_default();
     remote.into_iter().next().or_else(|| card.clone())
+}
+
+fn thumb_anim_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> Option<String> {
+    if let Some(src) = thumb_src {
+        return is_gif_path(src).then(|| format!("{}?v={v}", media_url(id, src)));
+    }
+    let remote: Vec<String> = serde_json::from_str(images).unwrap_or_default();
+    remote.into_iter().next().or_else(|| card.clone()).filter(|u| is_gif_path(u))
 }
 
 fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql], adult: &Option<Regex>) -> Result<Vec<Summary>> {
@@ -134,8 +150,10 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             "partial"
         };
         let tags: Vec<String> = serde_json::from_str(&r.get::<_, String>(28)?).unwrap_or_default();
+        let thumb_v: i64 = r.get(8)?;
         Ok(Summary {
-            thumb_url: thumb_url(&id, &thumb_src, r.get(8)?, &images, &card),
+            thumb_url: thumb_url(&id, &thumb_src, thumb_v, &images, &card),
+            thumb_anim_url: thumb_anim_url(&id, &thumb_src, thumb_v, &images, &card),
             booth_id: r.get(1)?,
             source: r.get(2)?,
             name_en: r.get(4)?,

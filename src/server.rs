@@ -66,8 +66,10 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/items/{id}/remove", post(remove_item))
         .route("/api/items/add", post(add_item))
         .route("/api/custom", post(create_custom))
+        .route("/api/custom/fetch", post(fetch_custom))
         .route("/api/custom/{id}", post(update_custom))
         .route("/api/custom/{id}/remove-file", post(remove_custom_file))
+        .route("/api/custom/{id}/fetch-image", post(fetch_custom_image))
         .route("/api/items/{id}/upload", post(upload_to_item).layer(DefaultBodyLimit::disable()))
         .route("/api/items/{id}/scan", post(rescan_item))
         .route("/api/items/{id}/relations", post(item_relations))
@@ -785,6 +787,38 @@ async fn window_focus() -> Json<Value> {
     #[cfg(not(all(windows, feature = "window")))]
     let ok = false;
     Json(json!({ "ok": ok }))
+}
+
+/// "Add item" -> Gumroad / Jinxxy / Payhip link: fetches metadata and image URLs to pre-fill the custom item wizard.
+async fn fetch_custom(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let raw = b.get("url").and_then(Value::as_str).unwrap_or("");
+    let fetched = crate::external::fetch(&app, raw).await.map_err(|e| {
+        let msg = format!("{e:#}");
+        let code = if msg.contains("has no item") {
+            StatusCode::NOT_FOUND
+        } else if msg.contains("not a supported link") || msg == "Cancelled." {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
+        ApiError(code, msg)
+    })?;
+    if let Some(id) = &fetched.existing_id {
+        let mut d = query::detail(&app, id)?;
+        d["existing"] = json!(true);
+        return Ok(Json(d));
+    }
+    Ok(Json(serde_json::to_value(fetched).unwrap()))
+}
+
+/// Downloads one remote preview image into a custom item's folder. Body: {url, index?}.
+async fn fetch_custom_image(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
+    let url = b.get("url").and_then(Value::as_str).unwrap_or("");
+    let index = b.get("index").and_then(Value::as_u64).unwrap_or(1) as u32;
+    let r = crate::custom::download_image(&app, &id, url, index)
+        .await
+        .map_err(|e| bad(&format!("{e:#}")))?;
+    Ok(Json(r))
 }
 
 /// "Add item" -> "Custom item": creates the folder and descriptor. Images and files follow via upload.

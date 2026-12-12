@@ -83,7 +83,8 @@ BoothManager brings two ideas together in one package: downloading your library,
 
 ### Adding items
 - Paste a BOOTH link to add an item you didn't buy, such as a free download.
-- Create custom items for things from outside BOOTH. A short wizard asks for a name, images and files. Custom items can be edited later, and deleting one moves its folder to the Recycle Bin.
+- Paste a Gumroad, Jinxxy, or Payhip link to fetch the item's details and preview images straight into the custom item wizard, then attach your downloaded files.
+- Create custom items for things from elsewhere. A short wizard asks for a name, images and files. Custom items can be edited later, and deleting one moves its folder to the Recycle Bin.
 
 ### Importing from BoothDownloader
 - **Settings → Import** brings over an existing BoothDownloader folder, including BoothDownloader-web's translations and aliases. On the same drive, the move is instant.

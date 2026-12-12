@@ -5,24 +5,100 @@ use crate::state::AppRef;
 use std::path::{Component, Path, PathBuf};
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use std::num::NonZeroIsize;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::WindowExtWindows;
-use tao::window::{Icon, Theme, WindowBuilder};
-use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+use tao::window::{Icon, Theme, Window, WindowBuilder};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 enum UserEvent {
     Focus,
     Title(String),
+    FetchPage {
+        id: u64,
+        url: String,
+        title: String,
+        tx: tokio::sync::oneshot::Sender<Result<(String, String), String>>,
+    },
+    FetchResult {
+        id: u64,
+        result: Result<(String, String), String>,
+    },
+    CloseFetch(u64),
+}
+
+struct ActiveFetch {
+    id: u64,
+    // Drop the WebView before its parent HWND.
+    _webview: WebView,
+    window: Window,
+    tx: Option<tokio::sync::oneshot::Sender<Result<(String, String), String>>>,
 }
 
 static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
 /// The app window's HWND (0 = no window), so dialogs opened from server threads can be owned by it.
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static PICKING: AtomicBool = AtomicBool::new(false);
+static FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// True when the native WebView2 window is running (false in `--browser` / `--headless` mode).
+pub fn has_window() -> bool {
+    PROXY.get().is_some()
+}
+
+const FETCH_INIT_JS: &str = r#"(function(){
+  if (!/^https?:$/i.test(location.protocol)) return;
+  let sent = false;
+  function isChallenge() {
+    const t = (document.title || '').trim().toLowerCase();
+    if (t === 'just a moment...' || t.includes('attention required') || t.includes('checking your browser')) return true;
+    if (document.querySelector('#challenge-running, #challenge-stage, #challenge-form, #cf-please-wait, #turnstile-wrapper, iframe[src*="challenges.cloudflare.com"]')) return true;
+    return false;
+  }
+  function send() {
+    if (sent || isChallenge()) return;
+    if (!document.documentElement || !document.body) return;
+    if (document.body.innerText.trim().length < 10 && !document.querySelector('meta[property="og:title"], script[type="application/ld+json"]')) return;
+    sent = true;
+    try {
+      window.ipc.postMessage(JSON.stringify({ url: location.href, html: document.documentElement.outerHTML }));
+    } catch (_) { sent = false; }
+  }
+  function schedule() {
+    if (sent || isChallenge()) return;
+    setTimeout(send, 450);
+  }
+  if (document.readyState === 'complete') schedule();
+  else {
+    window.addEventListener('load', schedule, { once: true });
+    document.addEventListener('DOMContentLoaded', () => setTimeout(send, 900), { once: true });
+  }
+})();"#;
+
+/// Opens a visible WebView2 window for `url` so the user can pass browser verification if prompted,
+/// then returns `(final_url, html)` once the product page finishes loading.
+pub async fn fetch_page(url: &str, store_name: &str) -> Result<(String, String), String> {
+    let proxy = PROXY.get().ok_or_else(|| "No desktop window is running.".to_string())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let id = FETCH_SEQ.fetch_add(1, Ordering::SeqCst);
+    let title = format!("{store_name} — BoothManager (complete verification if prompted)");
+    proxy
+        .lock()
+        .unwrap()
+        .send_event(UserEvent::FetchPage { id, url: url.to_string(), title, tx })
+        .map_err(|_| "Desktop window is closed.".to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Cancelled.".to_string()),
+        Err(_) => {
+            let _ = proxy.lock().unwrap().send_event(UserEvent::CloseFetch(id));
+            Err("Timed out waiting for the page to load.".to_string())
+        }
+    }
+}
 
 /// The app window's HWND, or 0 in browser/headless mode. Used as the owner of system dialogs.
 pub fn hwnd() -> isize {
@@ -147,13 +223,32 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
         }
     };
 
-    event_loop.run(move |event, _, control_flow| {
+    let main_id = window.id();
+    let mut active_fetch: Option<ActiveFetch> = None;
+
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
-        let _ = (&rt, &webview, &ctx);
+        let _ = (&rt, &webview);
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                if active_fetch.as_ref().is_some_and(|f| f.window.id() == window_id) {
+                    if let Some(mut f) = active_fetch.take() {
+                        if let Some(tx) = f.tx.take() {
+                            let _ = tx.send(Err("Cancelled.".to_string()));
+                        }
+                    }
+                    return;
+                }
+                if window_id != main_id {
+                    return;
+                }
                 if busy(&app) && !confirm(window.hwnd(), "Downloads or a sync are still running.\n\nQuit BoothManager anyway? Unfinished downloads continue where they stopped next time.") {
                     return;
+                }
+                if let Some(mut f) = active_fetch.take() {
+                    if let Some(tx) = f.tx.take() {
+                        let _ = tx.send(Err("Cancelled.".to_string()));
+                    }
                 }
                 let size = window.inner_size().to_logical::<f64>(window.scale_factor());
                 let geo = Geometry { width: size.width, height: size.height, maximized: window.is_maximized() };
@@ -170,6 +265,68 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             Event::UserEvent(UserEvent::Title(t)) => {
                 let t = t.trim();
                 window.set_title(if t.is_empty() || t == "BoothManager" { "BoothManager" } else { t });
+            }
+            Event::UserEvent(UserEvent::FetchPage { id, url, title, tx }) => {
+                if active_fetch.is_some() {
+                    let _ = tx.send(Err("Another verification window is already open.".to_string()));
+                    return;
+                }
+                let popup = match WindowBuilder::new()
+                    .with_title(&title)
+                    .with_inner_size(LogicalSize::new(920.0, 680.0))
+                    .with_window_icon(app_icon())
+                    .with_theme(Some(Theme::Dark))
+                    .build(target)
+                {
+                    Ok(w) => w,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Could not open verification window: {e}")));
+                        return;
+                    }
+                };
+                let ipc_proxy = PROXY.get().map(|p| p.lock().unwrap().clone());
+                let pwv = WebViewBuilder::new_with_web_context(&mut ctx)
+                    .with_url(&url)
+                    .with_background_color((0x0b, 0x0b, 0x0d, 255))
+                    .with_initialization_script(FETCH_INIT_JS)
+                    .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+                    .with_ipc_handler(move |req| {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else { return };
+                        let Some(page_url) = v.get("url").and_then(|x| x.as_str()).map(str::to_string) else { return };
+                        let Some(html) = v.get("html").and_then(|x| x.as_str()).map(str::to_string) else { return };
+                        if let Some(p) = &ipc_proxy {
+                            let _ = p.send_event(UserEvent::FetchResult { id, result: Ok((page_url, html)) });
+                        }
+                    })
+                    .build(&popup);
+                match pwv {
+                    Ok(wv) => {
+                        popup.set_focus();
+                        active_fetch = Some(ActiveFetch { id, window: popup, _webview: wv, tx: Some(tx) });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("WebView2 could not load the page: {e}")));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::FetchResult { id, result }) => {
+                if active_fetch.as_ref().is_some_and(|f| f.id == id) {
+                    if let Some(mut f) = active_fetch.take() {
+                        if let Some(tx) = f.tx.take() {
+                            let _ = tx.send(result);
+                        }
+                    }
+                    window.set_focus();
+                }
+            }
+            Event::UserEvent(UserEvent::CloseFetch(id)) => {
+                if active_fetch.as_ref().is_some_and(|f| f.id == id) {
+                    if let Some(mut f) = active_fetch.take() {
+                        if let Some(tx) = f.tx.take() {
+                            let _ = tx.send(Err("Cancelled.".to_string()));
+                        }
+                    }
+                }
             }
             _ => {}
         }

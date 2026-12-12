@@ -557,7 +557,7 @@ el.syncMenuBtn.addEventListener('click', () => togglePop(el.syncMenu, el.syncMen
 el.dlBtn.append(icon('download'), h('span', { class: 'lbl-t', text: 'Downloads' }), h('span', { class: 'badge', hidden: true }));
 el.setBtn.append(icon('settings'), h('span', { class: 'lbl-t', text: 'Settings' }), h('span', { class: 'upd-dot', hidden: true }));
 el.addBtn.append(icon('plus'), h('span', { class: 'lbl-t', text: 'Add item' }));
-el.addBtn.title = 'Add a Booth item by its link (e.g. a free download)';
+el.addBtn.title = 'Add an item by link (Booth, Gumroad, Jinxxy, Payhip) or as a custom item';
 el.filtBtn.append(icon('filter'), h('span', { class: 'lbl-t', text: 'Filters' }), h('span', { class: 'badge', hidden: true }));
 el.conn.append(h('span', { class: 'dot' }), h('span', { class: 'lbl-t', text: 'Disconnected' }));
 el.conn.title = 'Lost connection to BoothManager. Reconnecting...';
@@ -579,12 +579,33 @@ el.setBtn.addEventListener('click', () => openSettings());
 el.addBtn.addEventListener('click', () => openAddItem());
 
 /* ---------- add an item by link ---------- */
+const BOOTH_ADD_RE = /^(?:https?:\/\/)?(?:[\w-]+\.)?booth\.pm\/(?:[a-z]{2}(?:-[a-z]+)?\/)?items\/(\d+)/i;
+const EXTERNAL_STORE_RE = {
+  Gumroad: /^(?:https?:\/\/)?(?:(?:[\w-]+\.)?gumroad\.com\/l\/[^/?#\s]+|(?:www\.)?gum\.co\/[^/?#\s]+)/i,
+  Jinxxy: /^(?:https?:\/\/)?(?:[\w-]+\.)?jinxxy\.com\/(?!market(?:place)?\/|explore\/|search\/|login\/|logout\/|signup\/|register\/|settings\/|account\/|cart\/|checkout\/|library\/|inventory\/|messages\/|notifications\/|about\/|help\/|support\/|terms\/|privacy\/|legal\/|api\/|blog\/|docs\/|creators\/|categories\/|tags\/|wishlist(?:s)?\/|orders\/|dashboard\/|sell\/|pricing\/)[^/?#\s]+\/[^/?#\s]+/i,
+  Payhip: /^(?:https?:\/\/)?(?:[\w-]+\.)?payhip\.com\/(?:[^/?#\s]+\/)?b\/[^/?#\s]+/i,
+};
+function detectExternalStore(raw) {
+  const v = String(raw || '').trim();
+  for (const [name, re] of Object.entries(EXTERNAL_STORE_RE)) if (re.test(v)) return name;
+  return null;
+}
+function customStoreLabel(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'gumroad.com' || host.endsWith('.gumroad.com') || host === 'gum.co' || host === 'www.gum.co') return 'Gumroad';
+    if (host === 'jinxxy.com' || host.endsWith('.jinxxy.com')) return 'Jinxxy';
+    if (host === 'payhip.com' || host.endsWith('.payhip.com')) return 'Payhip';
+  } catch { /* ignore */ }
+  return 'Website';
+}
+
 function openAddItem() {
   const ov = makeOverlay('confirm-ov');
   const layer = { lock: true, close: () => finish() };
   let busy = false;
   function finish() { if (busy) return; removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
-  const input = h('input', { type: 'text', class: 'in', placeholder: 'https://booth.pm/en/items/1234567', 'aria-label': 'Booth item link', autocomplete: 'off', spellcheck: 'false' });
+  const input = h('input', { type: 'text', class: 'in', placeholder: 'Booth, Gumroad, Jinxxy, or Payhip link', 'aria-label': 'Item link', autocomplete: 'off', spellcheck: 'false' });
   const msg = h('div', { class: 'form-msg' });
   const go = h('button', { class: 'btn primary', type: 'button', onclick: () => submit() }, icon('plus'), h('span', { text: 'Add' }));
   const cancel = h('button', { class: 'btn', type: 'button', onclick: () => finish(), text: 'Cancel' });
@@ -592,15 +613,34 @@ function openAddItem() {
   async function submit() {
     const v = input.value.trim();
     if (!v) { input.focus(); return; }
-    if (!/^\d+$/.test(v) && !BOOTH_ITEM_RE.test(v)) { say('That is not a Booth item link.', true); input.focus(); return; }
+    const isBooth = /^\d+$/.test(v) || BOOTH_ADD_RE.test(v);
+    const extStore = isBooth ? null : detectExternalStore(v);
+    if (!isBooth && !extStore) { say('Paste a Booth, Gumroad, Jinxxy, or Payhip item link.', true); input.focus(); return; }
     busy = true; go.disabled = input.disabled = cancel.disabled = true;
-    say('Fetching the item from Booth...');
+    if (isBooth) {
+      say('Fetching the item from Booth...');
+      try {
+        const r = await post('/api/items/add', { url: v }, { quiet: true });
+        busy = false; finish();
+        if (r.existing) toast('info', 'That item is already in your library.');
+        else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
+        openItem(r.id);
+      } catch (e) {
+        busy = false; go.disabled = input.disabled = cancel.disabled = false;
+        say(e.message, true); input.focus();
+      }
+      return;
+    }
+    say(extStore === 'Payhip' ? 'Fetching from Payhip (a verification window may open)...' : `Fetching details from ${extStore}...`);
     try {
-      const r = await post('/api/items/add', { url: v }, { quiet: true });
+      const r = await post('/api/custom/fetch', { url: v }, { quiet: true });
       busy = false; finish();
-      if (r.existing) toast('info', 'That item is already in your library.');
-      else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
-      openItem(r.id);
+      if (r.existing) {
+        toast('info', 'That item is already in your library.');
+        openItem(r.id);
+      } else {
+        openCustomWizard(null, r);
+      }
     } catch (e) {
       busy = false; go.disabled = input.disabled = cancel.disabled = false;
       say(e.message, true); input.focus();
@@ -611,11 +651,11 @@ function openAddItem() {
   ov.append(h('div', { class: 'dialog confirm add-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add an item' },
     h('h3', { text: 'Add an item' }),
     h('div', { class: 'seg add-mode', role: 'tablist' },
-      h('button', { type: 'button', class: 'seg-b on', role: 'tab', 'aria-selected': 'true' }, icon('link'), h('span', { text: 'Booth link' })),
+      h('button', { type: 'button', class: 'seg-b on', role: 'tab', 'aria-selected': 'true' }, icon('link'), h('span', { text: 'From link' })),
       h('button', { type: 'button', class: 'seg-b', role: 'tab', 'aria-selected': 'false', onclick: custom }, icon('edit'), h('span', { text: 'Custom item' }))),
-    h('p', { text: 'Paste a link to any Booth item. Handy for free items, which do not show up in your purchase library. BoothManager fetches the details and images, and downloads the files when your account is connected.' }),
+    h('p', { text: 'Paste a link from Booth, Gumroad, Jinxxy, or Payhip. Booth items are added and downloaded automatically when connected; items from other stores are fetched into the custom item wizard so you can attach your files.' }),
     input, msg,
-    h('p', { class: 'muted small', text: 'Not from Booth? Choose Custom item to add something with your own name, images and files.' }),
+    h('p', { class: 'muted small', text: 'Have something from elsewhere? Choose Custom item to enter your own name, images and files.' }),
     h('div', { class: 'row end' }, cancel, go)));
   backdropClose(ov, () => finish());
   pushLayer(layer); showOv(ov);
@@ -661,17 +701,27 @@ function dropZone({ accept, label, hint, onFiles }) {
 }
 const mediaName = (url) => { try { return decodeURIComponent(String(url).split('?')[0].split('/').pop()); } catch { return ''; } };
 
-// Create (no argument) or edit (an item detail or id) a custom item.
-async function openCustomWizard(edit = null) {
+// Create (no argument), create pre-filled from a store fetch, or edit (an item detail or id) a custom item.
+async function openCustomWizard(edit = null, prefetched = null) {
   if (edit && typeof edit !== 'object') edit = await api('/api/items/' + ipath(edit)).catch(() => null);
   if (edit && edit.source !== 'custom') { toast('error', 'Only custom items can be edited.'); return; }
   const isEdit = !!edit;
   const f = {
-    name: edit?.name || '', author: edit?.shop_name || '', description: edit?.description || '', tags: [...(edit?.tags || [])],
-    is_avatar: !!edit?.is_avatar, is_adult: !!edit?.is_adult, url: edit?.url || '', price: edit?.price || '',
+    name: edit?.name || prefetched?.name || '',
+    author: edit?.shop_name || prefetched?.author || '',
+    shop_url: edit?.shop_url || prefetched?.shop_url || '',
+    description: edit?.description || prefetched?.description || '',
+    tags: [...(edit?.tags || prefetched?.tags || [])],
+    is_avatar: !!(edit ? edit.is_avatar : prefetched?.is_avatar),
+    is_adult: !!(edit ? edit.is_adult : prefetched?.is_adult),
+    url: edit?.url || prefetched?.url || '',
+    price: edit?.price || prefetched?.price || '',
   };
-  // Images: existing ones ({name, src}) and new ones ({file, src: blob url}). Files: existing ({name, size}) and new ({file}).
-  const imgs = (edit?.images || []).filter((u) => String(u).startsWith('/media/')).map((u) => ({ name: mediaName(u), src: u }));
+  // Images: existing ({name, src}), fetched remote ({remoteUrl, src}), and new local ({file, src: blob url}).
+  // Files: existing ({name, size}) and new ({file}).
+  const imgs = isEdit
+    ? (edit?.images || []).filter((u) => String(u).startsWith('/media/')).map((u) => ({ name: mediaName(u), src: u }))
+    : (prefetched?.images || []).map((u) => ({ remoteUrl: u, src: u, name: '' }));
   const files = (edit?.local_files || []).map((x) => ({ name: x.path || x.name, size: x.size }));
   const removed = { images: [], files: [] };
   let createdId = null; // set once the item exists, so a retry after a failed upload updates it instead
@@ -738,16 +788,16 @@ async function openCustomWizard(edit = null) {
   };
   function drawImgs() {
     fill(imgGrid, ...imgs.map((im, i) => h('div', { class: 'wiz-img' + (i === 0 ? ' cover' : '') },
-      h('img', { src: im.src, alt: '', draggable: 'false' }),
+      h('img', { src: im.src, alt: '', draggable: 'false', referrerpolicy: 'no-referrer' }),
       i === 0 ? h('span', { class: 'wiz-cover', text: 'Cover' }) : null,
       h('div', { class: 'wiz-img-a' },
         // New images can be reordered (they are named by position). Existing ones keep their file names.
         !isEdit && i > 0 ? h('button', { type: 'button', class: 'icon-btn', title: 'Make cover', 'aria-label': 'Make cover', onclick: () => { imgs.unshift(...imgs.splice(i, 1)); drawImgs(); } }, icon('star')) : null,
-        h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove image', onclick: () => { const [x] = imgs.splice(i, 1); if (!x.file) removed.images.push(x.name); drawImgs(); } }, icon('x'))))));
+        h('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove image', onclick: () => { const [x] = imgs.splice(i, 1); if (!x.file && !x.remoteUrl) removed.images.push(x.name); drawImgs(); } }, icon('x'))))));
   }
   drawImgs();
   const imagesPane = h('div', {},
-    h('p', { class: 'muted small', text: isEdit ? 'Remove images or add new ones. New images are added after the existing ones.' : 'The first image is the cover shown in the grid. Images are optional.' }),
+    h('p', { class: 'muted small', text: isEdit ? 'Remove images or add new ones. New images are added after the existing ones.' : prefetched && imgs.length ? `Fetched ${plural(imgs.length, 'image', 'images')} from ${prefetched.store_name}. The first image is the cover; remove any you don't want or add your own.` : 'The first image is the cover shown in the grid. Images are optional.' }),
     dropZone({ accept: 'image/png,image/jpeg,image/webp,image/gif', label: 'Add images', hint: 'Click to choose, or drop images here', onFiles: addImages }),
     imgGrid);
 
@@ -770,7 +820,7 @@ async function openCustomWizard(edit = null) {
   }
   drawFiles();
   const filesPane = h('div', {},
-    h('p', { class: 'muted small', text: 'The files that belong to this item, like .unitypackage or .zip. They are copied into the item\'s folder in Assets, and the originals stay where they are.' }),
+    h('p', { class: 'muted small', text: prefetched ? `Files from ${prefetched.store_name} cannot be downloaded automatically. Drop your downloaded .unitypackage, .zip, or other files here (optional — you can also add them later).` : 'The files that belong to this item, like .unitypackage or .zip. They are copied into the item\'s folder in Assets, and the originals stay where they are.' }),
     dropZone({ label: 'Add files', hint: 'Click to choose, or drop files here', onFiles: addFiles }),
     fileList);
 
@@ -781,15 +831,21 @@ async function openCustomWizard(edit = null) {
   function drawReview() {
     const row = (k, v) => h('div', { class: 'wr' }, h('span', { class: 'muted', text: k }), h('span', { text: v || '-' }));
     const newImgs = imgs.filter((x) => x.file).length;
+    const remoteImgs = imgs.filter((x) => x.remoteUrl).length;
     const newFiles = files.filter((x) => x.file);
+    const imgDetails = [];
+    if (remoteImgs) imgDetails.push(`${remoteImgs} to download`);
+    if (isEdit && newImgs) imgDetails.push(`${newImgs} new`);
+    else if (!isEdit && remoteImgs && newImgs) imgDetails.push(`${newImgs} local`);
+    if (isEdit && removed.images.length) imgDetails.push(`${removed.images.length} removed`);
     fill(reviewPane,
       h('div', { class: 'wiz-sum' },
-        imgs[0] ? h('img', { src: imgs[0].src, alt: '' }) : h('div', { class: 'ph' }, icon('image')),
+        imgs[0] ? h('img', { src: imgs[0].src, alt: '', referrerpolicy: 'no-referrer' }) : h('div', { class: 'ph' }, icon('image')),
         h('div', { class: 'wiz-sum-t' },
           h('b', { text: f.name.trim() || '(no name)' }),
           row('Creator', f.author.trim()), row('Type', f.is_avatar ? 'Avatar' : 'Asset'),
           row('Tags', f.tags.join(', ')), row('Link', f.url.trim()), f.is_adult ? row('Adult', 'Yes') : null)),
-      h('div', { class: 'wr' }, h('span', { class: 'muted', text: 'Images' }), h('span', { text: String(imgs.length) + (isEdit && (newImgs || removed.images.length) ? ` (${newImgs} new, ${removed.images.length} removed)` : '') })),
+      h('div', { class: 'wr' }, h('span', { class: 'muted', text: 'Images' }), h('span', { text: String(imgs.length) + (imgDetails.length ? ` (${imgDetails.join(', ')})` : '') })),
       h('div', { class: 'wr' }, h('span', { class: 'muted', text: 'Files' }), h('span', { text: `${files.length}` + (newFiles.length ? `, ${fmtBytes(totalNew())} to copy` : '') + (isEdit && removed.files.length ? `, ${removed.files.length} removed` : '') })),
       isEdit && (removed.images.length || removed.files.length) ? h('p', { class: 'muted small', text: 'Removed images and files go to the Recycle Bin.' }) : null,
       h('div', { class: 'wiz-prog', hidden: !busy }, progBar, progText));
@@ -822,11 +878,15 @@ async function openCustomWizard(edit = null) {
     drawReview();
     const payload = { name: f.name.trim(), author: f.author.trim(), description: f.description.trim(), tags: f.tags,
       is_avatar: f.is_avatar, is_adult: f.is_adult, url: f.url.trim(), price: f.price.trim() };
+    if (f.shop_url.trim()) payload.shop_url = f.shop_url.trim();
+    const pendingImgs = imgs.filter((x) => x.file || x.remoteUrl);
+    const remoteTotal = imgs.filter((x) => x.remoteUrl).length;
     const newImgs = imgs.filter((x) => x.file);
     const newFiles = files.filter((x) => x.file);
     const total = newImgs.reduce((a, x) => a + x.file.size, 0) + totalNew();
     let sent = 0;
-    const status = (t) => { progText.textContent = t; setBar(progBar, sent, total); };
+    let skippedImgs = 0;
+    const status = (t, curVal = sent, maxVal = total) => { progText.textContent = t; setBar(progBar, curVal, maxVal); };
     let id = edit?.id || createdId;
     try {
       status(id ? 'Saving details...' : 'Creating the item...');
@@ -836,18 +896,43 @@ async function openCustomWizard(edit = null) {
       // New images are numbered after the highest imageN, removed ones included: reusing a removed
       // image's name would show the old picture from the browser cache.
       const num = (n) => +(/^image(\d+)\./i.exec(n)?.[1] || 0);
-      let idx = Math.max(0, ...imgs.filter((x) => !x.file).map((x) => num(x.name)), ...removed.images.map(num));
+      let idx = Math.max(0, ...imgs.filter((x) => !x.file && !x.remoteUrl).map((x) => num(x.name)), ...removed.images.map(num));
       while (removed.images.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'image', name: removed.images[0] }, { quiet: true }); removed.images.shift(); }
       while (removed.files.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'file', name: removed.files[0] }, { quiet: true }); removed.files.shift(); }
-      const jobs = [...newImgs.map((x) => ['image', x, ++idx]), ...newFiles.map((x) => ['file', x, null])];
-      for (const [kind, entry, index] of jobs) {
+      let remoteDone = 0;
+      for (const entry of pendingImgs) {
+        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
+        const index = ++idx;
+        if (entry.remoteUrl) {
+          remoteDone++;
+          status(`Downloading image ${remoteDone} of ${remoteTotal}...`, remoteDone - 1, remoteTotal);
+          try {
+            const dl = await post(`/api/custom/${ipath(id)}/fetch-image`, { url: entry.remoteUrl, index }, { quiet: true });
+            delete entry.remoteUrl;
+            entry.name = dl?.name || entry.name;
+          } catch {
+            skippedImgs++;
+          }
+          setBar(progBar, remoteDone, remoteTotal);
+        } else if (entry.file) {
+          const base = sent;
+          const file = entry.file;
+          status(`Copying ${file.name} (${fmtBytes(file.size)})...`);
+          current = uploadToItem(id, 'image', file, index, (n) => { sent = base + n; setBar(progBar, sent, total); });
+          const up = await current;
+          delete entry.file;
+          entry.name = up?.name || entry.name;
+          sent = base + file.size;
+        }
+      }
+      for (const entry of newFiles) {
         if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
         const base = sent;
         const file = entry.file;
         status(`Copying ${file.name} (${fmtBytes(file.size)})...`);
-        current = uploadToItem(id, kind, file, index, (n) => { sent = base + n; setBar(progBar, sent, total); });
+        current = uploadToItem(id, 'file', file, null, (n) => { sent = base + n; setBar(progBar, sent, total); });
         const up = await current;
-        // Arrived: from now on it counts as an existing image/file (a retry won't send it again).
+        // Arrived: from now on it counts as an existing file (a retry won't send it again).
         delete entry.file;
         entry.name = up?.name || entry.name;
         sent = base + file.size;
@@ -856,7 +941,8 @@ async function openCustomWizard(edit = null) {
       status('Finishing...');
       await post(`/api/items/${ipath(id)}/scan`, {}, { quiet: true });
       busy = false; close(true);
-      toast('success', isEdit ? 'Changes saved.' : `Created "${payload.name}".`);
+      if (skippedImgs) toast('warn', `Created "${payload.name}", but ${plural(skippedImgs, 'image', 'images')} could not be downloaded.`);
+      else toast('success', isEdit ? 'Changes saved.' : `Created "${payload.name}".`);
       if (!isEdit && createdId && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) setDetail(d); }
       else if (isEdit && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) { setDetail(d); patchCard(d); } }
       else openItem(id);
@@ -871,8 +957,15 @@ async function openCustomWizard(edit = null) {
     }
   }
 
-  ov.append(h('div', { class: 'dialog wiz', role: 'dialog', 'aria-modal': 'true', 'aria-label': isEdit ? 'Edit custom item' : 'New custom item' },
-    h('h3', { text: isEdit ? 'Edit custom item' : 'New custom item' }),
+  const wizTitle = isEdit ? 'Edit custom item' : prefetched ? `Add from ${prefetched.store_name}` : 'New custom item';
+  const banner = prefetched
+    ? h('div', { class: 'wiz-note' + (prefetched.warning ? ' warn' : '') },
+      h('span', { text: prefetched.warning || `Fetched from ${prefetched.store_name}. Review details or images, then attach your downloaded files.` }),
+      !prefetched.warning ? h('button', { type: 'button', class: 'btn sm', onclick: () => go(2), text: 'Attach files' }) : null)
+    : null;
+  ov.append(h('div', { class: 'dialog wiz', role: 'dialog', 'aria-modal': 'true', 'aria-label': wizTitle },
+    h('h3', { text: wizTitle }),
+    banner,
     stepper, body, msg,
     h('div', { class: 'row end' }, cancel, h('span', { class: 'grow' }), back, next)));
   backdropClose(ov, () => close());
@@ -1494,6 +1587,39 @@ function ensureGlow(cell) {
   const src = it && imgSrc(it.thumb_url);
   if (src) cell.prepend(h('img', { class: 'glow', src, alt: '', draggable: 'false', 'aria-hidden': 'true' }));
 }
+function startGif(cell) {
+  const it = S.items[+cell.dataset.idx];
+  const anim = it && imgSrc(it.thumb_anim_url);
+  if (!anim || anim === imgSrc(it.thumb_url)) return;
+  if (cell._animTimer) { clearTimeout(cell._animTimer); cell._animTimer = null; }
+  if (cell._anim) {
+    if (cell._anim.dataset.src === anim) {
+      if (cell._anim.complete && cell._anim.naturalWidth > 0) cell._anim.classList.add('loaded');
+      return;
+    }
+    cell._anim.remove();
+    cell._anim = null;
+  }
+  const thumb = cell.querySelector('.thumb');
+  if (!thumb) return;
+  const img = h('img', { class: 'th th-anim', alt: '', decoding: 'async', draggable: 'false', dataset: { src: anim } });
+  const show = () => requestAnimationFrame(() => { if (cell._anim === img && !cell._animTimer) img.classList.add('loaded'); });
+  img.onload = show;
+  img.onerror = () => { if (cell._anim === img) { clearTimeout(cell._animTimer); cell._animTimer = null; img.remove(); cell._anim = null; } };
+  cell._anim = img;
+  thumb.insertBefore(img, thumb.querySelector('.bdgs'));
+  img.src = anim;
+  if (img.complete && img.naturalWidth > 0) show();
+}
+function stopGif(cell) {
+  if (!cell._anim || cell._animTimer) return;
+  const img = cell._anim;
+  img.classList.remove('loaded');
+  cell._animTimer = setTimeout(() => {
+    cell._animTimer = null;
+    if (cell._anim === img) { img.remove(); cell._anim = null; }
+  }, 240);
+}
 function replaceCell(idx) {
   const n = makeCell(S.items[idx], idx);
   const old = cells[idx];
@@ -1513,6 +1639,18 @@ function replaceCell(idx) {
     if (oldGlow && oldImg && oldImg.dataset.src === imgSrc(S.items[idx]?.thumb_url)) {
       n._glow = true;
       n.prepend(oldGlow);
+    }
+    if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; old._anim?.remove(); old._anim = null; }
+    const oldAnim = old._anim;
+    const newAnimSrc = imgSrc(S.items[idx]?.thumb_anim_url);
+    if (oldAnim && oldAnim.dataset.src === newAnimSrc) {
+      const nThumb = n.querySelector('.thumb');
+      if (nThumb) {
+        n._anim = oldAnim;
+        nThumb.insertBefore(oldAnim, nThumb.querySelector('.bdgs'));
+      }
+    } else if (old.matches(':hover') && newAnimSrc) {
+      startGif(n);
     }
     old.replaceWith(n);
     if (focused) n.focus({ preventScroll: true });
@@ -1568,7 +1706,7 @@ function renderGrid() {
 const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
   'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'delisted', 'related_count', 'display_name', 'labels'];
 // Left out of the JSON when empty, so a missing key means "none".
-const OPTIONAL_KEYS = ['short_name', 'short_name_ja'];
+const OPTIONAL_KEYS = ['short_name', 'short_name_ja', 'thumb_anim_url'];
 function patchCard(d) {
   const i = S.items.findIndex((x) => x.id === d.id);
   if (i < 0) return;
@@ -1716,7 +1854,17 @@ el.grid.addEventListener('click', (e) => {
 });
 // Shift+click would select page text.
 el.grid.addEventListener('mousedown', (e) => { if (e.shiftKey && e.target.closest('.cell')) e.preventDefault(); });
-el.grid.addEventListener('mouseover', (e) => { const c = e.target.closest('.cell'); if (c) ensureGlow(c); });
+el.grid.addEventListener('mouseover', (e) => {
+  const c = e.target.closest('.cell');
+  if (!c || (e.relatedTarget && c.contains(e.relatedTarget))) return;
+  ensureGlow(c);
+  startGif(c);
+});
+el.grid.addEventListener('mouseout', (e) => {
+  const c = e.target.closest('.cell');
+  if (!c || (e.relatedTarget && c.contains(e.relatedTarget))) return;
+  stopGif(c);
+});
 el.grid.addEventListener('contextmenu', (e) => {
   const c = e.target.closest('.cell');
   const it = c && S.items[+c.dataset.idx];
@@ -2233,7 +2381,7 @@ function renderHead() {
   if (f.mochi) feats.push(h('span', { class: 'feat', text: 'MochiFitter' }));
   if (d.vrc_avatar) feats.push(extLink(d.vrc_avatar, ['VRChat avatar', icon('external')], 'feat link'));
   if (d.vrc_world) feats.push(extLink(d.vrc_world, ['VRChat world', icon('external')], 'feat link'));
-  if (d.url) feats.push(extLink(d.url, [d.source === 'custom' ? 'Website' : 'Booth page', icon('external')], 'feat link'));
+  if (d.url) feats.push(extLink(d.url, [d.source === 'custom' ? customStoreLabel(d.url) : 'Booth page', icon('external')], 'feat link'));
 
   const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
     title: d.favorite ? 'Remove from favorites' : 'Add to favorites', disabled: d._stub, onclick: async () => {

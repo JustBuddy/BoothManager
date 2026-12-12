@@ -245,23 +245,59 @@ pub fn compact_fts(conn: &Connection, _lang: &str) -> Result<()> {
     Ok(())
 }
 
-/// Parses "1,250 JPY", "¥500", "FREE" into (value, currency).
+/// Parses "1,250 JPY", "¥500", "$25", "€14.50", "12.5 USD", "FREE" into (value, currency).
 pub fn parse_price(p: &str) -> (Option<f64>, Option<String>) {
     let t = p.trim();
     if t.is_empty() {
         return (None, None);
     }
-    if t.to_ascii_lowercase().contains("free") || t == "0" {
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("free") {
         return (Some(0.0), Some("JPY".into()));
     }
-    let cleaned: String = t.replace([',', '¥', '￥'], "");
-    let num: String = cleaned.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || c.is_whitespace()).collect();
-    let rest = cleaned[num.len()..].trim();
-    let cur: String = rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    (
-        num.trim().parse().ok(),
-        Some(if cur.is_empty() { "JPY".into() } else { cur.to_ascii_uppercase() }),
-    )
+    // Detect currency symbol if present (checked before stripping symbols).
+    let sym_cur = if t.contains("CA$") || t.contains("C$") {
+        Some("CAD")
+    } else if t.contains("A$") || t.contains("AU$") {
+        Some("AUD")
+    } else if t.contains('$') {
+        Some("USD")
+    } else if t.contains('€') {
+        Some("EUR")
+    } else if t.contains('£') {
+        Some("GBP")
+    } else if t.contains('₩') {
+        Some("KRW")
+    } else if t.contains('¥') || t.contains('￥') {
+        Some("JPY")
+    } else {
+        None
+    };
+    let cleaned = t.replace(',', "").replace(['¥', '￥', '$', '€', '£', '₩', '+'], " ");
+    let mut num_str: Option<&str> = None;
+    let mut code_str: Option<&str> = None;
+    for tok in cleaned.split_whitespace() {
+        if num_str.is_none() && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let n: &str = tok.trim_end_matches(|c: char| !c.is_ascii_digit() && c != '.');
+            if !n.is_empty() && n.parse::<f64>().is_ok() {
+                num_str = Some(n);
+                let tail = &tok[n.len()..];
+                if tail.len() == 3 && tail.chars().all(|c| c.is_ascii_alphabetic()) {
+                    code_str = Some(tail);
+                }
+                continue;
+            }
+        }
+        if code_str.is_none() && tok.len() == 3 && tok.chars().all(|c| c.is_ascii_alphabetic()) {
+            code_str = Some(tok);
+        }
+    }
+    let val = num_str.and_then(|n| n.parse::<f64>().ok());
+    let cur = code_str
+        .map(|c| c.to_ascii_uppercase())
+        .or_else(|| sym_cur.map(str::to_string))
+        .unwrap_or_else(|| "JPY".into());
+    (val, Some(cur))
 }
 
 #[cfg(test)]
@@ -273,6 +309,11 @@ mod tests {
         assert_eq!(parse_price("¥500"), (Some(500.0), Some("JPY".into())));
         assert_eq!(parse_price("FREE"), (Some(0.0), Some("JPY".into())));
         assert_eq!(parse_price("12.5 USD"), (Some(12.5), Some("USD".into())));
+        assert_eq!(parse_price("$40"), (Some(40.0), Some("USD".into())));
+        assert_eq!(parse_price("$12.50+"), (Some(12.5), Some("USD".into())));
+        assert_eq!(parse_price("€14"), (Some(14.0), Some("EUR".into())));
+        assert_eq!(parse_price("£9.99"), (Some(9.99), Some("GBP".into())));
+        assert_eq!(parse_price("USD 25"), (Some(25.0), Some("USD".into())));
     }
 
     #[test]

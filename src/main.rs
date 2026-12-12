@@ -8,6 +8,7 @@ mod config;
 mod custom;
 mod db;
 mod downloads;
+mod external;
 mod import;
 mod items;
 mod labels;

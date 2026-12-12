@@ -1,4 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0891b2"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">B</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d1d23"/>
+      <stop offset="1" stop-color="#0b0b0d"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdda0d" stop-opacity=".55"/>
+      <stop offset=".45" stop-color="#ffffff" stop-opacity=".07"/>
+      <stop offset="1" stop-color="#fdda0d" stop-opacity=".12"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="128" cy="132" r="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fdda0d" stop-opacity=".22"/>
+      <stop offset=".6" stop-color="#fdda0d" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#fdda0d" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="fTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff3a1"/>
+      <stop offset="1" stop-color="#ffe54a"/>
+    </linearGradient>
+    <linearGradient id="fLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdda0d"/>
+      <stop offset="1" stop-color="#e9c200"/>
+    </linearGradient>
+    <linearGradient id="fRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9a000"/>
+      <stop offset="1" stop-color="#a98500"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#bg)"/>
+  <rect x="4" y="4" width="248" height="248" rx="58" fill="url(#glow)"/>
+  <rect x="5.5" y="5.5" width="245" height="245" rx="56.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+  <g stroke-linejoin="round" stroke-width="10.0">
+    <polygon points="128.00,45.12 187.54,79.50 128.00,113.88 68.46,79.50" fill="url(#fTop)" stroke="url(#fTop)"/>
+    <polygon points="57.96,97.69 117.50,132.06 117.50,200.81 57.96,166.44" fill="url(#fLeft)" stroke="url(#fLeft)"/>
+    <polygon points="138.50,132.06 198.04,97.69 198.04,166.44 138.50,200.81" fill="url(#fRight)" stroke="url(#fRight)"/>
+  </g>
+  <polygon points="117.96,128.00 138.04,128.00 138.04,154.83 168.92,154.83 128.00,200.40 87.08,154.83 117.96,154.83" fill="#0b0b0d" stroke="#0b0b0d" stroke-width="6" stroke-linejoin="round"/>
 </svg>

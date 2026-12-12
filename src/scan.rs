@@ -254,12 +254,13 @@ fn apply_descriptor(db: &rusqlite::Connection, id: &str, d: &Value) -> Result<()
         .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     db.execute(
-        "UPDATE items SET source='custom', name=?2, shop_name=?3, description=?4, tags=?5, is_avatar=?6, is_adult=?7,
-            price=?8, price_value=?9, price_currency=?10, url=?11, wish_count=?12, meta_at=?13 WHERE id=?1",
+        "UPDATE items SET source='custom', name=?2, shop_name=?3, shop_url=?4, description=?5, tags=?6, is_avatar=?7, is_adult=?8,
+            price=?9, price_value=?10, price_currency=?11, url=?12, wish_count=?13, meta_at=?14 WHERE id=?1",
         params![
             id,
             s("name").unwrap_or_else(|| id.to_string()),
             s("author"),
+            s("shop_url").or_else(|| s("author_url")),
             s("description"),
             serde_json::to_string(&tags)?,
             d.get("is_avatar").and_then(Value::as_bool).unwrap_or(false),

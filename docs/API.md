@@ -27,6 +27,7 @@ interface ItemSummary {
   shop_name: string | null;
   shop_name_en: string | null;
   thumb_url: string | null;  // "/thumbs/<id>.jpg?v=..", null when no image at all
+  thumb_anim_url?: string;   // "/media/<id>/<file>.gif?v=.." when the cover is a GIF (for hover animation)
   accent: string | null;     // "#aabbcc" accent colour from the thumbnail
   is_avatar: boolean;
   is_adult: boolean;
@@ -187,9 +188,12 @@ Every change sends a `labels` event (`{labels: Label[]}`); changes that affect i
 
 ### Custom items
 Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloader format), images in the folder root and files in `Binary/`.
-- `POST /api/custom` body `{name: string, author?, description?, tags?: string[], is_avatar?, is_adult?, url?, price?}` → `ItemDetail`.
-  Creates the folder and descriptor; the id is `custom.<slug of the name>`. 400 without a name or for a `url` that isn't http(s).
+- `POST /api/custom/fetch` body `{url: string}` → fetched store metadata `{store: "gumroad" | "jinxxy" | "payhip", store_name, url, name, author, shop_url, description, tags, is_avatar, is_adult, price, images: string[], warning?: string}`, or `ItemDetail & {existing: true}` when an item with the same URL is already in the library.
+  Fetches product details and preview image URLs from Gumroad, Jinxxy, or Payhip to pre-fill the custom item wizard. On Windows desktop mode, if a store responds with a Cloudflare verification page, opens a visible WebView2 window so the user can complete verification; in browser/headless mode returns a pre-filled `url` with `warning`. 400 for unsupported URLs or cancelled verification, 404 when the store has no such item.
+- `POST /api/custom` body `{name: string, author?, shop_url?, description?, tags?: string[], is_avatar?, is_adult?, url?, price?}` → `ItemDetail`.
+  Creates the folder and descriptor; the id is `<creator>.<asset>` (or `custom.<asset>` without a creator), with `-2`, `-3`, … appended on collision. 400 without a name or for a `url`/`shop_url` that isn't http(s).
 - `POST /api/custom/:id` body: same fields, any subset → `ItemDetail`. Updates the descriptor (other descriptor keys are kept).
+- `POST /api/custom/:id/fetch-image` body `{url: string, index?: number}` → `{name: string, size: number}`. Downloads one remote image into the custom item's folder as `image<index>.<ext>` (format detected from file header / Content-Type, max 30 MB).
 - `POST /api/custom/:id/remove-file` body `{kind: "image" | "file", name: string}` → `{ok: true}`. Moves one image (folder root)
   or file (`Binary/`, may include sub folders) to the Recycle Bin. Path traversal is rejected.
 - `POST /api/items/:id/open` → `{ok: true}`. Opens the item folder in the file manager.

@@ -9,22 +9,42 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 
-/// Builds a folder id from the name: `custom.<slug>`, unique in Assets. Never all digits, so it can't
-/// be mistaken for a Booth item id.
-fn make_id(app: &AppRef, name: &str) -> String {
+fn slugify(s: &str, max: usize) -> String {
     let mut slug = String::new();
-    for c in name.chars().flat_map(char::to_lowercase) {
+    for c in s.chars().flat_map(char::to_lowercase) {
         if c.is_ascii_alphanumeric() {
             slug.push(c);
         } else if !slug.ends_with('-') && !slug.is_empty() {
             slug.push('-');
         }
-        if slug.len() >= 40 {
+        if slug.len() >= max {
             break;
         }
     }
-    let slug = slug.trim_matches('-');
-    let base = if slug.is_empty() { format!("custom.{}", crate::db::now()) } else { format!("custom.{slug}") };
+    slug.trim_matches('-').to_string()
+}
+
+fn is_windows_reserved(stem: &str) -> bool {
+    let u = stem.to_ascii_uppercase();
+    matches!(u.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((u.starts_with("COM") || u.starts_with("LPT")) && u.len() == 4 && u.as_bytes()[3].is_ascii_digit())
+}
+
+fn make_id_base(author: Option<&str>, name: &str) -> String {
+    let creator = author.map(|a| slugify(a, 30)).filter(|s| !s.is_empty() && !is_windows_reserved(s));
+    let prefix = creator.as_deref().unwrap_or("custom");
+    let asset = slugify(name, 40);
+    if asset.is_empty() {
+        format!("{prefix}.{}", crate::db::now())
+    } else {
+        format!("{prefix}.{asset}")
+    }
+}
+
+/// Builds a folder id `<creator>.<asset>` (or `custom.<asset>` without a creator), unique in Assets.
+/// Always contains a dot, so it can never be mistaken for a numeric Booth item id.
+fn make_id(app: &AppRef, author: Option<&str>, name: &str) -> String {
+    let base = make_id_base(author, name);
     let taken = |id: &str| app.paths.item_dir(id).exists() || app.db().query_row("SELECT 1 FROM items WHERE id=?", [id], |_| Ok(())).is_ok();
     if !taken(&base) {
         return base;
@@ -50,7 +70,7 @@ fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
             bail!("The link has to start with https:// or http://");
         }
     }
-    let d = json!({
+    let mut d = json!({
         "name": name,
         "author": text(b, "author", 200),
         "description": text(b, "description", 50_000),
@@ -59,8 +79,20 @@ fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
         "is_adult": b.get("is_adult").and_then(Value::as_bool).unwrap_or(false),
         "url": url,
         "price": text(b, "price", 40),
-    });
-    Ok(d.as_object().cloned().unwrap_or_default())
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    if b.get("shop_url").is_some() {
+        let su = text(b, "shop_url", 2000);
+        if let Some(u) = &su {
+            if !(u.starts_with("https://") || u.starts_with("http://")) {
+                bail!("The shop link has to start with https:// or http://");
+            }
+        }
+        d.insert("shop_url".into(), match su { Some(s) => Value::String(s), None => Value::Null });
+    }
+    Ok(d)
 }
 
 /// Merges the wizard's fields into a descriptor. Empty optional fields are dropped, so the file stays
@@ -79,10 +111,11 @@ fn merge(into: &mut serde_json::Map<String, Value>, f: serde_json::Map<String, V
 pub fn create(app: &AppRef, b: &Value) -> Result<String> {
     let f = fields(b)?;
     let name = f.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+    let author = f.get("author").and_then(Value::as_str).map(str::to_string);
     let mut d = serde_json::Map::new();
     merge(&mut d, f);
     d.insert("related_booth_ids".into(), json!([]));
-    let id = make_id(app, &name);
+    let id = make_id(app, author.as_deref(), &name);
     let dir = app.paths.item_dir(&id);
     std::fs::create_dir_all(dir.join("Binary"))?;
     std::fs::write(dir.join("item_descriptor.json"), serde_json::to_string_pretty(&d)?)?;
@@ -209,6 +242,84 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
     Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size }))
 }
 
+/// Sniffs a supported image format from its header bytes (or Content-Type as fallback).
+fn detect_image_ext(bytes: &[u8], content_type: &str) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(b"\xFF\xD8\xFF") {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("gif");
+    }
+    let ct = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+/// Downloads a remote image URL into a custom item's folder as `image<index>.<ext>`.
+pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Result<Value> {
+    const MAX_BYTES: usize = 30 * 1024 * 1024;
+    let dir = custom_dir(app, id)?;
+    let parsed = url::Url::parse(url.trim()).context("Invalid image URL.")?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        bail!("Image URL must use https:// or http://.");
+    }
+    if let Some(host) = parsed.host_str() {
+        let h = host.to_ascii_lowercase();
+        if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" || h.ends_with(".local") {
+            bail!("Refusing to fetch image from local host.");
+        }
+    }
+    let resp = app
+        .booth
+        .anon
+        .get(parsed)
+        .header(reqwest::header::ACCEPT, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8")
+        .send()
+        .await
+        .context("Could not download image.")?;
+    let st = resp.status();
+    if !st.is_success() {
+        bail!("Image host answered {st}.");
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Image download interrupted.")?;
+        if bytes.len() + chunk.len() > MAX_BYTES {
+            bail!("Image is larger than 30 MB.");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let ext = detect_image_ext(&bytes, &ct).context("The downloaded file is not a supported image (JPG, PNG, WebP or GIF).")?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let name = format!("image{index}.{ext}");
+    let part = dir.join(format!(".{name}.upload"));
+    tokio::fs::write(&part, &bytes).await?;
+    let target = free_path(&dir, &name);
+    if let Err(e) = tokio::fs::rename(&part, &target).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e.into());
+    }
+    Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": bytes.len() }))
+}
+
 /// Moves a file or folder to the Recycle Bin (Windows), so deleting an item can be undone. Returns Ok(false)
 /// when the user cancelled (e.g. declined deleting permanently because the folder is too big for the bin).
 #[cfg(windows)]
@@ -252,7 +363,18 @@ pub fn recycle(path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_file_name;
+    use super::{make_id_base, safe_file_name};
+
+    #[test]
+    fn custom_ids() {
+        assert_eq!(make_id_base(Some("TohruTheDragon"), "Animator Toolkit"), "tohruthedragon.animator-toolkit");
+        assert_eq!(make_id_base(Some("DX"), "CroShader"), "dx.croshader");
+        assert_eq!(make_id_base(None, "Winter Coat"), "custom.winter-coat");
+        assert_eq!(make_id_base(Some("日本語"), "Winter Coat"), "custom.winter-coat");
+        assert_eq!(make_id_base(Some("CON"), "Hat"), "custom.hat");
+        assert_eq!(make_id_base(Some("123"), "456"), "123.456");
+        assert!("123.456".parse::<u64>().is_err());
+    }
 
     #[test]
     fn file_names() {
