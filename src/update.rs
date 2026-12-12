@@ -1,8 +1,8 @@
 //! Checks GitHub Releases for newer versions of BoothManager.
 //!
 //! Alpha/prerelease builds check both prereleases and stable releases; stable builds only check
-//! stable releases. Results are cached in SQLite `kv` so frequent restarts don't hit GitHub's
-//! unauthenticated rate limit.
+//! stable releases. Every start checks GitHub; the last result is kept in SQLite `kv` so the UI has
+//! something to show while that check runs (and when it fails).
 
 use crate::db::{kv_get, kv_set, now};
 use crate::state::AppRef;
@@ -16,8 +16,6 @@ pub const REPO: &str = "JustBuddy/BoothManager";
 pub const RELEASES_PAGE: &str = "https://github.com/JustBuddy/BoothManager/releases";
 const API_URL: &str = "https://api.github.com/repos/JustBuddy/BoothManager/releases?per_page=15";
 const KV_KEY: &str = "update_cache";
-/// Minimum gap between automatic startup checks (6 hours).
-pub const AUTO_INTERVAL_SECS: i64 = 6 * 3600;
 /// Periodic background check interval while the app stays open (12 hours).
 pub const PERIODIC_INTERVAL_SECS: i64 = 12 * 3600;
 
@@ -206,20 +204,11 @@ pub fn load_cached(conn: &Connection) -> UpdateStatus {
 static IN_FLIGHT: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Checks GitHub Releases unless a fresh cached check exists (or `force` is true).
+/// Checks GitHub Releases. Automatic checks (`force` false) are skipped when the user turned them off.
 pub async fn check(app: &AppRef, force: bool) -> UpdateStatus {
     let _guard = IN_FLIGHT.lock().await;
     if !force {
         if !app.cfg().check_updates {
-            return app.update.lock().unwrap().clone();
-        }
-        let fresh = app
-            .update
-            .lock()
-            .unwrap()
-            .checked_at
-            .is_some_and(|t| now() - t < AUTO_INTERVAL_SECS);
-        if fresh {
             return app.update.lock().unwrap().clone();
         }
     } else {

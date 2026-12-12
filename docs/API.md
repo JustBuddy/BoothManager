@@ -128,7 +128,8 @@ interface ItemDetail extends ItemSummary {
 - `POST /api/pick-folder` body `{title?: string, start?: string}` → `{ path: string | null }`: shows the Windows folder picker
   (owned by the app window, if there is one) and returns the chosen folder, or `null` on cancel. 409 while a picker is already open,
   501 on other platforms. Used by Settings → Import.
-- `POST /api/update/check` → `UpdateStatus`. Checks GitHub Releases immediately, bypassing the cache.
+- `POST /api/update/check` → `UpdateStatus`. Checks GitHub Releases now, even when automatic checks are off.
+  Automatic checks run on every start and every 12 hours; until one finishes, `update` holds the last saved result.
 - `POST /api/quit` → `{ ok: true }`: exits the app shortly after answering.
 - `GET /api/events`: Server-Sent Events. Event names:
   - `status`: same payload as `/api/status` (pushed on change, at most ~4/s)
