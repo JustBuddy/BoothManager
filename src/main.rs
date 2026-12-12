@@ -198,11 +198,11 @@ async fn start(args: Args) -> Result<Started> {
     let paths = Paths::new(args.root.clone().unwrap_or_else(default_root))?;
     let mut cfg = Config::load(&paths.config);
     cfg.clamp();
-    if let Some(p) = args.port {
-        cfg.port = p;
-    }
     if !paths.config.exists() {
         cfg.save(&paths.config)?;
+    }
+    if let Some(p) = args.port.filter(|&p| p > 0) {
+        cfg.port = p;
     }
     let conn = db::open(&paths.db).context("opening database/library.db")?;
     let app = App::new(paths, conn, cfg.clone());
@@ -226,15 +226,15 @@ async fn start(args: Args) -> Result<Started> {
         return Ok(Started::Done);
     }
 
-    // Bind the UI port (or hand over to an already running instance).
+    // Bind the UI port (or hand over to an already running instance serving this same folder).
     let mut listener = None;
-    for port in cfg.port..cfg.port.saturating_add(20) {
+    for port in cfg.port..=cfg.port.saturating_add(19) {
         match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
             Ok(l) => {
                 listener = Some((l, port));
                 break;
             }
-            Err(_) if port == cfg.port && already_running(port).await => {
+            Err(_) if port == cfg.port && already_running(port, &app.instance_id).await => {
                 return Ok(Started::Existing(format!("http://127.0.0.1:{port}/")));
             }
             Err(_) => continue,
@@ -288,11 +288,18 @@ async fn start(args: Args) -> Result<Started> {
     Ok(Started::Serving { app, url, ui: args.ui })
 }
 
-async fn already_running(port: u16) -> bool {
+async fn already_running(port: u16, instance_id: &str) -> bool {
     let c = reqwest::Client::builder().timeout(Duration::from_secs(2)).build();
     let Ok(c) = c else { return false };
     match c.get(format!("http://127.0.0.1:{port}/api/status")).send().await {
-        Ok(r) => r.json::<serde_json::Value>().await.map(|v| v.get("version").is_some()).unwrap_or(false),
+        Ok(r) => r
+            .json::<serde_json::Value>()
+            .await
+            .map(|v| {
+                v.get("version").is_some()
+                    && v.get("instance_id").and_then(|x| x.as_str()).is_none_or(|id| id == instance_id)
+            })
+            .unwrap_or(false),
         Err(_) => false,
     }
 }
@@ -328,14 +335,25 @@ fn spawn_scheduler(app: &AppRef) {
             let cfg = app.cfg();
             let hours = cfg.sync_interval_hours;
             if hours > 0 && app.booth.has_cookie() {
-                let last = app.sync.lock().unwrap().last_finished.unwrap_or(0);
-                if db::now() - last >= hours as i64 * 3600 {
+                let (last_finished, last_attempt) = {
+                    let s = app.sync.lock().unwrap();
+                    (s.last_finished.unwrap_or(0), s.last_attempt.unwrap_or(0))
+                };
+                let now_t = db::now();
+                let due = now_t - last_finished >= hours as i64 * 3600;
+                // Back off failed periodic sync attempts by at least 30 minutes instead of spinning every 60s.
+                let cooled = now_t - last_attempt >= 1800;
+                if due && cooled {
                     sync::start(&app, false);
                 }
             }
             if cfg.check_updates {
-                let checked = app.update.lock().unwrap().checked_at.unwrap_or(0);
-                if db::now() - checked >= update::PERIODIC_INTERVAL_SECS {
+                let (checked, attempted) = {
+                    let u = app.update.lock().unwrap();
+                    (u.checked_at.unwrap_or(0), u.last_attempt.unwrap_or(0))
+                };
+                let now_t = db::now();
+                if now_t - checked >= update::PERIODIC_INTERVAL_SECS && now_t - attempted >= update::FAILURE_RETRY_SECS {
                     let a = app.clone();
                     tokio::spawn(async move {
                         let _ = update::check(&a, false).await;

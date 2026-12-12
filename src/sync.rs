@@ -9,7 +9,7 @@ use crate::state::AppRef;
 use anyhow::Result;
 use futures_util::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 /// (sync phase, first page URL, item source)
@@ -43,6 +43,7 @@ pub fn start(app: &AppRef, full: bool) -> bool {
             s.message.clear();
             s.done = 0;
             s.total = 0;
+            s.last_attempt = Some(finished);
             match &res {
                 Ok(_) => s.last_finished = Some(finished),
                 Err(e) => s.last_error = Some(format!("{e:#}")),
@@ -90,21 +91,22 @@ async fn run(app: &AppRef, full: bool) -> Result<String> {
     let mut new_files = 0usize;
     if logged_in {
         let mut cards: Vec<(Card, &'static str)> = Vec::new();
+        let mut card_idx: HashMap<u64, usize> = HashMap::new();
         for (phase, base, source) in LIBRARY_SECTIONS {
             check_cancel!(app);
             let got = scrape(app, phase, base).await?;
             for c in got {
                 // An item can be both purchased and in free downloads: keep one entry, merge files.
-                if let Some((existing, _)) = cards.iter_mut().find(|(e, _)| e.item_id == c.item_id) {
-                    let mut tmp = vec![existing.clone()];
-                    crate::library::merge_card(&mut tmp, c);
-                    *existing = tmp.pop().unwrap();
+                if let Some(&idx) = card_idx.get(&c.item_id) {
+                    merge_into(&mut cards[idx].0, c);
                 } else {
+                    card_idx.insert(c.item_id, cards.len());
                     cards.push((c, source));
                 }
             }
         }
-        let (ni, nf) = record_cards(app, &cards)?;
+        let app2 = app.clone();
+        let (ni, nf) = tokio::task::spawn_blocking(move || record_cards(&app2, &cards)).await??;
         new_items = ni;
         new_files = nf;
     }
@@ -153,7 +155,7 @@ async fn run(app: &AppRef, full: bool) -> Result<String> {
         while s.next().await.is_some() {
             done += 1;
             app.set_progress(done, total);
-            if done % 25 == 0 {
+            if done.is_multiple_of(25) {
                 app.emit("item", serde_json::json!({ "id": "*" }));
             }
         }
@@ -203,8 +205,25 @@ async fn run(app: &AppRef, full: bool) -> Result<String> {
     Ok(msg)
 }
 
+fn merge_into(existing: &mut Card, card: Card) {
+    for d in card.downloads {
+        match existing.downloads.iter_mut().find(|e| e.0 == d.0) {
+            Some(e) if e.1.is_none() => e.1 = d.1,
+            Some(_) => {}
+            None => existing.downloads.push(d),
+        }
+    }
+    existing.name = existing.name.take().or(card.name);
+    existing.shop = existing.shop.take().or(card.shop);
+    existing.thumb = existing.thumb.take().or(card.thumb);
+}
+
 async fn scrape(app: &AppRef, phase: &str, base: &str) -> Result<Vec<Card>> {
-    let mut out = Vec::new();
+    let mut out: Vec<Card> = Vec::new();
+    let mut index: HashMap<u64, usize> = HashMap::new();
+    let mut total_entries = 0usize;
+    let mut prev_page_ids: Vec<u64> = Vec::new();
+    let mut stale_pages = 0u32;
     let mut page_no = 1u32;
     let mut max_page = 1u32;
     loop {
@@ -230,13 +249,28 @@ async fn scrape(app: &AppRef, phase: &str, base: &str) -> Result<Vec<Card>> {
             break;
         }
         max_page = max_page.max(page.max_page.unwrap_or(1));
-        let before: usize = out.iter().map(|c: &Card| c.downloads.len() + 1).sum();
+        let cur_page_ids: Vec<u64> = page.cards.iter().map(|c| c.item_id).collect();
+        let before = total_entries;
         for c in page.cards {
-            crate::library::merge_card(&mut out, c);
+            if let Some(&idx) = index.get(&c.item_id) {
+                let old_len = out[idx].downloads.len();
+                merge_into(&mut out[idx], c);
+                total_entries += out[idx].downloads.len() - old_len;
+            } else {
+                total_entries += c.downloads.len() + 1;
+                index.insert(c.item_id, out.len());
+                out.push(c);
+            }
         }
-        let after: usize = out.iter().map(|c| c.downloads.len() + 1).sum();
-        // Stop when a page adds nothing new (guards against pages that repeat forever).
-        if after == before || (!page.has_next && page_no >= max_page) || page_no >= 2000 {
+        if total_entries == before {
+            stale_pages += 1;
+        } else {
+            stale_pages = 0;
+        }
+        // Guard against pages that repeat forever while tolerating a single shifted overlap page.
+        let exact_repeat = cur_page_ids == prev_page_ids;
+        prev_page_ids = cur_page_ids;
+        if exact_repeat || stale_pages >= 2 || (!page.has_next && page_no >= max_page) || page_no >= 2000 {
             break;
         }
         page_no += 1;
@@ -246,6 +280,21 @@ async fn scrape(app: &AppRef, phase: &str, base: &str) -> Result<Vec<Card>> {
 
 /// Upserts library cards. Returns (new items, new downloadables on already known items).
 fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, usize)> {
+    // Pre-read `_BoothPage.json` free-variation downloadables before taking the DB lock/transaction.
+    let mut disk_page_ids: HashMap<String, HashSet<i64>> = HashMap::new();
+    for (card, _) in cards {
+        if card.downloads.is_empty() {
+            continue;
+        }
+        let id = card.item_id.to_string();
+        if let Ok(raw) = std::fs::read_to_string(app.paths.item_dir(&id).join("_BoothPage.json")) {
+            let ids: HashSet<i64> = crate::items::page_downloadables(&raw).into_iter().map(|(d, _)| d).collect();
+            if !ids.is_empty() {
+                disk_page_ids.insert(id, ids);
+            }
+        }
+    }
+
     let db = app.db();
     let tx = db.unchecked_transaction()?;
     let t = now();
@@ -302,16 +351,9 @@ fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, 
                 v
             };
             let unlisted: Vec<(i64, bool, String)> = known.into_iter().filter(|(k, _, _)| !listed.contains(k)).collect();
-            let page_ids: HashSet<i64> = if unlisted.iter().any(|(_, in_page, _)| !*in_page) {
-                std::fs::read_to_string(app.paths.item_dir(&id).join("_BoothPage.json"))
-                    .ok()
-                    .map(|raw| crate::items::page_downloadables(&raw).into_iter().map(|(d, _)| d).collect())
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
+            let page_ids = disk_page_ids.get(&id);
             for (k, in_page, state) in unlisted {
-                if in_page || page_ids.contains(&k) {
+                if in_page || page_ids.is_some_and(|s| s.contains(&k)) {
                     tx.execute("UPDATE downloadables SET in_page=1, in_card=0, removed=0 WHERE id=?", [k])?;
                 } else if matches!(state.as_str(), "done" | "queued" | "downloading") {
                     tx.execute("UPDATE downloadables SET in_card=0, removed=1, is_new=0 WHERE id=?", [k])?;

@@ -2,13 +2,16 @@
 
 use crate::state::AppRef;
 use anyhow::{anyhow, bail, Result};
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE};
+use futures_util::StreamExt;
 use reqwest::StatusCode;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
+
+const MAX_HTML_BYTES: usize = 15 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 96;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,12 +80,11 @@ pub fn detect(raw: &str) -> Option<(Store, String)> {
         .map(|it| it.filter(|p| !p.is_empty()).map(str::to_string).collect())
         .unwrap_or_default();
 
-    let store = if (host == "gumroad.com" || host.ends_with(".gumroad.com"))
+    let store = if ((host == "gumroad.com" || host.ends_with(".gumroad.com"))
         && segs.len() >= 2
-        && segs[0].eq_ignore_ascii_case("l")
+        && segs[0].eq_ignore_ascii_case("l"))
+        || ((host == "gum.co" || host == "www.gum.co") && !segs.is_empty())
     {
-        Store::Gumroad
-    } else if (host == "gum.co" || host == "www.gum.co") && !segs.is_empty() {
         Store::Gumroad
     } else if (host == "jinxxy.com" || host.ends_with(".jinxxy.com"))
         && segs.len() >= 2
@@ -183,11 +185,12 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
 
     let resp = app
         .booth
-        .anon
-        .get(&norm_url)
-        .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .header(ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .send()
+        .get_public_with_lang(
+            &norm_url,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Some("en-US,en;q=0.9"),
+            false,
+        )
         .await
         .map_err(|e| anyhow!("Could not reach {}: {e}", store.label()))?;
 
@@ -203,7 +206,16 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
         .get(reqwest::header::SERVER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = resp.text().await.unwrap_or_default();
+    let mut raw_bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else { break };
+        if raw_bytes.len() + chunk.len() > MAX_HTML_BYTES {
+            bail!("{} returned a page larger than 15 MB.", store.label());
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
     let (page_url, html) = if is_cloudflare_challenge(status, cf_mitigated.as_deref(), server.as_deref(), &body) {
         #[cfg(all(windows, feature = "window"))]
@@ -253,13 +265,22 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
         (final_url, body)
     };
 
-    let mut item = match store {
-        Store::Gumroad => parse_gumroad(&html, &page_url)?,
-        Store::Jinxxy => parse_jinxxy(&html, &page_url)?,
-        Store::Payhip => parse_payhip(&html, &page_url)?,
-    };
+    let mut item = tokio::task::spawn_blocking(move || match store {
+        Store::Gumroad => parse_gumroad(&html, &page_url),
+        Store::Jinxxy => parse_jinxxy(&html, &page_url),
+        Store::Payhip => parse_payhip(&html, &page_url),
+    })
+    .await
+    .map_err(|e| anyhow!("Parser failed: {e}"))??;
 
-    if let Some(existing_id) = find_existing_by_url(app, &[&norm_url, &page_url, &item.url]) {
+    let app2 = app.clone();
+    let norm2 = norm_url.clone();
+    let item_url2 = item.url.clone();
+    if let Some(existing_id) = tokio::task::spawn_blocking(move || find_existing_by_url(&app2, &[&norm2, &item_url2]))
+        .await
+        .ok()
+        .flatten()
+    {
         item.existing_id = Some(existing_id);
     }
     Ok(item)
@@ -879,22 +900,28 @@ fn is_product_type(v: &Value) -> bool {
 }
 
 fn collect_products(v: &Value, out: &mut Vec<Value>) {
-    match v {
-        Value::Array(arr) => {
-            for x in arr {
-                collect_products(x, out);
-            }
+    fn walk(v: &Value, out: &mut Vec<Value>, depth: usize) {
+        if depth > MAX_WALK_DEPTH {
+            return;
         }
-        Value::Object(map) => {
-            if is_product_type(v) {
-                out.push(v.clone());
+        match v {
+            Value::Array(arr) => {
+                for x in arr {
+                    walk(x, out, depth + 1);
+                }
             }
-            if let Some(graph) = map.get("@graph") {
-                collect_products(graph, out);
+            Value::Object(map) => {
+                if is_product_type(v) {
+                    out.push(v.clone());
+                }
+                if let Some(graph) = map.get("@graph") {
+                    walk(graph, out, depth + 1);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
+    walk(v, out, 0);
 }
 
 fn ld_author(ld: Option<&Value>) -> Option<String> {
@@ -1038,9 +1065,9 @@ fn resolve_rsc_text_ref(stream: &str, ref_id: &str) -> Option<String> {
             continue;
         }
         let rest = &stream[search_from..];
-        let comma = rest.find(',')?;
+        let Some(comma) = rest.find(',') else { continue };
         let len_hex = &rest[..comma];
-        let byte_len = usize::from_str_radix(len_hex, 16).ok()?;
+        let Ok(byte_len) = usize::from_str_radix(len_hex, 16) else { continue };
         let data = &rest[comma + 1..];
         if byte_len <= data.len() && data.is_char_boundary(byte_len) {
             return Some(data[..byte_len].to_string());
@@ -1058,7 +1085,10 @@ fn resolve_rsc_text_ref(stream: &str, ref_id: &str) -> Option<String> {
 /// Converts Lexical editor JSON (used by Jinxxy) into readable plain text.
 pub fn lexical_to_text(v: &Value) -> String {
     let mut out = String::new();
-    fn walk(node: &Value, out: &mut String, list_type: Option<&str>, list_idx: &mut usize) {
+    fn walk(node: &Value, out: &mut String, list_type: Option<&str>, list_idx: &mut usize, depth: usize) {
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
         let kind = node.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "text" => {
@@ -1073,7 +1103,7 @@ pub fn lexical_to_text(v: &Value) -> String {
                 if let Some(children) = node.get("children").and_then(Value::as_array) {
                     let mut dummy = 0;
                     for c in children {
-                        walk(c, &mut inner, None, &mut dummy);
+                        walk(c, &mut inner, None, &mut dummy, depth + 1);
                     }
                 }
                 let text = inner.trim();
@@ -1095,7 +1125,7 @@ pub fn lexical_to_text(v: &Value) -> String {
                 let mut idx = 0;
                 if let Some(children) = node.get("children").and_then(Value::as_array) {
                     for c in children {
-                        walk(c, out, lt, &mut idx);
+                        walk(c, out, lt, &mut idx, depth + 1);
                     }
                 }
                 ensure_newline(out);
@@ -1111,7 +1141,7 @@ pub fn lexical_to_text(v: &Value) -> String {
                 if let Some(children) = node.get("children").and_then(Value::as_array) {
                     let mut nested = 0;
                     for c in children {
-                        walk(c, out, None, &mut nested);
+                        walk(c, out, None, &mut nested, depth + 1);
                     }
                 }
                 ensure_newline(out);
@@ -1125,7 +1155,7 @@ pub fn lexical_to_text(v: &Value) -> String {
                 if let Some(children) = node.get("children").and_then(Value::as_array) {
                     let mut dummy = 0;
                     for c in children {
-                        walk(c, out, None, &mut dummy);
+                        walk(c, out, None, &mut dummy, depth + 1);
                     }
                 }
                 if out[start..].trim().is_empty() {
@@ -1137,17 +1167,17 @@ pub fn lexical_to_text(v: &Value) -> String {
             "media" | "horizontalrule" => {}
             _ => {
                 if let Some(root) = node.get("root") {
-                    walk(root, out, None, list_idx);
+                    walk(root, out, None, list_idx, depth + 1);
                 } else if let Some(children) = node.get("children").and_then(Value::as_array) {
                     for c in children {
-                        walk(c, out, list_type, list_idx);
+                        walk(c, out, list_type, list_idx, depth + 1);
                     }
                 }
             }
         }
     }
     let mut idx = 0;
-    walk(v, &mut out, None, &mut idx);
+    walk(v, &mut out, None, &mut idx, 0);
     clean_text(&out)
 }
 
@@ -1155,7 +1185,10 @@ pub fn lexical_to_text(v: &Value) -> String {
 pub fn html_to_text(html: &str) -> String {
     let frag = Html::parse_fragment(html);
     let mut out = String::new();
-    fn walk_el(el: ElementRef<'_>, out: &mut String) {
+    fn walk_el(el: ElementRef<'_>, out: &mut String, depth: usize) {
+        if depth > MAX_WALK_DEPTH {
+            return;
+        }
         let tag = el.value().name().to_ascii_lowercase();
         if matches!(tag.as_str(), "script" | "style" | "noscript" | "svg" | "iframe" | "template") {
             return;
@@ -1176,7 +1209,7 @@ pub fn html_to_text(html: &str) -> String {
                         Node::Text(t) => inner.push_str(t),
                         Node::Element(_) => {
                             if let Some(ce) = ElementRef::wrap(child) {
-                                walk_el(ce, &mut inner);
+                                walk_el(ce, &mut inner, depth + 1);
                             }
                         }
                         _ => {}
@@ -1206,10 +1239,8 @@ pub fn html_to_text(html: &str) -> String {
                 }
             }
             "tr" => ensure_newline(out),
-            "td" | "th" => {
-                if !out.is_empty() && !out.ends_with(['\n', ' ', '\t']) {
-                    out.push(' ');
-                }
+            "td" | "th" if !out.is_empty() && !out.ends_with(['\n', ' ', '\t']) => {
+                out.push(' ');
             }
             _ => {}
         }
@@ -1219,7 +1250,7 @@ pub fn html_to_text(html: &str) -> String {
                 Node::Text(t) => out.push_str(t),
                 Node::Element(_) => {
                     if let Some(ce) = ElementRef::wrap(child) {
-                        walk_el(ce, out);
+                        walk_el(ce, out, depth + 1);
                     }
                 }
                 _ => {}
@@ -1239,7 +1270,7 @@ pub fn html_to_text(html: &str) -> String {
             Node::Text(t) => out.push_str(t),
             Node::Element(_) => {
                 if let Some(ce) = ElementRef::wrap(child) {
-                    walk_el(ce, &mut out);
+                    walk_el(ce, &mut out, 0);
                 }
             }
             _ => {}

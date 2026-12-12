@@ -40,17 +40,20 @@ struct ActiveFetch {
 }
 
 static PROXY: OnceLock<Mutex<EventLoopProxy<UserEvent>>> = OnceLock::new();
+/// True only once the desktop window & WebView2 have started and are running an event loop.
+static ALIVE: AtomicBool = AtomicBool::new(false);
 /// The app window's HWND (0 = no window), so dialogs opened from server threads can be owned by it.
 static HWND: AtomicIsize = AtomicIsize::new(0);
 static PICKING: AtomicBool = AtomicBool::new(false);
 static FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// True when the native WebView2 window is running (false in `--browser` / `--headless` mode).
+/// True when the native WebView2 window is running (false in `--browser` / `--headless` mode or after fallback).
 pub fn has_window() -> bool {
-    PROXY.get().is_some()
+    ALIVE.load(Ordering::SeqCst) && PROXY.get().is_some()
 }
 
 const FETCH_INIT_JS: &str = r#"(function(){
+  if (window.top !== window.self) return;
   if (!/^https?:$/i.test(location.protocol)) return;
   let sent = false;
   function isChallenge() {
@@ -82,6 +85,9 @@ const FETCH_INIT_JS: &str = r#"(function(){
 /// Opens a visible WebView2 window for `url` so the user can pass browser verification if prompted,
 /// then returns `(final_url, html)` once the product page finishes loading.
 pub async fn fetch_page(url: &str, store_name: &str) -> Result<(String, String), String> {
+    if !ALIVE.load(Ordering::SeqCst) {
+        return Err("No desktop window is running.".to_string());
+    }
     let proxy = PROXY.get().ok_or_else(|| "No desktop window is running.".to_string())?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let id = FETCH_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -101,29 +107,29 @@ pub async fn fetch_page(url: &str, store_name: &str) -> Result<(String, String),
     }
 }
 
-/// The app window's HWND, or 0 in browser/headless mode. Used as the owner of system dialogs.
-pub fn hwnd() -> isize {
-    HWND.load(Ordering::SeqCst)
-}
-
 /// Shows the Windows folder picker, owned by the app window when there is one (it then stays on top
 /// and the window is disabled meanwhile). Blocks until the user picks a folder or cancels.
 /// `Err` when a picker is already open.
 pub fn pick_folder(title: &str, start: Option<&Path>) -> Result<Option<PathBuf>, &'static str> {
+    struct PickGuard;
+    impl Drop for PickGuard {
+        fn drop(&mut self) {
+            PICKING.store(false, Ordering::SeqCst);
+        }
+    }
     if PICKING.swap(true, Ordering::SeqCst) {
         return Err("A folder dialog is already open.");
     }
+    let _guard = PickGuard;
     let mut dlg = rfd::FileDialog::new().set_title(title);
     if let Some(dir) = start.filter(|d| d.is_dir()) {
         dlg = dlg.set_directory(dir);
     }
     let hwnd = HWND.load(Ordering::SeqCst);
-    if hwnd != 0 {
+    if hwnd != 0 && ALIVE.load(Ordering::SeqCst) {
         dlg = dlg.set_parent(&Owner(hwnd));
     }
-    let picked = dlg.pick_folder();
-    PICKING.store(false, Ordering::SeqCst);
-    Ok(picked)
+    Ok(dlg.pick_folder())
 }
 
 struct Owner(isize);
@@ -145,7 +151,7 @@ impl HasDisplayHandle for Owner {
 /// Brings the window to the front (a second launch asks the running instance to do this).
 /// Returns false when this instance has no window (headless or browser mode).
 pub fn focus() -> bool {
-    PROXY.get().is_some_and(|p| p.lock().unwrap().send_event(UserEvent::Focus).is_ok())
+    ALIVE.load(Ordering::SeqCst) && PROXY.get().is_some_and(|p| p.lock().unwrap().send_event(UserEvent::Focus).is_ok())
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -190,7 +196,6 @@ fn set_dark_window_brush(hwnd: isize) {
 /// `rt` is the runtime the server runs on; it is kept alive for the lifetime of the window.
 pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let _ = PROXY.set(Mutex::new(event_loop.create_proxy()));
 
     let geo_path = app.paths.data.join("window.json");
     let geo: Option<Geometry> = std::fs::read(&geo_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -210,7 +215,6 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
         Err(e) => fallback_to_browser(&url, &format!("Could not open a window: {e}")),
     };
     set_dark_window_brush(window.hwnd());
-    HWND.store(window.hwnd(), Ordering::SeqCst);
 
     // Keep WebView2's profile inside the portable folder instead of next to the exe.
     // External verification popups use a separate context so third-party cookies/storage stay isolated.
@@ -264,6 +268,9 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             fallback_to_browser(&url, &format!("WebView2 could not start: {e}"))
         }
     };
+    let _ = PROXY.set(Mutex::new(event_loop.create_proxy()));
+    HWND.store(window.hwnd(), Ordering::SeqCst);
+    ALIVE.store(true, Ordering::SeqCst);
 
     // Safety fallback: reveal the window even if the initial ready signal is delayed.
     {
@@ -276,12 +283,21 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
 
     let main_id = window.id();
     let mut shown = false;
+    let mut normal_size = (w, h);
     let mut active_fetch: Option<ActiveFetch> = None;
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _ = (&rt, &webview);
         match event {
+            Event::WindowEvent { window_id, event: WindowEvent::Resized(phys), .. } if window_id == main_id => {
+                if !window.is_maximized() && !window.is_minimized() && phys.width > 0 && phys.height > 0 {
+                    let s = phys.to_logical::<f64>(window.scale_factor());
+                    if s.width >= 200.0 && s.height >= 200.0 {
+                        normal_size = (s.width, s.height);
+                    }
+                }
+            }
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if active_fetch.as_ref().is_some_and(|f| f.window.id() == window_id) {
                     if let Some(mut f) = active_fetch.take() {
@@ -298,14 +314,22 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                 if busy(&app) && !confirm(window.hwnd(), "Downloads or a sync are still running.\n\nQuit BoothManager anyway? Unfinished downloads continue where they stopped next time.") {
                     return;
                 }
+                ALIVE.store(false, Ordering::SeqCst);
+                HWND.store(0, Ordering::SeqCst);
                 if let Some(mut f) = active_fetch.take() {
                     f.window.set_visible(false);
                     if let Some(tx) = f.tx.take() {
                         let _ = tx.send(Err("Cancelled.".to_string()));
                     }
                 }
-                let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-                let geo = Geometry { width: size.width, height: size.height, maximized: window.is_maximized() };
+                let maximized = window.is_maximized();
+                let (width, height) = if !maximized && !window.is_minimized() {
+                    let s = window.inner_size().to_logical::<f64>(window.scale_factor());
+                    if s.width >= 200.0 && s.height >= 200.0 { (s.width, s.height) } else { normal_size }
+                } else {
+                    normal_size
+                };
+                let geo = Geometry { width, height, maximized };
                 if let Ok(b) = serde_json::to_vec(&geo) {
                     let _ = std::fs::write(&geo_path, b);
                 }
@@ -361,6 +385,10 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                     .with_navigation_handler(|u| is_allowed_fetch_nav(&u))
                     .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
                     .with_ipc_handler(move |req| {
+                        const MAX_IPC_BYTES: usize = 20 * 1024 * 1024;
+                        if req.body().len() > MAX_IPC_BYTES {
+                            return;
+                        }
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else { return };
                         let Some(page_url) = v.get("url").and_then(|x| x.as_str()).map(str::to_string) else { return };
                         let Some(html) = v.get("html").and_then(|x| x.as_str()).map(str::to_string) else { return };
@@ -390,13 +418,13 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                     window.set_focus();
                 }
             }
-            Event::UserEvent(UserEvent::CloseFetch(id)) => {
-                if active_fetch.as_ref().is_some_and(|f| f.id == id) {
-                    if let Some(mut f) = active_fetch.take() {
-                        f.window.set_visible(false);
-                        if let Some(tx) = f.tx.take() {
-                            let _ = tx.send(Err("Cancelled.".to_string()));
-                        }
+            Event::UserEvent(UserEvent::CloseFetch(id))
+                if active_fetch.as_ref().is_some_and(|f| f.id == id) =>
+            {
+                if let Some(mut f) = active_fetch.take() {
+                    f.window.set_visible(false);
+                    if let Some(tx) = f.tx.take() {
+                        let _ = tx.send(Err("Cancelled.".to_string()));
                     }
                 }
             }
@@ -426,7 +454,7 @@ fn is_allowed_fetch_nav(u: &str) -> bool {
     }
     let Some(host) = parsed.host_str() else { return false };
     let h = host.to_ascii_lowercase();
-    matches!(h.as_str(), "gumroad.com" | "gum.co" | "jinxxy.com" | "payhip.com" | "cloudflare.com")
+    matches!(h.as_str(), "gumroad.com" | "gum.co" | "www.gum.co" | "jinxxy.com" | "payhip.com" | "cloudflare.com")
         || h.ends_with(".gumroad.com")
         || h.ends_with(".jinxxy.com")
         || h.ends_with(".payhip.com")
@@ -440,6 +468,9 @@ fn is_dangerous_executable(p: &Path) -> bool {
         "exe"
             | "msi"
             | "msp"
+            | "msix"
+            | "appx"
+            | "appinstaller"
             | "bat"
             | "cmd"
             | "com"
@@ -448,6 +479,8 @@ fn is_dangerous_executable(p: &Path) -> bool {
             | "ps1"
             | "psm1"
             | "psd1"
+            | "py"
+            | "pyw"
             | "vbs"
             | "vbe"
             | "js"
@@ -457,11 +490,13 @@ fn is_dangerous_executable(p: &Path) -> bool {
             | "hta"
             | "lnk"
             | "url"
+            | "website"
             | "reg"
             | "inf"
             | "cpl"
             | "msc"
             | "jar"
+            | "jnlp"
             | "dll"
             | "ocx"
             | "sys"
@@ -472,6 +507,22 @@ fn is_dangerous_executable(p: &Path) -> bool {
             | "vb"
             | "scf"
             | "settingcontent-ms"
+            | "searchconnector-ms"
+            | "library-ms"
+            | "diagcab"
+            | "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
+            | "xll"
+            | "xlam"
+            | "svg"
+            | "html"
+            | "htm"
+            | "mht"
+            | "mhtml"
+            | "theme"
+            | "themepack"
     )
 }
 
@@ -496,7 +547,10 @@ fn media_path(u: &str, origin: &str, assets: &Path) -> Option<PathBuf> {
     }
     let canon_assets = std::fs::canonicalize(assets).ok()?;
     let canon_p = std::fs::canonicalize(&p).ok()?;
-    canon_p.starts_with(&canon_assets).then_some(canon_p)
+    if !canon_p.starts_with(&canon_assets) {
+        return None;
+    }
+    crate::config::strip_verbatim_prefix(&canon_p)
 }
 
 fn wide(s: &str) -> Vec<u16> {

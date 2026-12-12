@@ -181,7 +181,15 @@ const DEFAULT_PREFS = {
 function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem(PREF_KEY) || 'null');
-    if (p && typeof p === 'object') return { ...DEFAULT_PREFS, ...p };
+    if (p && typeof p === 'object') {
+      const merged = { ...DEFAULT_PREFS, ...p };
+      const sz = Number(merged.size);
+      merged.size = Number.isFinite(sz) ? Math.max(160, Math.min(400, Math.round(sz / 10) * 10)) : DEFAULT_PREFS.size;
+      merged.labels = Array.isArray(merged.labels) ? merged.labels.filter((x) => x === 'none' || Number.isInteger(x)) : [];
+      merged.english = !!merged.english;
+      merged.descEn = !!merged.descEn;
+      return merged;
+    }
   } catch { /* ignore */ }
   return { ...DEFAULT_PREFS };
 }
@@ -423,11 +431,17 @@ async function copyImage(imgEl, url) {
   const toPngBlob = () => new Promise((resolve, reject) => {
     const draw = (im) => {
       try {
-        const w = im.naturalWidth, h = im.naturalHeight;
+        let w = im.naturalWidth, h = im.naturalHeight;
         if (!w || !h) { reject(new Error('Image not loaded')); return; }
+        const MAX_EDGE = 4096;
+        if (w > MAX_EDGE || h > MAX_EDGE) {
+          const s = MAX_EDGE / Math.max(w, h);
+          w = Math.max(1, Math.round(w * s));
+          h = Math.max(1, Math.round(h * s));
+        }
         const c = document.createElement('canvas');
         c.width = w; c.height = h;
-        c.getContext('2d').drawImage(im, 0, 0);
+        c.getContext('2d').drawImage(im, 0, 0, w, h);
         c.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG encode failed'))), 'image/png');
       } catch (err) { reject(err); }
     };
@@ -949,8 +963,16 @@ async function openCustomWizard(edit = null, prefetched = null) {
       // image's name would show the old picture from the browser cache.
       const num = (n) => +(/^image(\d+)\./i.exec(n)?.[1] || 0);
       let idx = Math.max(0, ...imgs.filter((x) => !x.file && !x.remoteUrl).map((x) => num(x.name)), ...removed.images.map(num));
-      while (removed.images.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'image', name: removed.images[0] }, { quiet: true }); removed.images.shift(); }
-      while (removed.files.length) { await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'file', name: removed.files[0] }, { quiet: true }); removed.files.shift(); }
+      while (removed.images.length) {
+        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
+        await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'image', name: removed.images[0] }, { quiet: true });
+        removed.images.shift();
+      }
+      while (removed.files.length) {
+        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
+        await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'file', name: removed.files[0] }, { quiet: true });
+        removed.files.shift();
+      }
       let remoteDone = 0;
       for (const entry of pendingImgs) {
         if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
@@ -958,12 +980,17 @@ async function openCustomWizard(edit = null, prefetched = null) {
         if (entry.remoteUrl) {
           remoteDone++;
           status(`Downloading image ${remoteDone} of ${remoteTotal}...`, remoteDone - 1, remoteTotal);
+          const ac = new AbortController();
+          current = { abort: () => ac.abort() };
           try {
-            const dl = await post(`/api/custom/${ipath(id)}/fetch-image`, { url: entry.remoteUrl, index }, { quiet: true });
+            const dl = await post(`/api/custom/${ipath(id)}/fetch-image`, { url: entry.remoteUrl, index }, { quiet: true, signal: ac.signal });
             delete entry.remoteUrl;
             entry.name = dl?.name || entry.name;
-          } catch {
+          } catch (err) {
+            if (cancelled || err?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { cancelled: true });
             skippedImgs++;
+          } finally {
+            current = null;
           }
           setBar(progBar, remoteDone, remoteTotal);
         } else if (entry.file) {
@@ -1669,6 +1696,7 @@ function makeCell(it, idx) {
       h('div', { class: 'stat', text: files })));
   const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
   li._lkey = cardLabelsKey(it);
+  li._item = it;
   const ac = validAccent(it.accent);
   if (ac) li.style.setProperty('--accent', ac);
   return li;
@@ -1787,38 +1815,34 @@ function itemSummaryEq(a, b) {
   return true;
 }
 
-function renderGrid(prevItems = null) {
+function renderGrid() {
   const token = ++renderToken;
   const grid = el.grid;
   const items = S.items;
   const nextIds = new Set(items.map((x) => x.id));
 
-  // Try in-place DOM reconciliation when updating an existing grid: surviving cards stay mounted
-  // (zero blink, zero re-decode, zero chunk-pop flash when toggling Hide/Show/Blur/Only or filters).
+  // Harvest surviving mounted cards directly from grid.children (each carries dataset.id and _item),
+  // so overlapping async renders never mispair old cells with new indices.
   const reusable = new Map();
-  if (cells.length && prevItems && prevItems.length === cells.length) {
-    for (let k = 0; k < cells.length; k++) {
-      const old = cells[k];
-      const pit = prevItems[k];
-      if (!old || !pit) continue;
-      if (old.classList.contains('sel')) old.classList.remove('sel');
-      if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; }
-      if (old._anim) { old._anim.remove(); old._anim = null; }
-      if (nextIds.has(pit.id)) {
-        reusable.set(pit.id, { cell: old, item: pit });
-      } else {
-        const oldImg = old.querySelector('img.th');
-        if (oldImg) io.unobserve(oldImg);
-        old.remove();
-      }
+  for (const old of [...grid.children]) {
+    const id = old.dataset?.id;
+    if (old.classList.contains('sel')) old.classList.remove('sel');
+    if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; }
+    if (old._anim) { old._anim.remove(); old._anim = null; }
+    if (id && old._item && nextIds.has(id) && !reusable.has(id)) {
+      reusable.set(id, { cell: old, item: old._item });
+    } else {
+      const oldImg = old.querySelector('img.th');
+      if (oldImg) io.unobserve(oldImg);
+      old.remove();
     }
   }
 
   selIdx = -1;
+  cells.length = 0;
   if (!reusable.size) {
     const keepH = grid.offsetHeight;
     io.disconnect();
-    cells.length = 0;
     fill(grid);
     let i = 0;
     // Time-budgeted chunked mount for fresh/full renders (boot, unrelated search).
@@ -1849,7 +1873,6 @@ function renderGrid(prevItems = null) {
 
   // Reconcile in place: keep surviving DOM nodes untouched, insert/refresh only what changed.
   grid.style.minHeight = '';
-  cells.length = items.length;
   let i = 0;
   const step = () => {
     if (token !== renderToken) return;
@@ -1859,15 +1882,19 @@ function renderGrid(prevItems = null) {
     while (i < items.length) {
       const it = items[i];
       const hit = reusable.get(it.id);
+      if (hit) reusable.delete(it.id);
       let cell;
       if (hit && itemSummaryEq(hit.item, it)) {
         cell = hit.cell;
+        cell._item = it;
         cell.dataset.idx = String(i);
         cell.classList.toggle('picked', SEL.has(it.id));
         if (grid.children[i] !== cell) grid.insertBefore(cell, grid.children[i] || null);
       } else {
         cell = makeCell(it, i);
         if (hit) {
+          const oldAnyImg = hit.cell.querySelector('img.th');
+          if (oldAnyImg) io.unobserve(oldAnyImg);
           const oldImg = hit.cell.querySelector('img.th.loaded');
           const newImg = cell.querySelector('img.th');
           if (oldImg && newImg && oldImg.dataset.src === newImg.dataset.src) {
@@ -1890,7 +1917,7 @@ function renderGrid(prevItems = null) {
         if (newImg && !newImg.getAttribute('src')) freshImgs.push(newImg);
         created++;
       }
-      cells[i] = cell;
+      cells.push(cell);
       i++;
       // Only yield to the next frame if we created many brand-new cards.
       if (created >= 36 && (created & 3) === 0 && performance.now() - t0 >= 8) break;
@@ -1957,10 +1984,9 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   if (same) {
     items.forEach((x, i) => { if (JSON.stringify(x) !== JSON.stringify(S.items[i])) { S.items[i] = x; replaceCell(i); } });
   } else {
-    const prevItems = S.items;
     S.items = items;
     S.loaded = true;
-    renderGrid(prevItems);
+    renderGrid();
     // Selected items that left the list (filter, search) are no longer selected.
     if (SEL.size) {
       const ids = new Set(items.map((x) => x.id));
@@ -3438,8 +3464,12 @@ function secDownloads() {
 
 function secSync() {
   const s = S.settings || {};
-  const num = h('input', { type: 'number', class: 'in narrow', min: 0, max: 720, step: 1, value: s.sync_interval_hours ?? 0, 'aria-label': 'Sync interval in hours' });
-  num.addEventListener('change', () => { const v = Math.max(0, Math.min(720, Math.floor(+num.value || 0))); num.value = v; saveSetting({ sync_interval_hours: v }); });
+  const num = h('input', { type: 'number', class: 'in narrow', min: 0, max: 168, step: 1, value: s.sync_interval_hours ?? 0, 'aria-label': 'Sync interval in hours' });
+  num.addEventListener('change', async () => {
+    const v = Math.max(0, Math.min(168, Math.floor(+num.value || 0)));
+    num.value = v;
+    if (await saveSetting({ sync_interval_hours: v }) && S.settings) num.value = S.settings.sync_interval_hours ?? v;
+  });
   return h('div', {}, secTitle('Sync', 'A sync reads your Booth library, gifts and free downloads, then fetches details and images for new items.'),
     field('Sync on start', 'Run a sync whenever BoothManager launches.', switchEl(s.sync_on_start, (v) => saveSetting({ sync_on_start: v }), 'Sync on start')),
     field('Sync interval', 'Hours between automatic syncs while the app is running. 0 turns it off.', h('div', { class: 'row' }, num, h('span', { class: 'muted', text: 'hours' }))),
@@ -3469,9 +3499,24 @@ function secImport() {
     ['move', 'Move (recommended)', 'Moves the item folders into Assets. Instant when the folder is on the same drive as BoothManager, otherwise files are copied and then removed.'],
     ['copy', 'Copy', 'Leaves the BoothDownloader folder untouched. Needs enough free space for a second copy.'],
   ];
+  const renderInspect = () => {
+    const r = st.info;
+    if (!r?.ok) return;
+    const count = (r.folders || 0) + (r.zips || 0);
+    const li = (t) => h('li', { text: t });
+    fill(result, h('ul', { class: 'howto' },
+      li(`Folder: ${r.folder}`),
+      li(`${r.folders} item folder${r.folders === 1 ? '' : 's'}` + (r.zips ? `, ${r.zips} zipped item${r.zips === 1 ? '' : 's'} (will be extracted)` : '')),
+      r.existing ? li(`${r.existing} already exist in Assets: missing files are merged in, nothing is overwritten.`) : null,
+      li(r.has_cache ? 'BoothDownloader cache found: files are matched to their Booth downloads.' : 'No BoothDownloader cache: files are matched by name on the next sync.'),
+      r.has_web_data ? li('BoothDownloader-web data found: English translations and aliases are imported too.') : null,
+      st.mode === 'move' && !r.same_drive ? li('This folder is on a different drive, so "Move" copies every file first. That can take a long time for big libraries.') : null));
+    goBtn.disabled = count === 0;
+    if (!count) result.append(h('div', { class: 'form-msg err', text: 'No item folders found in this folder.' }));
+  };
   const radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': 'Import mode' }, modes.map(([v, l, d]) => {
     const inp = h('input', { type: 'radio', name: 'imp_mode', value: v, checked: v === 'move' });
-    inp.addEventListener('change', () => { st.mode = v; });
+    inp.addEventListener('change', () => { st.mode = v; renderInspect(); });
     return h('label', { class: 'radio' }, inp, h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })));
   }));
   const check = async () => {
@@ -3483,17 +3528,7 @@ function secImport() {
       const r = await post('/api/import/inspect', { path: p }, { quiet: true });
       st.info = r;
       if (!r?.ok) { fill(result, h('div', { class: 'form-msg err', text: r?.error || 'Not a BoothDownloader folder.' })); return; }
-      const count = (r.folders || 0) + (r.zips || 0);
-      const li = (t) => h('li', { text: t });
-      fill(result, h('ul', { class: 'howto' },
-        li(`Folder: ${r.folder}`),
-        li(`${r.folders} item folder${r.folders === 1 ? '' : 's'}` + (r.zips ? `, ${r.zips} zipped item${r.zips === 1 ? '' : 's'} (will be extracted)` : '')),
-        r.existing ? li(`${r.existing} already exist in Assets: missing files are merged in, nothing is overwritten.`) : null,
-        li(r.has_cache ? 'BoothDownloader cache found: files are matched to their Booth downloads.' : 'No BoothDownloader cache: files are matched by name on the next sync.'),
-        r.has_web_data ? li('BoothDownloader-web data found: English translations and aliases are imported too.') : null,
-        st.mode === 'move' && !r.same_drive ? li('This folder is on a different drive, so "Move" copies every file first. That can take a long time for big libraries.') : null));
-      goBtn.disabled = count === 0;
-      if (!count) result.append(h('div', { class: 'form-msg err', text: 'No item folders found in this folder.' }));
+      renderInspect();
     } catch (e) { fill(result, h('div', { class: 'form-msg err', text: e.message || 'Request failed.' })); }
     finally { checkBtn.disabled = false; }
   };
@@ -3966,6 +4001,7 @@ function onDownloadEvent(e) {
   if (!e) return;
   onModalDownload(e); onPanelDownload(e);
   if (lastDl.get(e.id) !== e.state) {
+    if (lastDl.size > 2000) lastDl.clear();
     lastDl.set(e.id, e.state);
     if (e.item_id != null && S.items.some((x) => x.id === String(e.item_id))) { pendingCards.add(String(e.item_id)); flushCards(); }
   }

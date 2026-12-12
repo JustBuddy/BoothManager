@@ -1,10 +1,11 @@
 //! HTTP access to BOOTH: session validation, library pages, item JSON, downloadable redirects.
 
 use anyhow::{anyhow, bail, Result};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
 use reqwest::{Client, Response, StatusCode};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "_plaza_session_nktz7u";
@@ -26,14 +27,51 @@ impl std::fmt::Display for BoothError {
     }
 }
 
+/// DNS resolver that validates every resolved IP against `is_public_ip` once and hands those exact
+/// socket addresses to reqwest/hyper, eliminating DNS-rebinding TOCTOU.
+struct PublicDnsResolver;
+
+impl Resolve for PublicDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let h = host.trim_end_matches('.').to_ascii_lowercase();
+            if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Refusing to fetch from local host.",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((h.as_str(), 0)).await?.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Could not resolve host.",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !is_public_ip(addr.ip()) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Refusing to fetch from a local or private address.",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as Addrs)
+        })
+    }
+}
+
 pub struct Booth {
     /// No automatic redirects: we need to see 302s (downloadables, login checks).
     http: Client,
+    /// No automatic redirects + SSRF-safe DNS resolver: used for untrusted external URLs/images.
+    public_http: Client,
     /// Follows redirects; used for public JSON, images and signed file URLs.
     pub anon: Client,
     cookie: Mutex<Option<String>>,
     rotated: Mutex<Option<String>>,
-    last_request: tokio::sync::Mutex<Instant>,
+    last_request: tokio::sync::Mutex<Option<Instant>>,
 }
 
 impl Booth {
@@ -48,6 +86,15 @@ impl Booth {
             .gzip(true)
             .build()
             .expect("http client");
+        let public_http = Client::builder()
+            .default_headers(headers.clone())
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(PublicDnsResolver))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .gzip(true)
+            .build()
+            .expect("public http client");
         let anon = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::limited(10))
@@ -58,15 +105,17 @@ impl Booth {
             .expect("http client");
         Booth {
             http,
+            public_http,
             anon,
             cookie: Mutex::new(cookie),
             rotated: Mutex::new(None),
-            last_request: tokio::sync::Mutex::new(Instant::now() - Duration::from_secs(5)),
+            last_request: tokio::sync::Mutex::new(None),
         }
     }
 
     pub fn set_cookie(&self, cookie: Option<String>) {
         *self.cookie.lock().unwrap() = cookie;
+        *self.rotated.lock().unwrap() = None;
     }
 
     pub fn has_cookie(&self) -> bool {
@@ -78,28 +127,39 @@ impl Booth {
         self.rotated.lock().unwrap().take()
     }
 
-    fn cookie_header(&self, with_session: bool) -> HeaderValue {
-        let c = self.cookie.lock().unwrap().clone();
-        let s = match (with_session, c) {
-            (true, Some(c)) => format!("{SESSION_COOKIE}={c}; adult=t"),
-            _ => "adult=t".to_string(),
+    fn make_cookie_header(session: Option<&str>) -> HeaderValue {
+        let s = match session {
+            Some(c) => format!("{SESSION_COOKIE}={c}; adult=t"),
+            None => "adult=t".to_string(),
         };
         HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static("adult=t"))
     }
 
-    fn capture_rotation(&self, resp: &Response) {
+    fn cookie_header(&self, with_session: bool) -> HeaderValue {
+        let c = if with_session { self.cookie.lock().unwrap().clone() } else { None };
+        Self::make_cookie_header(c.as_deref())
+    }
+
+    fn extract_rotated(resp: &Response) -> Option<String> {
         for v in resp.headers().get_all(SET_COOKIE) {
             let Ok(v) = v.to_str() else { continue };
             let first = v.split(';').next().unwrap_or("");
             if let Some(val) = first.strip_prefix(SESSION_COOKIE).and_then(|r| r.strip_prefix('=')) {
-                if val.is_empty() || val == "deleted" {
+                if val.is_empty() || val == "deleted" || val.chars().any(|c| c.is_control() || c == ';') {
                     continue;
                 }
-                let mut cookie = self.cookie.lock().unwrap();
-                if cookie.as_deref() != Some(val) && cookie.is_some() {
-                    *cookie = Some(val.to_string());
-                    *self.rotated.lock().unwrap() = Some(val.to_string());
-                }
+                return Some(val.to_string());
+            }
+        }
+        None
+    }
+
+    fn capture_rotation(&self, resp: &Response) {
+        if let Some(val) = Self::extract_rotated(resp) {
+            let mut cookie = self.cookie.lock().unwrap();
+            if cookie.as_deref() != Some(val.as_str()) && cookie.is_some() {
+                *cookie = Some(val.clone());
+                *self.rotated.lock().unwrap() = Some(val);
             }
         }
     }
@@ -108,11 +168,13 @@ impl Booth {
     async fn throttle(&self) {
         let mut last = self.last_request.lock().await;
         let min = Duration::from_millis(350);
-        let elapsed = last.elapsed();
-        if elapsed < min {
-            tokio::time::sleep(min - elapsed).await;
+        if let Some(prev) = *last {
+            let elapsed = prev.elapsed();
+            if elapsed < min {
+                tokio::time::sleep(min - elapsed).await;
+            }
         }
-        *last = Instant::now();
+        *last = Some(Instant::now());
     }
 
     /// GET with retries on 429/5xx/network errors. `auth` sends the session cookie and disables redirects.
@@ -142,6 +204,44 @@ impl Booth {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Checks a candidate session cookie without mutating the active session.
+    /// Returns `Ok(Some(effective_cookie))` if logged in (incorporating any rotation), `Ok(None)` if not.
+    pub async fn validate_cookie(&self, candidate: &str) -> Result<Option<String>> {
+        let mut current = candidate.to_string();
+        let mut url = "https://accounts.booth.pm/settings".to_string();
+        for _ in 0..5 {
+            self.throttle().await;
+            let resp = self
+                .http
+                .get(&url)
+                .header(COOKIE, Self::make_cookie_header(Some(&current)))
+                .send()
+                .await?;
+            if let Some(rot) = Self::extract_rotated(&resp) {
+                current = rot;
+            }
+            let st = resp.status();
+            if st.is_redirection() {
+                let loc = location(&resp, &url)?;
+                let u = url::Url::parse(&loc)?;
+                if u.scheme() == "https"
+                    && u.host_str() == Some("accounts.booth.pm")
+                    && u.path().trim_end_matches('/').ends_with("/settings")
+                {
+                    url = loc;
+                    continue;
+                }
+                return Ok(None);
+            }
+            if st.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Ok((!body.contains("users/sign_in\" method=\"post\"")).then_some(current));
+            }
+            bail!("BOOTH answered {st} for the account page");
+        }
+        Ok(None)
     }
 
     /// Checks the session against `accounts.booth.pm/settings` (200 there = logged in, redirect = not).
@@ -240,10 +340,10 @@ impl Booth {
         let st = resp.status();
         if st.is_redirection() {
             let loc = location(&resp, &url)?;
-            if loc.contains("sign_in") || loc.contains("accounts.booth.pm/users") {
+            let u = url::Url::parse(&loc)?;
+            if is_booth_login_redirect(&u) {
                 return Err(BoothError::NotLoggedIn.into());
             }
-            let u = url::Url::parse(&loc)?;
             if u.scheme() != "https" {
                 bail!("BOOTH returned a non-HTTPS download link");
             }
@@ -258,10 +358,24 @@ impl Booth {
     /// Fetches a public URL (e.g. preview image) while blocking SSRF to loopback/private/link-local
     /// addresses on both the initial request and every redirect hop.
     pub async fn get_public(&self, url: &str, accept: &str, adult_cookie: bool) -> Result<Response> {
+        self.get_public_with_lang(url, accept, None, adult_cookie).await
+    }
+
+    /// Fetches a public URL with optional `Accept-Language`, blocking SSRF on every hop via `PublicDnsResolver`.
+    pub async fn get_public_with_lang(
+        &self,
+        url: &str,
+        accept: &str,
+        accept_language: Option<&str>,
+        adult_cookie: bool,
+    ) -> Result<Response> {
         let mut cur = url.to_string();
-        for _ in 0..=5 {
-            let parsed = validate_public_url(&cur).await?;
-            let mut req = self.http.get(parsed).header(ACCEPT, accept);
+        for _ in 0..=8 {
+            let parsed = validate_public_url_syntax(&cur)?;
+            let mut req = self.public_http.get(parsed).header(ACCEPT, accept);
+            if let Some(lang) = accept_language {
+                req = req.header(ACCEPT_LANGUAGE, lang);
+            }
             if adult_cookie {
                 req = req.header(COOKIE, "adult=t");
             }
@@ -276,10 +390,16 @@ impl Booth {
     }
 }
 
+fn is_booth_login_redirect(u: &url::Url) -> bool {
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_booth = host == "accounts.booth.pm" || host == "booth.pm";
+    is_booth && (u.path().contains("sign_in") || u.path().starts_with("/users"))
+}
+
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -289,12 +409,14 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || a == 0
                 || (a == 100 && (b & 0xc0) == 64)
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (b == 18 || b == 19))
                 || a >= 240)
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-            if segs[0..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+            // IPv4-mapped IPv6 (::ffff:a.b.c.d) or deprecated IPv4-compatible (::a.b.c.d)
+            if segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0) && (segs[6] != 0 || segs[7] > 1) {
                 let v4 = std::net::Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
                     (segs[6] & 0xff) as u8,
@@ -302,6 +424,14 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                     (segs[7] & 0xff) as u8,
                 );
                 return is_public_ip(IpAddr::V4(v4));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]) {
+                return false;
+            }
+            // 6to4 (2002::/16) and Teredo (2001:0000::/32) and documentation (2001:db8::/32)
+            if segs[0] == 0x2002 || (segs[0] == 0x2001 && (segs[1] == 0x0000 || segs[1] == 0x0db8)) {
+                return false;
             }
             let s0 = segs[0];
             !(v6.is_loopback()
@@ -314,7 +444,7 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn validate_public_url(raw: &str) -> Result<url::Url> {
+fn validate_public_url_syntax(raw: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(raw).map_err(|_| anyhow!("Invalid URL."))?;
     if !matches!(parsed.scheme(), "https" | "http") {
         bail!("URL must use https:// or http://.");
@@ -335,17 +465,6 @@ async fn validate_public_url(raw: &str) -> Result<url::Url> {
             let h = d.trim_end_matches('.').to_ascii_lowercase();
             if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
                 bail!("Refusing to fetch from local host.");
-            }
-            let port = parsed.port_or_known_default().unwrap_or(443);
-            let mut resolved = false;
-            for addr in tokio::net::lookup_host((h.as_str(), port)).await? {
-                resolved = true;
-                if !is_public_ip(addr.ip()) {
-                    bail!("Refusing to fetch from a local or private address.");
-                }
-            }
-            if !resolved {
-                bail!("Could not resolve host.");
             }
         }
     }
@@ -372,7 +491,7 @@ pub fn is_not_logged_in(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_public_ip;
+    use super::{is_booth_login_redirect, is_public_ip};
     use std::net::IpAddr;
 
     #[test]
@@ -388,14 +507,27 @@ mod tests {
             "192.168.1.1",
             "169.254.169.254",
             "100.64.0.1",
+            "198.18.0.1",
             "::1",
             "::",
             "fc00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:1::1",
+            "2001:0::1",
         ] {
             assert!(!is_public_ip(bad.parse::<IpAddr>().unwrap()), "{bad} should be rejected");
         }
+    }
+
+    #[test]
+    fn login_redirect_ignores_signed_filenames() {
+        assert!(is_booth_login_redirect(&url::Url::parse("https://accounts.booth.pm/users/sign_in").unwrap()));
+        assert!(is_booth_login_redirect(&url::Url::parse("https://booth.pm/users/sign_in").unwrap()));
+        assert!(!is_booth_login_redirect(
+            &url::Url::parse("https://booth.pximg.net/dl/1234/sign_in_ui_pack.zip?sig=abc").unwrap()
+        ));
     }
 }

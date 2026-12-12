@@ -25,6 +25,8 @@ pub struct SyncStatus {
     pub done: u64,
     pub total: u64,
     pub last_finished: Option<i64>,
+    #[serde(skip)]
+    pub last_attempt: Option<i64>,
     pub last_error: Option<String>,
 }
 
@@ -48,6 +50,7 @@ pub struct TranslateStatus {
 
 pub struct App {
     pub paths: Paths,
+    pub instance_id: String,
     db: Mutex<Connection>,
     pub config: RwLock<Config>,
     pub booth: Booth,
@@ -73,8 +76,10 @@ impl App {
         let booth = Booth::new(config.cookie.clone());
         let last_finished = crate::db::kv_get(&conn, "last_sync").and_then(|v| v.parse().ok());
         let update = crate::update::load_cached(&conn);
+        let instance_id = root_instance_id(&paths.root);
         Arc::new(App {
             paths,
+            instance_id,
             db: Mutex::new(conn),
             config: RwLock::new(config),
             booth,
@@ -211,6 +216,7 @@ impl App {
         dl["failed"] = json!(failed);
         json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "instance_id": self.instance_id,
             "logged_in": *self.logged_in.lock().unwrap(),
             "has_cookie": self.booth.has_cookie(),
             "sync": sync,
@@ -220,4 +226,15 @@ impl App {
             "counts": { "items": items, "updates": updates, "not_downloaded": not_downloaded, "hidden": hidden },
         })
     }
+}
+
+fn root_instance_id(root: &std::path::Path) -> String {
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let s = canon.to_string_lossy().to_ascii_lowercase();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
 }

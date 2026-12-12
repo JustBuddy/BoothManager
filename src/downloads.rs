@@ -181,8 +181,10 @@ pub fn enqueue_where(app: &AppRef, where_sql: &str, args: &[&dyn rusqlite::ToSql
             "SELECT d.id FROM downloadables d JOIN items i ON i.id=d.item_id WHERE d.state IN ('available','failed') AND d.removed=0 AND ({where_sql})
              ORDER BY COALESCE(i.library_order, 1e9), d.position, d.id"
         );
-        let mut st = db.prepare(&sql).unwrap();
-        let ids = st.query_map(args, |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
+        let ids = match db.prepare(&sql) {
+            Ok(mut st) => st.query_map(args, |r| r.get(0)).map(|m| m.filter_map(|r| r.ok()).collect()).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         ids
     };
     enqueue(app, &ids)
@@ -243,29 +245,47 @@ async fn run_one(app: AppRef, id: i64) {
     let ctl = app.downloads.inner.lock().unwrap().active.get(&id).map(|a| a.ctl.clone());
     let Some(ctl) = ctl else { return };
     let res = download(&app, id, &ctl).await;
-    app.downloads.inner.lock().unwrap().active.remove(&id);
     match res {
         Ok(()) => {
+            app.downloads.inner.lock().unwrap().active.remove(&id);
             let item: Option<String> = app.db().query_row("SELECT item_id FROM downloadables WHERE id=?", [id], |r| r.get(0)).ok();
             if let Some(item) = item {
                 app.item_changed(&item);
             }
         }
         Err(e) => {
-            let stopped = e.downcast_ref::<Stopped>().map(|s| s.0);
-            let db = app.db();
+            // Re-read ctl in case Cancel arrived while unwinding from Pause.
+            let stopped = e.downcast_ref::<Stopped>().map(|s| {
+                let cur = ctl.load(Ordering::Relaxed);
+                if cur == CANCEL { CANCEL } else { s.0 }
+            });
             match stopped {
                 Some(PAUSE) => {
-                    let _ = db.execute("UPDATE downloadables SET state='queued' WHERE id=?", [id]);
-                    app.downloads.inner.lock().unwrap().queue.push_front(id);
+                    let db = app.db();
+                    let _ = db.execute("UPDATE downloadables SET state='queued' WHERE id=? AND state='downloading'", [id]);
+                    let mut i = app.downloads.inner.lock().unwrap();
+                    if i.active.remove(&id).is_some() && !i.queue.contains(&id) {
+                        i.queue.push_front(id);
+                    }
                 }
                 Some(_) => {
-                    let _ = db.execute("UPDATE downloadables SET state='available', bytes_done=0 WHERE id=?", [id]);
+                    app.downloads.inner.lock().unwrap().active.remove(&id);
+                    let db = app.db();
+                    // Do not overwrite 'ignored' if the user ignored an active download.
+                    let _ = db.execute(
+                        "UPDATE downloadables SET state='available', bytes_done=0 WHERE id=? AND state='downloading'",
+                        [id],
+                    );
                 }
                 None => {
+                    app.downloads.inner.lock().unwrap().active.remove(&id);
                     let msg = format!("{e:#}");
                     eprintln!("download {id} failed: {msg}");
-                    let _ = db.execute("UPDATE downloadables SET state='failed', error=? WHERE id=?", params![msg, id]);
+                    let db = app.db();
+                    let _ = db.execute(
+                        "UPDATE downloadables SET state='failed', error=? WHERE id=? AND state='downloading'",
+                        params![msg, id],
+                    );
                     if is_not_logged_in(&e) {
                         *app.logged_in.lock().unwrap() = Some(false);
                     }
@@ -277,29 +297,54 @@ async fn run_one(app: AppRef, id: i64) {
     app.downloads.notify.notify_one();
 }
 
-/// Makes a server-provided file name safe for Windows.
+/// Makes a server-provided file name safe for Windows and non-hidden for `scan.rs`.
 pub fn sanitize_filename(name: &str, fallback: &str) -> String {
     let mut s: String = name
         .chars()
         .map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
         .collect();
-    s = s.trim().trim_end_matches(['.', ' ']).to_string();
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
-        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    s = s.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    let stem = s.split('.').next().unwrap_or("");
+    let reserved = crate::config::is_windows_reserved(stem);
     if s.is_empty() || reserved {
         s = format!("{fallback}{}", if s.is_empty() { String::new() } else { format!("_{s}") });
     }
-    if s.chars().count() > 180 {
-        let ext = Path::new(&s).extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-        let keep: String = s.chars().take(180 - ext.chars().count().min(20)).collect();
+    if s.chars().count() > 180 || s.len() > 240 {
+        let ext = Path::new(&s)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.chars().count() <= 20 && e.len() <= 32)
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let max_chars = 180usize.saturating_sub(ext.chars().count());
+        let max_bytes = 240usize.saturating_sub(ext.len());
+        let mut keep = String::new();
+        for c in s.chars() {
+            if keep.chars().count() + 1 > max_chars || keep.len() + c.len_utf8() > max_bytes {
+                break;
+            }
+            keep.push(c);
+        }
+        let keep = keep.trim_end_matches(['.', ' ']);
         s = format!("{keep}{ext}");
     }
     s
 }
 
+fn names_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 fn unique_name(dir: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
-    if !dir.join(name).exists() && !taken(name) {
+    let exists_on_disk = |cand: &str| dir.join(cand).exists() || dir.join(format!("{cand}.part")).exists();
+    if !exists_on_disk(name) && !taken(name) {
         return name.to_string();
     }
     let p = Path::new(name);
@@ -307,11 +352,45 @@ fn unique_name(dir: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
     let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
     for n in 1.. {
         let cand = format!("{stem} ({n}){ext}");
-        if !dir.join(&cand).exists() && !taken(&cand) {
+        if !exists_on_disk(&cand) && !taken(&cand) {
             return cand;
         }
     }
     unreachable!()
+}
+
+/// Atomically picks and reserves a unique filename for `id` in `downloadables` under the DB lock,
+/// preventing concurrent downloads for the same item from colliding on the same `.part` file.
+fn reserve_target_name(app: &AppRef, id: i64, item_id: &str, dir: &Path, preferred: &str, allow_untracked: bool) -> Result<(String, PathBuf)> {
+    let db = app.db();
+    let taken: Vec<String> = {
+        let mut st = db.prepare(
+            "SELECT filename FROM downloadables WHERE item_id=? AND id<>? AND filename IS NOT NULL AND state IN ('done','downloading')",
+        )?;
+        let v = st.query_map(params![item_id, id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        v
+    };
+    let is_taken = |n: &str| taken.iter().any(|t| names_equal(t, n));
+    let final_name = if allow_untracked && dir.join(preferred).exists() && !dir.join(format!("{preferred}.part")).exists() && !is_taken(preferred) {
+        preferred.to_string()
+    } else {
+        unique_name(dir, preferred, &is_taken)
+    };
+    db.execute("UPDATE downloadables SET filename=?2 WHERE id=?1", params![id, final_name])?;
+    Ok((final_name.clone(), dir.join(&final_name)))
+}
+
+async fn sleep_interruptible(dur: Duration, ctl: &Arc<AtomicU8>) -> Result<()> {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        let stop = ctl.load(Ordering::Relaxed);
+        if stop != RUN {
+            return Err(Stopped(stop).into());
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
+    }
+    Ok(())
 }
 
 fn file_name_from_url(u: &str) -> Option<String> {
@@ -345,7 +424,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
     let mut last_err = anyhow!("download failed");
     for attempt in 1..=4u32 {
         if attempt > 1 {
-            tokio::time::sleep(Duration::from_secs([0, 0, 3, 10, 30][attempt as usize])).await;
+            sleep_interruptible(Duration::from_secs([0, 0, 3, 10, 30][attempt as usize]), ctl).await?;
         }
         let stop = ctl.load(Ordering::Relaxed);
         if stop != RUN {
@@ -362,20 +441,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         if target.is_none() {
             let raw = file_name_from_url(&signed).or(label.clone()).unwrap_or_else(|| format!("download_{id}"));
             let name = sanitize_filename(&raw, &format!("download_{id}"));
-            // Don't overwrite files that belong to another downloadable (e.g. an older version with the same name).
-            let taken: Vec<String> = {
-                let db = app.db();
-                let mut st = db.prepare("SELECT filename FROM downloadables WHERE item_id=? AND id<>? AND filename IS NOT NULL AND state IN ('done','downloading')")?;
-                let v = st.query_map(params![item_id, id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-                v
-            };
-            let is_taken = |n: &str| taken.iter().any(|t| t == n);
-            let final_name = if dir.join(&name).exists() && !is_taken(&name) {
-                name.clone() // an untracked file with the same name: size check below decides
-            } else {
-                unique_name(&dir, &name, &is_taken)
-            };
-            target = Some((final_name.clone(), dir.join(&final_name)));
+            target = Some(reserve_target_name(app, id, &item_id, &dir, &name, true)?);
         }
         let (name, path) = target.clone().unwrap();
         let part = dir.join(format!("{name}.part"));
@@ -421,19 +487,20 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         };
 
         // Same name already on disk and untracked: adopt it if the size matches.
-        if path.exists() {
+        let (name, path, part) = if path.exists() {
             let len = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
             if total == Some(len) {
                 drop(resp);
                 let _ = tokio::fs::remove_file(&part).await;
-                return finish(app, id, &item_id, &name, len).await;
+                return finish(app, id, &item_id, &name, len);
             }
-            let taken = |_: &str| false;
-            let new_name = unique_name(&dir, &name, &taken);
-            target = Some((new_name.clone(), dir.join(&new_name)));
-            last_err = anyhow!("name clash, retrying as {new_name}");
-            continue;
-        }
+            let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false)?;
+            target = Some((new_name.clone(), new_path.clone()));
+            let new_part = dir.join(format!("{new_name}.part"));
+            (new_name, new_path, new_part)
+        } else {
+            (name, path, part)
+        };
 
         {
             let db = app.db();
@@ -512,9 +579,27 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
                 continue;
             }
         }
-        tokio::fs::rename(&part, &path).await?;
+        // Brief retry on rename for transient Windows antivirus/indexer file locks.
+        let mut rename_err = None;
+        for try_n in 0..5 {
+            match tokio::fs::rename(&part, &path).await {
+                Ok(()) => {
+                    rename_err = None;
+                    break;
+                }
+                Err(e) => {
+                    rename_err = Some(e);
+                    if try_n < 4 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = rename_err {
+            return Err(e.into());
+        }
         mark_of_the_web(&path).await;
-        return finish(app, id, &item_id, &name, bytes).await;
+        return finish(app, id, &item_id, &name, bytes);
     }
     if let Some(be) = last_err.downcast_ref::<crate::booth::BoothError>() {
         bail!("{be}");
@@ -534,19 +619,21 @@ async fn mark_of_the_web(path: &Path) {
 #[cfg(not(windows))]
 async fn mark_of_the_web(_path: &Path) {}
 
-async fn finish(app: &AppRef, id: i64, item_id: &str, name: &str, size: u64) -> Result<()> {
+fn finish(app: &AppRef, id: i64, item_id: &str, name: &str, size: u64) -> Result<()> {
     let t = now();
     let db = app.db();
-    db.execute(
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
         "UPDATE downloadables SET state='done', filename=?2, size=?3, bytes_done=?3, downloaded_at=?4, error=NULL, is_new=0 WHERE id=?1",
         params![id, name, size as i64, t],
     )?;
-    db.execute(
+    tx.execute(
         "INSERT INTO local_files(item_id, name, size, mtime) VALUES(?,?,?,?)
          ON CONFLICT(item_id, name) DO UPDATE SET size=excluded.size, mtime=excluded.mtime",
         params![item_id, name, size as i64, t],
     )?;
-    db.execute("UPDATE items SET first_download_at=COALESCE(first_download_at, ?2) WHERE id=?1", params![item_id, t])?;
+    tx.execute("UPDATE items SET first_download_at=COALESCE(first_download_at, ?2) WHERE id=?1", params![item_id, t])?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -559,5 +646,9 @@ mod tests {
         assert_eq!(sanitize_filename("CON.txt", "dl"), "dl_CON.txt");
         assert_eq!(sanitize_filename("  ", "dl"), "dl");
         assert_eq!(sanitize_filename("name. ", "dl"), "name");
+        assert_eq!(sanitize_filename(".hidden.zip", "dl"), "hidden.zip");
+        let long_ext = format!("a.{}", "x".repeat(250));
+        let clean = sanitize_filename(&long_ext, "dl");
+        assert!(clean.len() <= 240 && clean.chars().count() <= 180);
     }
 }

@@ -268,12 +268,6 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
     Ok(map)
 }
 
-pub fn summary(app: &AppRef, id: &str) -> Option<Summary> {
-    let adult = adult_regex(&app.cfg().adult_keywords);
-    let lang = app.lang();
-    summaries_for_ids(&app.db(), &lang, &adult, &[id]).ok()?.remove(id)
-}
-
 // ---------- search ----------
 
 #[derive(Debug, PartialEq)]
@@ -347,17 +341,24 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     let mut items = summaries(&db, &lang, &adult_re, "", &[])?;
     let get = |k: &str| p.get(k).map(|s| s.as_str()).unwrap_or("");
 
+    let terms = tokenize(get("q"));
+    let wants_hidden = terms
+        .iter()
+        .any(|t| !t.neg && t.key.as_deref() == Some("is") && t.value.eq_ignore_ascii_case("hidden"));
+
     match get("type") {
         "avatar" => items.retain(|i| i.is_avatar),
         "asset" => items.retain(|i| !i.is_avatar),
         _ => {}
     }
     let status = get("status");
-    // Hidden items only appear when Status is explicitly switched to "hidden".
+    // Hidden items only appear when Status is explicitly "hidden" or the query explicitly asks for `is:hidden`.
     if status == "hidden" {
         items.retain(|i| i.hidden);
     } else {
-        items.retain(|i| !i.hidden);
+        if !wants_hidden {
+            items.retain(|i| !i.hidden);
+        }
         match status {
             "downloaded" => items.retain(|i| i.dl_state == "complete"),
             "not_downloaded" => items.retain(|i| matches!(i.dl_state, "none" | "partial")),
@@ -386,7 +387,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     }
 
     let mut cached_labels: Option<Vec<crate::labels::Label>> = None;
-    for term in tokenize(get("q")) {
+    for term in terms {
         let v = term.value.to_lowercase();
         let keep: Box<dyn Fn(&Summary) -> bool> = match term.key.as_deref() {
             Some("shop" | "author") => Box::new(move |i: &Summary| {
@@ -442,7 +443,10 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                     Box::new(move |i: &Summary| {
                         i.name.to_lowercase().contains(&v)
                             || i.name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || i.display_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || i.short_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
                             || i.shop_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || i.shop_name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
                             || i.tags.iter().any(|t| t.to_lowercase().contains(&v))
                             || i.aliases.iter().any(|t| t.to_lowercase().contains(&v))
                             || i.id == v
@@ -540,11 +544,11 @@ pub fn downloadable_json(app: &AppRef, r: &rusqlite::Row, item_id: &str) -> rusq
 }
 
 pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
-    let s = summary(app, id).ok_or_else(|| anyhow!("item not found"))?;
     let adult = adult_regex(&app.cfg().adult_keywords);
     let lang = app.lang();
     let dir = app.paths.item_dir(id);
     let db = app.db();
+    let s = summaries_for_ids(&db, &lang, &adult, &[id])?.remove(id).ok_or_else(|| anyhow!("item not found"))?;
     let (description, url, shop_url, category, images, note): (Option<String>, Option<String>, Option<String>, Option<String>, String, String) =
         db.query_row(
             "SELECT description, url, shop_url, category, images, note FROM items WHERE id=?",
@@ -553,14 +557,6 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
         )?;
     let description_en = description.as_deref().and_then(|d| crate::db::translation(&db, d, &lang));
     let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
-    let local = local_images(&dir, &remote);
-    let mut imgs: Vec<String> = local.iter().map(|n| media_url(id, n)).collect();
-    for r in &remote {
-        let present = crate::items::image_file_name(r).is_some_and(|n| local.contains(&n));
-        if !present {
-            imgs.push(r.clone());
-        }
-    }
 
     let downloadables: Vec<Value> = {
         let mut st = db.prepare("SELECT * FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
@@ -606,6 +602,15 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
     let assets = mini_from_map(&rel_map, &asset_ids)?;
     let more = mini_from_map(&rel_map, &shop_ids)?;
     drop(db);
+
+    let local = local_images(&dir, &remote);
+    let mut imgs: Vec<String> = local.iter().map(|n| media_url(id, n)).collect();
+    for r in &remote {
+        let present = crate::items::image_file_name(r).is_some_and(|n| local.contains(&n));
+        if !present {
+            imgs.push(r.clone());
+        }
+    }
 
     let desc = description.clone().unwrap_or_default();
     let hay = format!("{} {} {} {}", s.name, s.tags.join(" "), desc, description_en.clone().unwrap_or_default());
@@ -763,11 +768,15 @@ mod tests {
             assert!(ids.contains(&"av1".to_string()));
             assert!(ids.contains(&"as1".to_string()));
         }
-        // Status=hidden shows ONLY hidden items.
+        // Status=hidden shows ONLY hidden items; `is:hidden` works under default status too.
         let mut p = HashMap::new();
         p.insert("status".into(), "hidden".into());
         let hidden_ids: Vec<String> = filter_items(&app, &p).unwrap().into_iter().map(|i| i.id).collect();
         assert_eq!(hidden_ids, vec!["as2"]);
+        let mut p_q = HashMap::new();
+        p_q.insert("q".into(), "is:hidden".into());
+        let q_hidden_ids: Vec<String> = filter_items(&app, &p_q).unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(q_hidden_ids, vec!["as2"]);
 
         // Relations & more_by_shop & related_count exclude hidden items.
         let d = detail(&app, "av1").unwrap();

@@ -93,13 +93,32 @@ fn to_rgb_on_dark(img: DynamicImage) -> image::RgbImage {
 }
 
 fn open_image_bounded(path: &std::path::Path) -> Result<DynamicImage> {
-    let mut reader = image::ImageReader::open(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let mut reader = image::ImageReader::open(path)
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?
+        .with_guessed_format()
+        .map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().map_err(|e| anyhow!("{}: {e}", path.display()))
+}
+
+fn rename_with_retry(tmp: &std::path::Path, out: &std::path::Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for i in 0..5 {
+        match std::fs::rename(tmp, out) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if i < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap())
 }
 
 /// Generates a cached `Mini` (128×128 square) or `View` (<=1600px contain) JPEG for a local item image.
@@ -133,13 +152,18 @@ pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant
     let rgb = to_rgb_on_dark(resized);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
-    {
+    let write_res: Result<()> = (|| {
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(f);
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
         rgb.write_with_encoder(enc)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, out) {
+    if let Err(e) = rename_with_retry(&tmp, out) {
         let _ = std::fs::remove_file(&tmp);
         if !out.exists() {
             return Err(e.into());
@@ -167,7 +191,7 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
     }
     let src_path = app.paths.item_dir(id).join(&src);
     let img = open_image_bounded(&src_path)?;
-    let thumb = square(&img).to_rgb8();
+    let thumb = to_rgb_on_dark(square(&img));
     let accent = accent_color(&thumb);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
@@ -182,11 +206,9 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, &out) {
+    if let Err(e) = rename_with_retry(&tmp, &out) {
         let _ = std::fs::remove_file(&tmp);
-        if !out.exists() {
-            return Err(e.into());
-        }
+        return Err(e.into());
     }
     std::fs::write(&stamp, v.to_string())?;
     app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;

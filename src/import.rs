@@ -184,22 +184,24 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
     }
 
     // BoothDownloader's cache knows which downloadable id produced which file.
+    let imported_set: std::collections::HashSet<&str> = imported.iter().map(String::as_str).collect();
     let cache = read_json(&out.join("_BoothDownloadCache.json"));
     let dl_re = Regex::new(r"downloadables/(\d+)").unwrap();
     if let Some(items) = cache.as_ref().and_then(|c| c.get("Items")).and_then(Value::as_object) {
         let db = app.db();
+        let tx = db.unchecked_transaction()?;
         let t = now();
         for (id, v) in items {
-            if !crate::config::valid_id(id) {
+            if !crate::config::valid_id(id) || !imported_set.contains(id.as_str()) {
                 continue;
             }
             let mut seen = Vec::new();
             if let Some(files) = v.get("DownloadableFiles").and_then(Value::as_object) {
                 for (pos, (url, f)) in files.iter().enumerate() {
                     let (Some(c), Some(f)) = (dl_re.captures(url), f.as_str().and_then(crate::custom::safe_file_name)) else { continue };
-                    let dl: i64 = c[1].parse().unwrap_or(0);
+                    let Ok(dl) = c[1].parse::<i64>() else { continue };
                     seen.push(dl);
-                    db.execute(
+                    tx.execute(
                         "INSERT INTO downloadables(id, item_id, label, filename, first_seen, position) VALUES(?,?,?,?,?,?)
                          ON CONFLICT(id) DO UPDATE SET filename=COALESCE(downloadables.filename, excluded.filename)",
                         params![dl, id, f, f, t, pos as i64],
@@ -209,9 +211,9 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
             if let Some(list) = v.get("Downloadables").and_then(Value::as_array) {
                 for (pos, url) in list.iter().filter_map(Value::as_str).enumerate() {
                     if let Some(c) = dl_re.captures(url) {
-                        let dl: i64 = c[1].parse().unwrap_or(0);
+                        let Ok(dl) = c[1].parse::<i64>() else { continue };
                         if !seen.contains(&dl) {
-                            db.execute(
+                            tx.execute(
                                 "INSERT OR IGNORE INTO downloadables(id, item_id, first_seen, position) VALUES(?,?,?,?)",
                                 params![dl, id, t, pos as i64],
                             )?;
@@ -220,6 +222,7 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
                 }
             }
         }
+        tx.commit()?;
     }
 
     app.set_phase("scan", "Indexing imported items…", 0, imported.len() as u64);
@@ -266,39 +269,42 @@ fn import_web_data(app: &AppRef, web: &Path) -> Result<usize> {
         return Ok(0);
     }
     let bad = |s: &str| s.contains("Error 500") || s.contains("That's an error") || s.trim().is_empty();
+    // Read JSON files before taking the DB lock.
+    let tr_cache = read_json(&web.join("cache").join("translation_cache.json"));
+    let desc_cache = read_json(&web.join("cache").join("descriptions_cache.json"));
+    let alias_cache = read_json(&web.join("alias.json"));
+
     let db = app.db();
+    let tx = db.unchecked_transaction()?;
     let t = now();
     let mut n = 0;
-    if let Some(Value::Object(m)) = read_json(&web.join("cache").join("translation_cache.json")) {
+    if let Some(Value::Object(m)) = tr_cache {
+        let mut st = tx.prepare("INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)")?;
         for (src, v) in m {
             if let Some(en) = v.as_str().filter(|s| !bad(s)) {
-                n += db.execute(
-                    "INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)",
-                    params![src, en, t],
-                )?;
+                n += st.execute(params![src, en, t])?;
             }
         }
     }
-    if let Some(Value::Object(m)) = read_json(&web.join("cache").join("descriptions_cache.json")) {
+    if let Some(Value::Object(m)) = desc_cache {
+        let mut sel = tx.prepare("SELECT description FROM items WHERE id=?")?;
+        let mut ins = tx.prepare("INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)")?;
         for (id, v) in m {
             let Some(en) = v.as_str().filter(|s| !bad(s)) else { continue };
-            let desc: Option<String> = db.query_row("SELECT description FROM items WHERE id=?", [&id], |r| r.get(0)).ok().flatten();
+            let desc: Option<String> = sel.query_row([&id], |r| r.get(0)).ok().flatten();
             if let Some(d) = desc {
-                n += db.execute(
-                    "INSERT OR IGNORE INTO translations(src, lang, text, provider, at) VALUES(?, 'en', ?, 'import', ?)",
-                    params![d, en, t],
-                )?;
+                n += ins.execute(params![d, en, t])?;
             }
         }
     }
-    if let Some(Value::Object(m)) = read_json(&web.join("alias.json")) {
+    if let Some(Value::Object(m)) = alias_cache {
         for (id, v) in m {
             let mut list: Vec<String> = match v {
                 Value::String(s) => vec![s],
                 Value::Array(a) => a.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                 _ => continue,
             };
-            let cur: Option<String> = db.query_row("SELECT aliases FROM items WHERE id=?", [&id], |r| r.get(0)).ok();
+            let cur: Option<String> = tx.query_row("SELECT aliases FROM items WHERE id=?", [&id], |r| r.get(0)).ok();
             let Some(cur) = cur else { continue };
             let mut have: Vec<String> = serde_json::from_str(&cur).unwrap_or_default();
             list.retain(|a| !have.contains(a));
@@ -307,9 +313,10 @@ fn import_web_data(app: &AppRef, web: &Path) -> Result<usize> {
             }
             n += list.len();
             have.extend(list);
-            db.execute("UPDATE items SET aliases=? WHERE id=?", params![serde_json::to_string(&have)?, id])?;
+            tx.execute("UPDATE items SET aliases=? WHERE id=?", params![serde_json::to_string(&have)?, id])?;
         }
     }
+    tx.commit()?;
     Ok(n)
 }
 
@@ -330,6 +337,34 @@ fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<()> {
     Ok(())
 }
 
+fn import_tmp_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".{}.bm-import.tmp", std::process::id()));
+    PathBuf::from(os)
+}
+
+fn safe_zip_rel_path(rel: &Path) -> bool {
+    let mut any = false;
+    for comp in rel.components() {
+        let Component::Normal(os) = comp else { return false };
+        let Some(s) = os.to_str() else { return false };
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.ends_with(['.', ' '])
+            || s.chars().any(|c| c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        {
+            return false;
+        }
+        let stem = s.split('.').next().unwrap_or("");
+        if crate::config::is_windows_reserved(stem) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
@@ -345,9 +380,12 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
         } else if ft.is_file() {
             let same = to.exists() && fs::metadata(&to)?.len() == e.metadata()?.len();
             if !to.exists() {
-                let tmp = to.with_extension("bm-import.tmp");
-                fs::copy(&from, &tmp)?;
-                fs::rename(&tmp, &to)?;
+                let tmp = import_tmp_path(&to);
+                let res = fs::copy(&from, &tmp).and_then(|_| fs::rename(&tmp, &to));
+                if let Err(err) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
             }
             if remove_src && (same || fs::metadata(&to)?.len() == e.metadata()?.len()) {
                 fs::remove_file(&from)?;
@@ -385,6 +423,9 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
             continue;
         }
         let Some(rel) = entry.enclosed_name() else { continue };
+        if !safe_zip_rel_path(&rel) {
+            continue;
+        }
         let target = dst.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&target)?;
@@ -400,7 +441,7 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
         if remaining == 0 {
             bail!("Archive exceeds maximum extracted size.");
         }
-        let tmp = target.with_extension("bm-import.tmp");
+        let tmp = import_tmp_path(&target);
         let copied = {
             let mut out = fs::File::create(&tmp)?;
             let mut limited = io::Read::take(entry, remaining.saturating_add(1));

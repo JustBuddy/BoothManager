@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v0.1.0-alpha.13)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark release as prerelease'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'false'
+          - 'true'
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Resolve release tag and version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([\-+][0-9A-Za-z.\-]+)?$') {
+            throw "Invalid release tag '$tag'. Expected SemVer tag like v0.1.0-alpha.13 or v1.0.0."
+          }
+          $version = $tag.Substring(1)
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify Cargo.toml version matches tag
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $toml = Get-Content -Raw Cargo.toml
+          if ($toml -notmatch '(?ms)^\[package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "Could not parse [package] version from Cargo.toml"
+          }
+          $cargoVersion = $Matches[1]
+          if ($cargoVersion -ne $env:EXPECTED_VERSION) {
+            throw "Cargo.toml version ($cargoVersion) does not match tag version ($env:EXPECTED_VERSION)."
+          }
+          Write-Host "Verified Cargo.toml version matches tag: $cargoVersion"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check headless build (no-default-features)
+        run: cargo check --no-default-features --locked
+
+      - name: Check frontend JavaScript syntax
+        run: node --check web/app.js
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package assets and generate release notes
+        id: pkg
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $PWD "release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $exeSrc = Join-Path $PWD "target/release/BoothManager.exe"
+          if (-not (Test-Path $exeSrc)) {
+            throw "Release binary not found at $exeSrc"
+          }
+
+          $exeDst = Join-Path $outDir "BoothManager.exe"
+          $zipName = "BoothManager-$($env:VERSION)-win-x64.zip"
+          $zipDst = Join-Path $outDir $zipName
+
+          Copy-Item -Path $exeSrc -Destination $exeDst -Force
+          Compress-Archive -Path $exeDst -DestinationPath $zipDst -CompressionLevel Optimal -Force
+
+          $exeHash = (Get-FileHash -Path $exeDst -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipDst -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          Write-Host "BoothManager.exe SHA-256: $exeHash"
+          Write-Host "$zipName SHA-256: $zipHash"
+
+          # Use annotated tag body if present; otherwise fall back to GitHub generated release notes.
+          $tagType = (git cat-file -t "refs/tags/$($env:TAG)" 2>$null)
+          $body = ""
+          if ($tagType -eq "tag") {
+            $rawTag = (git tag -l --format='%(contents)' "$($env:TAG)" | Out-String)
+            $body = ($rawTag -replace '(?ms)\r?\n?-----BEGIN [A-Z0-9 ]+ SIGNATURE-----.*\z', '').Trim()
+          }
+          if (-not $body) {
+            $gen = (gh api "repos/$($env:GITHUB_REPOSITORY)/releases/generate-notes" -f "tag_name=$($env:TAG)" --jq '.body' | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to generate release notes via GitHub API"
+            }
+            $body = @(
+              '## Updating'
+              ''
+              'Close BoothManager and replace `BoothManager.exe` with the new one. Your `Assets/` and `database/` folders stay untouched.'
+              ''
+              $gen
+            ) -join "`n"
+          }
+
+          if ($body -notmatch 'SmartScreen') {
+            $arrow = [char]0x2192
+            $body += "`n`n" + (@(
+              '## Notes'
+              ''
+              "The exe isn't code-signed, so Windows SmartScreen may warn the first time you run it. Click **More info $arrow Run anyway**."
+            ) -join "`n")
+          }
+
+          if ($body -notmatch '\*\*SHA-256\*\*') {
+            $fence = '```'
+            $body += "`n`n" + (@(
+              '**SHA-256**'
+              ''
+              $fence
+              "$exeHash  BoothManager.exe"
+              "$zipHash  $zipName"
+              $fence
+            ) -join "`n")
+          }
+
+          $notesPath = Join-Path $outDir "notes.md"
+          [System.IO.File]::WriteAllText($notesPath, $body + "`n", [System.Text.UTF8Encoding]::new($false))
+
+          # Keep alphas as latest while no stable tag exists so /releases/latest stays current.
+          $isPre = $false
+          if ($env:INPUT_PRERELEASE -eq 'true') {
+            $isPre = $true
+          } elseif ($env:INPUT_PRERELEASE -eq 'false') {
+            $isPre = $false
+          } else {
+            $hasPre = $env:VERSION.Contains('-')
+            $stableTags = @(git tag -l 'v*' | Where-Object { $_ -and ($_ -notmatch '-') })
+            $isPre = ($hasPre -and ($stableTags.Count -gt 0))
+          }
+
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BoothManager-${{ steps.meta.outputs.version }}-win-x64
+          path: |
+            release-out/BoothManager.exe
+            release-out/${{ steps.pkg.outputs.zip_name }}
+            release-out/notes.md
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          IS_PRERELEASE: ${{ steps.pkg.outputs.is_prerelease }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $title = "BoothManager $($env:VERSION)"
+          $notes = "release-out/notes.md"
+          $exe = "release-out/BoothManager.exe"
+          $zip = "release-out/$($env:ZIP_NAME)"
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $null = gh release view "$($env:TAG)" 2>&1
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            gh release upload "$($env:TAG)" $exe $zip --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            if ($env:IS_PRERELEASE -eq 'true') {
+              gh release edit "$($env:TAG)" --title $title --notes-file $notes --prerelease=true --latest=false
+            } else {
+              gh release edit "$($env:TAG)" --title $title --notes-file $notes --prerelease=false --latest=true
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+          } else {
+            if ($env:IS_PRERELEASE -eq 'true') {
+              gh release create "$($env:TAG)" $exe $zip --title $title --notes-file $notes --prerelease --verify-tag
+            } else {
+              gh release create "$($env:TAG)" $exe $zip --title $title --notes-file $notes --latest --verify-tag
+            }
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

@@ -4,16 +4,52 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf, Prefix};
 
+/// True if `stem` (before the first dot) is a Windows reserved device name.
+pub fn is_windows_reserved(stem: &str) -> bool {
+    let u = stem.to_ascii_uppercase();
+    matches!(u.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((u.starts_with("COM") || u.starts_with("LPT"))
+            && u.len() == 4
+            && u.as_bytes()[3].is_ascii_digit())
+}
+
 /// True if `id` is a safe single path segment for an item directory inside `Assets/`.
 pub fn valid_id(id: &str) -> bool {
     if id.is_empty() || id.len() > 255 || id == "." || id == ".." || id.starts_with('.') {
         return false;
     }
-    if id.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) {
+    if id.ends_with(['.', ' ']) {
+        return false;
+    }
+    if id
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return false;
+    }
+    let stem = id.split('.').next().unwrap_or("");
+    if is_windows_reserved(stem) {
         return false;
     }
     let mut comps = Path::new(id).components();
     matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Strips the Windows verbatim prefix (`\\?\`) for local paths so Win32 Shell APIs
+/// (`SHFileOperationW`, `ShellExecuteW`, `explorer.exe`) accept them. Returns `None` for
+/// verbatim UNC paths (`\\?\UNC\...`).
+pub fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    Some(path.to_path_buf())
 }
 
 /// True if `path` looks like a Windows UNC/network share path (`\\server\share` or `//server/share`).
@@ -141,7 +177,11 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        let tmp = path.with_extension("json.tmp");
+        static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         let data = serde_json::to_vec_pretty(self)?;
         write_private(&tmp, &data)?;
         if let Err(e) = std::fs::rename(&tmp, path) {
@@ -214,6 +254,7 @@ mod tests {
     fn validates_ids() {
         assert!(valid_id("5541093"));
         assert!(valid_id("creator.winter-coat"));
+        assert!(valid_id("comp.outfit"));
         assert!(!valid_id(""));
         assert!(!valid_id("."));
         assert!(!valid_id(".."));
@@ -223,6 +264,21 @@ mod tests {
         assert!(!valid_id("a/b"));
         assert!(!valid_id("C:foo"));
         assert!(!valid_id("foo\nbar"));
+        assert!(!valid_id("CON"));
+        assert!(!valid_id("com1.item"));
+        assert!(!valid_id("foo."));
+        assert!(!valid_id("foo "));
+        assert!(!valid_id("bad*name"));
+    }
+
+    #[test]
+    fn strips_verbatim_prefix() {
+        #[cfg(windows)]
+        {
+            assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Assets\a.png")), Some(PathBuf::from(r"C:\Assets\a.png")));
+            assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.png")), None);
+        }
+        assert_eq!(strip_verbatim_prefix(Path::new(r"C:\Assets\a.png")), Some(PathBuf::from(r"C:\Assets\a.png")));
     }
 
     #[test]

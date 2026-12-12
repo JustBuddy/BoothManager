@@ -56,7 +56,7 @@ fn list_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64, i64)>) {
             list_files(&p, base, out);
         } else if ft.is_file() {
             let name = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
-            if name.ends_with(".part") || name.split('/').any(|s| s.starts_with('.')) {
+            if name.ends_with(".part") || name.ends_with(".bm-import.tmp") || name.split('/').any(|s| s.starts_with('.')) {
                 continue;
             }
             let md = e.metadata().ok();
@@ -116,10 +116,16 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
             match row {
                 None => return Ok(()),
                 Some((src, _)) if src == "local" || src == "custom" => {
-                    db.execute("DELETE FROM items WHERE id=?", [id])?;
-                    db.execute("DELETE FROM local_files WHERE item_id=?", [id])?;
-                    db.execute("DELETE FROM downloadables WHERE item_id=?", [id])?;
-                    db.execute("DELETE FROM items_fts WHERE id=?", [id])?;
+                    let tx = db.unchecked_transaction()?;
+                    tx.execute("DELETE FROM items WHERE id=?", [id])?;
+                    tx.execute("DELETE FROM local_files WHERE item_id=?", [id])?;
+                    tx.execute("DELETE FROM downloadables WHERE item_id=?", [id])?;
+                    tx.execute("DELETE FROM relations WHERE src=?1 OR dst=?1", [id])?;
+                    tx.execute("DELETE FROM relation_blocks WHERE src=?1 OR dst=?1", [id])?;
+                    tx.execute("DELETE FROM items_fts WHERE id=?", [id])?;
+                    tx.commit()?;
+                    drop(db);
+                    crate::thumbs::remove(app, id);
                     return Ok(());
                 }
                 _ => {}
@@ -176,10 +182,21 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
                 params![id, name, *size as i64, mtime],
             )?;
         }
-        let present: HashMap<&str, u64> = files.iter().map(|(n, s, _)| (n.as_str(), *s)).collect();
+        let norm_key = |s: &str| -> String {
+            #[cfg(windows)]
+            {
+                s.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                s.to_string()
+            }
+        };
+        let present: HashMap<String, (&str, u64)> = files.iter().map(|(n, s, _)| (norm_key(n), (n.as_str(), *s))).collect();
 
         // Downloads whose file disappeared go back to "available" (or are pruned if removed from Booth).
-        let dls: Vec<(i64, Option<String>, Option<String>, String, bool)> = {
+        type DlRow = (i64, Option<String>, Option<String>, String, bool);
+        let dls: Vec<DlRow> = {
             let mut st = tx.prepare("SELECT id, filename, label, state, removed FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
             let rows = st
                 .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
@@ -190,14 +207,14 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
         for (_, filename, _, state, _) in &dls {
             if state == "done" {
                 if let Some(f) = filename {
-                    claimed.insert(f.clone());
+                    claimed.insert(norm_key(f));
                 }
             }
         }
         for (dl_id, filename, label, state, removed) in &dls {
             match state.as_str() {
                 "done" => {
-                    let ok = filename.as_deref().is_some_and(|f| present.contains_key(f));
+                    let ok = filename.as_deref().is_some_and(|f| present.contains_key(&norm_key(f)));
                     if !ok {
                         if *removed {
                             tx.execute("DELETE FROM downloadables WHERE id=?", [dl_id])?;
@@ -211,17 +228,22 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
                 }
                 "available" | "failed" if !*removed => {
                     // Adopt a file that is already there (e.g. downloaded earlier by another tool).
-                    let cand = filename.iter().chain(label.iter()).find(|n| present.contains_key(n.as_str()) && !claimed.contains(*n));
-                    if let Some(n) = cand {
-                        let size = present[n.as_str()] as i64;
+                    let cand = filename
+                        .iter()
+                        .chain(label.iter())
+                        .find_map(|n| {
+                            let k = norm_key(n);
+                            (!claimed.contains(&k)).then(|| present.get(&k).copied().map(|(actual, sz)| (k, actual, sz))).flatten()
+                        });
+                    if let Some((k, actual, size)) = cand {
                         tx.execute(
                             // downloaded_at stays NULL: adopted files are not downloads and
                             // must not flood the "Recently completed" list after an import.
                             "UPDATE downloadables SET state='done', filename=?2, size=COALESCE(size, ?3), bytes_done=?3, error=NULL,
                                 is_new=0 WHERE id=?1",
-                            params![dl_id, n, size],
+                            params![dl_id, actual, size as i64],
                         )?;
-                        claimed.insert(n.clone());
+                        claimed.insert(k);
                     }
                 }
                 _ => {}

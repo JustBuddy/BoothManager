@@ -28,14 +28,8 @@ fn slugify(s: &str, max: usize) -> String {
     slug.trim_matches('-').to_string()
 }
 
-fn is_windows_reserved(stem: &str) -> bool {
-    let u = stem.to_ascii_uppercase();
-    matches!(u.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ((u.starts_with("COM") || u.starts_with("LPT")) && u.len() == 4 && u.as_bytes()[3].is_ascii_digit())
-}
-
 fn make_id_base(author: Option<&str>, name: &str) -> String {
-    let creator = author.map(|a| slugify(a, 30)).filter(|s| !s.is_empty() && !is_windows_reserved(s));
+    let creator = author.map(|a| slugify(a, 30)).filter(|s| !s.is_empty() && !crate::config::is_windows_reserved(s));
     let prefix = creator.as_deref().unwrap_or("custom");
     let asset = slugify(name, 40);
     if asset.is_empty() {
@@ -111,6 +105,17 @@ fn merge(into: &mut serde_json::Map<String, Value>, f: serde_json::Map<String, V
     }
 }
 
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, data)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Creates the folder and descriptor from the wizard's answers and returns the new item id.
 pub fn create(app: &AppRef, b: &Value) -> Result<String> {
     let f = fields(b)?;
@@ -122,7 +127,7 @@ pub fn create(app: &AppRef, b: &Value) -> Result<String> {
     let id = make_id(app, author.as_deref(), &name);
     let dir = app.paths.item_dir(&id);
     std::fs::create_dir_all(dir.join("Binary"))?;
-    std::fs::write(dir.join("item_descriptor.json"), serde_json::to_string_pretty(&d)?)?;
+    write_atomic(&dir.join("item_descriptor.json"), serde_json::to_string_pretty(&d)?.as_bytes())?;
     crate::scan::scan_item(app, &id)?;
     Ok(id)
 }
@@ -152,7 +157,7 @@ pub fn update(app: &AppRef, id: &str, b: &Value) -> Result<()> {
         .unwrap_or_default();
     merge(&mut d, fields(b)?);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(d))?)?;
+    write_atomic(&path, serde_json::to_string_pretty(&Value::Object(d))?.as_bytes())?;
     crate::scan::scan_item(app, id)
 }
 
@@ -201,8 +206,8 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.starts_with('.') {
         return None;
     }
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4);
+    let stem = cleaned.split('.').next().unwrap_or("");
+    let reserved = crate::config::is_windows_reserved(stem);
     Some(if reserved { format!("_{cleaned}") } else { cleaned })
 }
 
@@ -241,6 +246,7 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
     let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
     let res: Result<u64> = async {
         let mut f = tokio::fs::File::create(&part).await?;
+        let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, &mut f);
         let mut size = 0u64;
         let mut head = Vec::with_capacity(16);
         let mut stream = body.into_data_stream();
@@ -256,12 +262,12 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
                     head.extend_from_slice(&chunk[..take]);
                 }
             }
-            f.write_all(&chunk).await?;
+            w.write_all(&chunk).await?;
         }
         if is_img && detect_image_ext(&head, "").is_none() {
             bail!("{name} is not a supported image (JPG, PNG, WebP or GIF).");
         }
-        f.flush().await?;
+        w.flush().await?;
         Ok(size)
     }
     .await;
@@ -273,12 +279,15 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
         }
     };
     let target = free_path(&dir, &name);
-    tokio::fs::rename(&part, &target).await?;
+    if let Err(e) = tokio::fs::rename(&part, &target).await {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e.into());
+    }
     Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size }))
 }
 
 /// Sniffs a supported image format from its header bytes (or Content-Type as fallback).
-fn detect_image_ext(bytes: &[u8], content_type: &str) -> Option<&'static str> {
+pub(crate) fn detect_image_ext(bytes: &[u8], content_type: &str) -> Option<&'static str> {
     if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("png");
     }
@@ -348,16 +357,14 @@ pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Re
 pub fn recycle(path: &Path) -> Result<bool> {
     use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW};
     use std::os::windows::ffi::OsStrExt;
-    // The Recycle Bin needs a full path. The list is double NUL-terminated, with one entry.
-    let full = std::path::absolute(path)?;
+    // SHFileOperationW needs a full non-verbatim path (it rejects `\\?\` paths).
+    let abs = std::path::absolute(path)?;
+    let full = crate::config::strip_verbatim_prefix(&abs)
+        .context("Network/UNC paths cannot be moved to the Recycle Bin.")?;
     let mut from: Vec<u16> = full.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
-    #[cfg(feature = "window")]
-    let hwnd = crate::window::hwnd() as _;
-    #[cfg(not(feature = "window"))]
-    let hwnd = std::ptr::null_mut();
     let mut op = SHFILEOPSTRUCTW {
-        hwnd,
+        hwnd: std::ptr::null_mut(),
         wFunc: FO_DELETE,
         pFrom: from.as_ptr(),
         pTo: std::ptr::null(),
@@ -410,6 +417,9 @@ mod tests {
         assert_eq!(safe_file_name("..").as_deref(), None);
         assert_eq!(safe_file_name(".hidden").as_deref(), None);
         assert_eq!(safe_file_name("con.txt").as_deref(), Some("_con.txt"));
+        assert_eq!(safe_file_name("com1.zip").as_deref(), Some("_com1.zip"));
+        assert_eq!(safe_file_name("comp.zip").as_deref(), Some("comp.zip"));
+        assert_eq!(safe_file_name("lpta.png").as_deref(), Some("lpta.png"));
         assert_eq!(safe_file_name("a:b?.zip ").as_deref(), Some("a_b_.zip"));
     }
 }

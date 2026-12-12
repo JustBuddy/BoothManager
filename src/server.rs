@@ -51,7 +51,7 @@ pub fn router(app: AppRef) -> Router {
     let assets = ServeDir::new(app.paths.assets.clone());
     let media = Router::new()
         .fallback_service(assets)
-        .layer(middleware::from_fn(media_guard));
+        .layer(middleware::from_fn_with_state(app.clone(), media_guard));
     Router::new()
         .route("/api/status", get(status))
         .route("/api/window/focus", post(window_focus))
@@ -125,9 +125,37 @@ fn valid_local_host(host: &str) -> bool {
     matches!(hostname, "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Prevents untrusted files in `Assets/` (HTML, SVG, scripts) from executing in the app's origin.
-async fn media_guard(req: Request, next: Next) -> Response {
+/// Prevents untrusted files in `Assets/` (HTML, SVG, scripts) from executing in the app's origin
+/// and blocks symlink escapes outside `Assets/`.
+async fn media_guard(State(app): State<AppRef>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    let rel_raw = path.trim_start_matches('/');
+    if !rel_raw.is_empty() {
+        let decoded = match percent_encoding::percent_decode_str(rel_raw).decode_utf8() {
+            Ok(s) => s.into_owned(),
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let rel = std::path::Path::new(&decoded);
+        if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let assets = app.paths.assets.clone();
+        let full = assets.join(rel);
+        let contained = tokio::task::spawn_blocking(move || {
+            let Ok(canon_assets) = std::fs::canonicalize(&assets) else { return false };
+            match std::fs::canonicalize(&full) {
+                Ok(canon_full) => canon_full.starts_with(&canon_assets),
+                // Missing file -> let ServeDir return 404.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !contained {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     let mut resp = next.run(req).await;
     let ok = resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT;
     let h = resp.headers_mut();
@@ -199,7 +227,10 @@ async fn web_file_owned(name: String, headers: axum::http::HeaderMap) -> Respons
 async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
     // Development: serve straight from a folder so UI edits don't need a rebuild.
     if let Ok(dir) = std::env::var("BM_WEB_DIR") {
-        if let Some((ct, _, _)) = embedded(name) {
+        let dev_ct = embedded(name)
+            .map(|(ct, _, _)| ct)
+            .or_else(|| (name == "mock.js").then_some("text/javascript; charset=utf-8"));
+        if let Some(ct) = dev_ct {
             if let Ok(bytes) = tokio::fs::read(std::path::Path::new(&dir).join(name)).await {
                 return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], bytes).into_response();
             }
@@ -239,6 +270,25 @@ async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
     }
 }
 
+async fn stream_file_response(path: &std::path::Path, ct: &'static str, cache: &'static str) -> Response {
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let s = stream::unfold(file, |mut f| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 64 * 1024];
+        match f.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(buf), f))
+            }
+            Err(e) => Some((Err(e), f)),
+        }
+    });
+    ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, cache)], axum::body::Body::from_stream(s)).into_response()
+}
+
 /// Serves a cached 128×128 mini thumbnail (`?s=mini`) or display-sized carousel preview (`?s=view`)
 /// for any local item image. For `view`, GIFs and files <= 2 MB are served as-is.
 async fn thumb_img(
@@ -246,19 +296,24 @@ async fn thumb_img(
     Path((id, file)): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    if id.is_empty()
-        || file.is_empty()
-        || id.contains(['/', '\\'])
-        || file.contains(['/', '\\'])
-        || id == "."
-        || id == ".."
-        || file == "."
-        || file == ".."
+    if !crate::config::valid_id(&id)
+        || crate::custom::safe_file_name(&file).as_deref() != Some(file.as_str())
         || !crate::items::is_image(&file)
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let src_path = app.paths.item_dir(&id).join(&file);
+    let item_dir = app.paths.item_dir(&id);
+    let candidate = item_dir.join(&file);
+    let src_path = match tokio::task::spawn_blocking(move || {
+        let canon_dir = std::fs::canonicalize(&item_dir).ok()?;
+        let canon_src = std::fs::canonicalize(&candidate).ok()?;
+        canon_src.starts_with(&canon_dir).then_some(canon_src)
+    })
+    .await
+    {
+        Ok(Some(p)) => p,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
     let Ok(md) = tokio::fs::metadata(&src_path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -278,10 +333,7 @@ async fn thumb_img(
             "gif" => "image/gif",
             _ => "image/jpeg",
         };
-        return match tokio::fs::read(&src_path).await {
-            Ok(bytes) => ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        };
+        return stream_file_response(&src_path, ct, "public, max-age=604800").await;
     }
     let mtime = md
         .modified()
@@ -373,10 +425,20 @@ async fn status(State(app): State<AppRef>) -> Json<Value> {
 }
 
 async fn events(State(app): State<AppRef>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let initial = SseEvent::default().event("status").data(app.status().to_string());
+    // Subscribe before taking the initial snapshot so events emitted in between are not missed.
     let rx = BroadcastStream::new(app.events.subscribe());
-    let live = rx.filter_map(|ev| async move {
-        ev.ok().map(|e| Ok(SseEvent::default().event(e.name).data(e.data.to_string())))
+    let initial = SseEvent::default().event("status").data(app.status().to_string());
+    let app2 = app.clone();
+    let live = rx.flat_map(move |ev| {
+        let app3 = app2.clone();
+        match ev {
+            Ok(e) => stream::iter(vec![Ok(SseEvent::default().event(e.name).data(e.data.to_string()))]),
+            // Receiver lagged behind the broadcast buffer: send a full status + item catch-up.
+            Err(_) => stream::iter(vec![
+                Ok(SseEvent::default().event("status").data(app3.status().to_string())),
+                Ok(SseEvent::default().event("item").data(json!({ "id": "*" }).to_string())),
+            ]),
+        }
     });
     Sse::new(stream::once(async move { Ok(initial) }).chain(live)).keep_alive(KeepAlive::default())
 }
@@ -391,7 +453,10 @@ async fn items(State(app): State<AppRef>, Query(p): Query<HashMap<String, String
 }
 
 async fn item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    Ok(Json(query::detail(&app, &id)?))
+    let d = tokio::task::spawn_blocking(move || query::detail(&app, &id))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(d))
 }
 
 async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
@@ -433,12 +498,17 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
             crate::db::reindex(&db, &id, &app.lang())?;
             relink = true;
         }
-        if relink {
-            let _ = crate::relations::recompute(&db, &app.lang());
-        }
         if b.get("dismiss_update").and_then(Value::as_bool) == Some(true) {
             db.execute("UPDATE downloadables SET is_new=0 WHERE item_id=?", [&id])?;
         }
+    }
+    if relink {
+        let app2 = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let lang = app2.lang();
+            let _ = crate::relations::recompute(&app2.db(), &lang);
+        })
+        .await;
     }
     if visibility_changed {
         labels_changed(&app, true);
@@ -447,19 +517,27 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
         app.emit("item", json!({ "id": "*" }));
     }
     app.item_changed(&id);
-    Ok(Json(query::detail(&app, &id)?))
+    let app2 = app.clone();
+    let id2 = id.clone();
+    let d = tokio::task::spawn_blocking(move || query::detail(&app2, &id2))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(d))
 }
 
 async fn item_download(State(app): State<AppRef>, Path(id): Path<String>, body: Option<Json<Value>>) -> ApiResult {
-    let ids: Vec<i64> = match body.as_ref().and_then(|b| b.get("ids")).and_then(Value::as_array) {
-        Some(a) => a.iter().filter_map(Value::as_i64).collect(),
-        None => {
-            let db = app.db();
-            let mut st = db.prepare(
-                "SELECT id FROM downloadables WHERE item_id=? AND state IN ('available','failed') AND removed=0 ORDER BY position, id",
-            )?;
-            let v = st.query_map([&id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-            v
+    let ids: Vec<i64> = {
+        let db = app.db();
+        let mut st = db.prepare(
+            "SELECT id FROM downloadables WHERE item_id=? AND state IN ('available','failed') AND removed=0 ORDER BY position, id",
+        )?;
+        let item_dls: Vec<i64> = st.query_map([&id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        match body.as_ref().and_then(|b| b.get("ids")).and_then(Value::as_array) {
+            Some(a) => {
+                let wanted: std::collections::HashSet<i64> = a.iter().filter_map(Value::as_i64).collect();
+                item_dls.into_iter().filter(|d| wanted.contains(d)).collect()
+            }
+            None => item_dls,
         }
     };
     if !app.booth.has_cookie() {
@@ -474,7 +552,11 @@ async fn item_refresh(State(app): State<AppRef>, Path(id): Path<String>) -> ApiR
     if !crate::config::valid_id(&id) {
         return Err(bad("invalid item"));
     }
-    let booth_id: Option<i64> = app.db().query_row("SELECT booth_id FROM items WHERE id=?", [&id], |r| r.get(0))?;
+    let booth_id: Option<i64> = app
+        .db()
+        .query_row("SELECT booth_id FROM items WHERE id=?", [&id], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "item not found".into()))?;
     let mut delisted = false;
     if let Some(b) = booth_id {
         let ok = crate::items::refresh_item(&app, &id, b as u64).await?;
@@ -512,14 +594,22 @@ async fn add_item(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult 
         d["existing"] = json!(true);
         return Ok(Json(d));
     }
-    if app.booth.item_json(booth_id).await?.is_none() {
+    let Some(raw) = app.booth.item_json(booth_id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "Booth has no item with that id (deleted or private).".into()));
-    }
-    app.db().execute(
-        "INSERT INTO items(id, booth_id, source, name, added_at, in_library) VALUES(?1, ?2, 'manual', ?3, ?4, 0)",
+    };
+    let inserted = app.db().execute(
+        "INSERT OR IGNORE INTO items(id, booth_id, source, name, added_at, in_library) VALUES(?1, ?2, 'manual', ?3, ?4, 0)",
         params![id, booth_id as i64, format!("#{id}"), now()],
     )?;
-    crate::items::refresh_item(&app, &id, booth_id).await?;
+    if inserted == 0 {
+        let mut d = query::detail(&app, &id)?;
+        d["existing"] = json!(true);
+        return Ok(Json(d));
+    }
+    if let Err(e) = crate::items::apply_and_download(&app, &id, &raw).await {
+        let _ = app.db().execute("DELETE FROM items WHERE id=? AND meta_at IS NULL", [&id]);
+        return Err(e.into());
+    }
     {
         let (app2, id2) = (app.clone(), id.clone());
         tokio::task::spawn_blocking(move || {
@@ -593,7 +683,9 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
         }
         tx.commit()?;
     }
-    crate::thumbs::remove(&app, &id);
+    let app2 = app.clone();
+    let id2 = id.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::thumbs::remove(&app2, &id2)).await;
     app.emit("item", json!({ "id": "*" }));
     Ok(Json(json!({ "ok": true })))
 }
@@ -698,16 +790,24 @@ async fn item_open(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResu
     if !dir.starts_with(&app.paths.assets) || dir == app.paths.assets {
         return Err(bad("invalid item"));
     }
-    std::fs::create_dir_all(&dir).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    open::that_detached(&dir).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let d = dir.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        std::fs::create_dir_all(&d)?;
+        open::that_detached(&d)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(json!({ "ok": true })))
 }
 
 async fn item_relations(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
+    static REL_ITEM_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"items/(\d+)").unwrap());
     let target_raw = b.get("target").and_then(Value::as_str).unwrap_or("").trim().to_string();
     // Accept a full Booth URL too.
-    let target = regex::Regex::new(r"items/(\d+)")
-        .unwrap()
+    let target = REL_ITEM_RE
         .captures(&target_raw)
         .map(|c| c[1].to_string())
         .unwrap_or(target_raw);
@@ -716,6 +816,9 @@ async fn item_relations(State(app): State<AppRef>, Path(id): Path<String>, Json(
     }
     {
         let db = app.db();
+        if db.query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_none() {
+            return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
+        }
         let avatar = |x: &str| -> bool {
             db.query_row("SELECT is_avatar FROM items WHERE id=?", [x], |r| r.get(0)).unwrap_or(false)
         };
@@ -790,8 +893,18 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
             reveal(&p);
         }
         "delete" => {
+            let state: String = app
+                .db()
+                .query_row("SELECT state FROM downloadables WHERE id=?", [id], |r| r.get(0))
+                .map_err(|_| ApiError(StatusCode::NOT_FOUND, "file not found".into()))?;
+            if matches!(state.as_str(), "queued" | "downloading") {
+                return Err(bad("Cancel this download first."));
+            }
             if let Some(p) = file_path {
-                std::fs::remove_file(&p).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                tokio::task::spawn_blocking(move || std::fs::remove_file(&p))
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             }
             let db = app.db();
             let removed: bool = db
@@ -1056,6 +1169,7 @@ async fn remove_custom_file(State(app): State<AppRef>, Path(id): Path<String>, J
         .await
         .map_err(|e| bad(&e.to_string()))?
         .map_err(|e| bad(&format!("{e:#}")))?;
+    app.item_changed(&id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -1148,15 +1262,28 @@ async fn update_check(State(app): State<AppRef>) -> ApiResult {
 }
 
 /// Settings -> About -> Quit: ends the app (needed in browser mode, where there is no window to close).
-async fn quit() -> Json<Value> {
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+async fn quit(State(app): State<AppRef>) -> Json<Value> {
+    downloads::set_paused(&app, true);
+    tokio::spawn(async move {
+        // Give active downloads a brief moment to flush their BufWriters cleanly.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         std::process::exit(0);
     });
     Json(json!({ "ok": true }))
 }
 
 async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    let valid_api_key = |v: &str| !v.is_empty() && v.len() <= 256 && v.is_ascii() && !v.chars().any(|c| c.is_control());
+    if let Some(v) = b.get("deepl_key").and_then(Value::as_str).map(str::trim) {
+        if !v.is_empty() && !valid_api_key(v) {
+            return Err(bad("That DeepL API key contains invalid characters."));
+        }
+    }
+    if let Some(v) = b.get("langbly_key").and_then(Value::as_str).map(str::trim) {
+        if !v.is_empty() && !valid_api_key(v) {
+            return Err(bad("That Langbly API key contains invalid characters."));
+        }
+    }
     let (lang_changed, translate_on, updates_on) = {
         let mut c = app.config.write().unwrap();
         let old_lang = c.translate_target.clone();
@@ -1167,13 +1294,13 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
             c.auto_download = serde_json::from_value::<AutoDownload>(v).map_err(|_| bad("invalid auto_download"))?;
         }
         if let Some(v) = b.get("max_downloads").and_then(Value::as_u64) {
-            c.max_downloads = v as u32;
+            c.max_downloads = v.min(u32::MAX as u64) as u32;
         }
         if let Some(v) = b.get("sync_on_start").and_then(Value::as_bool) {
             c.sync_on_start = v;
         }
         if let Some(v) = b.get("sync_interval_hours").and_then(Value::as_u64) {
-            c.sync_interval_hours = v as u32;
+            c.sync_interval_hours = v.min(u32::MAX as u64) as u32;
         }
         if let Some(t) = b.get("translate") {
             if let Some(v) = t.get("enabled").and_then(Value::as_bool) {
@@ -1193,7 +1320,13 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
             c.langbly_key = (!v.trim().is_empty()).then(|| v.trim().to_string());
         }
         if let Some(a) = b.get("adult_keywords").and_then(Value::as_array) {
-            c.adult_keywords = a.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            c.adult_keywords = a
+                .iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().chars().take(80).collect::<String>())
+                .filter(|s| !s.is_empty())
+                .take(200)
+                .collect();
         }
         if let Some(v) = b.get("check_updates").and_then(Value::as_bool) {
             c.check_updates = v;
@@ -1235,11 +1368,8 @@ async fn login(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     let Some(cookie) = normalize_cookie(raw) else {
         return Ok(Json(json!({ "ok": false, "logged_in": false, "error": "Paste the value of the _plaza_session_nktz7u cookie." })));
     };
-    let previous = app.cfg().cookie;
-    app.booth.set_cookie(Some(cookie.clone()));
-    match app.booth.validate().await {
-        Ok(true) => {
-            let c = app.booth.take_rotated().unwrap_or(cookie);
+    match app.booth.validate_cookie(&cookie).await {
+        Ok(Some(c)) => {
             app.config.write().unwrap().cookie = Some(c.clone());
             app.booth.set_cookie(Some(c));
             app.save_config();
@@ -1249,14 +1379,8 @@ async fn login(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
             app.toast("success", "Connected to BOOTH");
             Ok(Json(json!({ "ok": true, "logged_in": true })))
         }
-        Ok(false) => {
-            app.booth.set_cookie(previous);
-            Ok(Json(json!({ "ok": false, "logged_in": false, "error": "BOOTH rejected this cookie. Copy a fresh _plaza_session_nktz7u value while logged in." })))
-        }
-        Err(e) => {
-            app.booth.set_cookie(previous);
-            Ok(Json(json!({ "ok": false, "logged_in": false, "error": format!("Could not reach BOOTH: {e:#}") })))
-        }
+        Ok(None) => Ok(Json(json!({ "ok": false, "logged_in": false, "error": "BOOTH rejected this cookie. Copy a fresh _plaza_session_nktz7u value while logged in." }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "logged_in": false, "error": format!("Could not reach BOOTH: {e:#}") }))),
     }
 }
 

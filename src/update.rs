@@ -14,10 +14,13 @@ use std::cmp::Ordering;
 
 pub const REPO: &str = "JustBuddy/BoothManager";
 pub const RELEASES_PAGE: &str = "https://github.com/JustBuddy/BoothManager/releases";
-const API_URL: &str = "https://api.github.com/repos/JustBuddy/BoothManager/releases?per_page=15";
+const API_URL_LIST: &str = "https://api.github.com/repos/JustBuddy/BoothManager/releases?per_page=30";
+const API_URL_LATEST: &str = "https://api.github.com/repos/JustBuddy/BoothManager/releases/latest";
 const KV_KEY: &str = "update_cache";
 /// Periodic background check interval while the app stays open (12 hours).
 pub const PERIODIC_INTERVAL_SECS: i64 = 12 * 3600;
+/// Minimum cooldown before retrying a failed background update check (1 hour).
+pub const FAILURE_RETRY_SECS: i64 = 3600;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct UpdateStatus {
@@ -32,6 +35,8 @@ pub struct UpdateStatus {
     pub published_at: Option<String>,
     pub prerelease: bool,
     pub checked_at: Option<i64>,
+    #[serde(skip)]
+    pub last_attempt: Option<i64>,
     #[serde(skip_deserializing)]
     pub last_error: Option<String>,
 }
@@ -230,6 +235,7 @@ pub async fn check(app: &AppRef, force: bool) -> UpdateStatus {
     let out = {
         let mut u = app.update.lock().unwrap();
         u.checking = false;
+        u.last_attempt = Some(checked);
         match res {
             Ok(Some((ver, rel))) => {
                 u.latest = Some(ver.clone());
@@ -265,10 +271,12 @@ pub async fn check(app: &AppRef, force: bool) -> UpdateStatus {
 }
 
 async fn fetch_latest(app: &AppRef) -> Result<Option<(String, GhRelease)>> {
+    let allow_pre = SemVer::parse(env!("CARGO_PKG_VERSION")).is_some_and(|v| v.is_prerelease());
+    let api_url = if allow_pre { API_URL_LIST } else { API_URL_LATEST };
     let resp = app
         .booth
         .anon
-        .get(API_URL)
+        .get(api_url)
         .header(ACCEPT, "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
@@ -283,7 +291,11 @@ async fn fetch_latest(app: &AppRef) -> Result<Option<(String, GhRelease)>> {
     if !st.is_success() {
         bail!("GitHub answered {st}");
     }
-    let releases: Vec<GhRelease> = resp.json().await?;
+    let releases: Vec<GhRelease> = if allow_pre {
+        resp.json().await?
+    } else {
+        vec![resp.json::<GhRelease>().await?]
+    };
     let Some((ver, picked)) = pick_release(env!("CARGO_PKG_VERSION"), &releases) else {
         return Ok(None);
     };

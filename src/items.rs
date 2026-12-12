@@ -8,6 +8,9 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static IMG_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 pub const AVATAR_CATEGORY_ID: i64 = 208;
@@ -175,26 +178,41 @@ pub fn sync_page_downloadables(conn: &Connection, id: &str, v: &Value, insert_an
 static DL_ID: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"booth\.pm/downloadables/(\d+)").unwrap());
 
-/// Fetches item JSON + gallery images for one Booth item. Returns false if the item page is gone.
-pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool> {
-    let raw = app.booth.item_json(booth_id).await?;
+/// Applies already-fetched item JSON, writes `_BoothPage.json` atomically, downloads gallery images,
+/// and updates image metadata.
+pub async fn apply_and_download(app: &AppRef, id: &str, raw: &str) -> Result<()> {
     let dir = app.paths.item_dir(id);
-    let Some(raw) = raw else {
-        let db = app.db();
-        db.execute("UPDATE items SET delisted=1, meta_at=? WHERE id=?", params![now(), id])?;
-        return Ok(false);
-    };
     tokio::fs::create_dir_all(&dir).await?;
-    tokio::fs::write(dir.join("_BoothPage.json"), &raw).await?;
+    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let page_tmp = dir.join(format!("._BoothPage.json.{}.{seq}.tmp", std::process::id()));
+    tokio::fs::write(&page_tmp, raw).await?;
+    if let Err(e) = tokio::fs::rename(&page_tmp, dir.join("_BoothPage.json")).await {
+        let _ = tokio::fs::remove_file(&page_tmp).await;
+        return Err(e.into());
+    }
     let images: Vec<String> = {
         let db = app.db();
-        apply_item_json(&db, id, &raw)?;
+        apply_item_json(&db, id, raw)?;
         crate::db::reindex(&db, id, &app.lang())?;
         let imgs: String = db.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))?;
         serde_json::from_str(&imgs).unwrap_or_default()
     };
     download_images(app, id, &images).await;
-    update_image_info(app, id);
+    let app2 = app.clone();
+    let id2 = id.to_string();
+    let _ = tokio::task::spawn_blocking(move || update_image_info(&app2, &id2)).await;
+    Ok(())
+}
+
+/// Fetches item JSON + gallery images for one Booth item. Returns false if the item page is gone.
+pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool> {
+    let raw = app.booth.item_json(booth_id).await?;
+    let Some(raw) = raw else {
+        let db = app.db();
+        db.execute("UPDATE items SET delisted=1, meta_at=? WHERE id=?", params![now(), id])?;
+        return Ok(false);
+    };
+    apply_and_download(app, id, &raw).await?;
     Ok(true)
 }
 
@@ -214,6 +232,12 @@ async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
                 .get_public(url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", true)
                 .await?
                 .error_for_status()?;
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
             let mut bytes = Vec::new();
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
@@ -223,7 +247,11 @@ async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+            if crate::custom::detect_image_ext(&bytes, &ct).is_none() {
+                anyhow::bail!("response is not a supported image");
+            }
+            let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
             tokio::fs::write(&tmp, &bytes).await?;
             if let Err(e) = tokio::fs::rename(&tmp, &target).await {
                 let _ = tokio::fs::remove_file(&tmp).await;
@@ -265,12 +293,15 @@ pub fn local_images(dir: &Path, remote: &[String]) -> Vec<String> {
 /// Recomputes image_bytes and the thumbnail source after images changed.
 pub fn update_image_info(app: &AppRef, id: &str) {
     let dir = app.paths.item_dir(id);
-    let db = app.db();
-    let images: String = db.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0)).unwrap_or_default();
+    let images: String = app
+        .db()
+        .query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))
+        .unwrap_or_default();
     let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
     let local = local_images(&dir, &remote);
     let bytes: u64 = local.iter().filter_map(|n| std::fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
     let src = local.first().cloned();
+    let db = app.db();
     let _ = db.execute(
         "UPDATE items SET image_bytes=?2,
             thumb_v = CASE WHEN thumb_src IS ?3 THEN thumb_v ELSE thumb_v + 1 END,

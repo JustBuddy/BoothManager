@@ -45,7 +45,7 @@ fn norm(s: &str) -> String {
 fn usable(term: &str) -> bool {
     let t = term.trim();
     if CJK.is_match(t) {
-        return t.chars().count() >= 2 && !FORBIDDEN_JA.iter().any(|f| t == *f);
+        return t.chars().count() >= 2 && !FORBIDDEN_JA.contains(&t);
     }
     let n = norm(t);
     n.len() > 2 && !n.split(' ').all(|w| FORBIDDEN.contains(&w) || w.len() <= 2)
@@ -143,7 +143,8 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
     };
     let avatar_ids: HashSet<&str> = rows.iter().filter(|r| r.is_avatar).map(|r| r.id.as_str()).collect();
 
-    let mut avatars: Vec<(String, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
+    type AvatarTerms = (String, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+    let mut avatars: Vec<AvatarTerms> = Vec::new();
     for r in rows.iter().filter(|r| r.is_avatar) {
         let mut av = Avatar { id: r.id.clone(), groups: vec![], latin: HashSet::new(), cjk: HashSet::new(), kana_words: HashSet::new() };
         let hay = format!("{} {} {}", r.name, r.name_en.as_deref().unwrap_or(""), r.tags.join(" ")).to_lowercase();

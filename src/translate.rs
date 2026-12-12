@@ -80,21 +80,25 @@ type Pending = (Vec<(String, String)>, Vec<(String, String)>);
 
 fn pending(app: &AppRef, lang: &str) -> Result<Pending> {
     let db = app.db();
+    let have: std::collections::HashSet<String> = {
+        let mut st = db.prepare("SELECT src FROM translations WHERE lang=?")?;
+        let v = st.query_map([lang], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+        v
+    };
     let mut st = db.prepare("SELECT id, name, shop_name, description FROM items ORDER BY COALESCE(library_order, 1e9)")?;
     let rows: Vec<(String, String, Option<String>, Option<String>)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.filter_map(|r| r.ok()).collect();
-    let mut have = db.prepare("SELECT 1 FROM translations WHERE src=? AND lang=?")?;
     let mut short = Vec::new();
     let mut long = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (id, name, shop, desc) in rows {
         for s in [Some(name), shop].into_iter().flatten() {
-            if needs_translation(&s) && seen.insert(s.clone()) && !have.exists(params![s, lang])? {
+            if needs_translation(&s) && seen.insert(s.clone()) && !have.contains(&s) {
                 short.push((s, id.clone()));
             }
         }
         if let Some(d) = desc {
-            if needs_translation(&d) && seen.insert(d.clone()) && !have.exists(params![d, lang])? {
+            if needs_translation(&d) && seen.insert(d.clone()) && !have.contains(&d) {
                 long.push((d, id.clone()));
             }
         }
@@ -129,7 +133,11 @@ async fn run(app: &AppRef) -> Result<u64> {
         "deepl" if cfg.deepl_key.is_none() => bail!("DeepL is selected but no API key is set"),
         _ => {}
     }
-    let (short, long) = pending(app, &lang)?;
+    let (short, long) = {
+        let app2 = app.clone();
+        let lang2 = lang.clone();
+        tokio::task::spawn_blocking(move || pending(&app2, &lang2)).await??
+    };
     let total = short.len() + long.len();
     if total == 0 {
         return Ok(0);
@@ -141,22 +149,25 @@ async fn run(app: &AppRef) -> Result<u64> {
 
     // Short strings in batches of lines.
     for chunk in short.chunks(40) {
-        if !app.cfg().translate_enabled {
+        if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
             return Ok(stored);
         }
         let texts: Vec<String> = chunk.iter().map(|(s, _)| s.replace('\n', " ")).collect();
         let out = translate_lines(app, &texts, &lang).await?;
         {
             let db = app.db();
+            let tx = db.unchecked_transaction()?;
+            let t_now = now();
             for ((src, _), t) in chunk.iter().zip(out) {
                 if !t.trim().is_empty() {
-                    db.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
-                        params![src, lang, t.trim(), cfg.translate_provider, now()],
+                        params![src, lang, t.trim(), cfg.translate_provider, t_now],
                     )?;
                     stored += 1;
                 }
             }
+            tx.commit()?;
         }
         done += chunk.len();
         progress(app, "names", done, total, failed);
@@ -164,9 +175,14 @@ async fn run(app: &AppRef) -> Result<u64> {
     }
     if !short.is_empty() {
         // Search and name-based relations use the translated names.
-        let db = app.db();
-        let _ = crate::db::reindex_all(&db, &lang);
-        let _ = crate::relations::recompute(&db, &lang);
+        let app2 = app.clone();
+        let lang2 = lang.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let db = app2.db();
+            let _ = crate::db::reindex_all(&db, &lang2);
+            let _ = crate::relations::recompute(&db, &lang2);
+        })
+        .await;
     }
 
     // Descriptions one by one (split into paragraph-sized pieces). One that fails is skipped and
@@ -223,8 +239,20 @@ async fn translate_text(app: &AppRef, src: &str, lang: &str) -> Result<String> {
     Ok(out)
 }
 
+async fn sleep_or_stop(app: &AppRef, dur: Duration) -> bool {
+    let deadline = std::time::Instant::now() + dur;
+    while std::time::Instant::now() < deadline {
+        if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+    }
+    app.cfg().translate_enabled && !app.translate_again.load(Ordering::SeqCst)
+}
+
 /// Waits out a rate limit (HTTP 429), honouring Retry-After, and shows the wait in the status.
-async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, attempt: u32) {
+async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, attempt: u32) -> Result<()> {
     let secs = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)
@@ -234,9 +262,13 @@ async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, at
         .clamp(1, 300);
     app.translate.lock().unwrap().waiting = Some(format!("{provider} asks to slow down. Continuing in {secs} s."));
     app.mark_status();
-    tokio::time::sleep(Duration::from_secs(secs)).await;
+    let keep = sleep_or_stop(app, Duration::from_secs(secs)).await;
     app.translate.lock().unwrap().waiting = None;
     app.mark_status();
+    if !keep {
+        bail!("translation interrupted");
+    }
+    Ok(())
 }
 
 fn split_text(s: &str, max: usize) -> Vec<String> {
@@ -312,11 +344,13 @@ async fn google(app: &AppRef, text: &str, lang: &str) -> Result<String> {
             Err(e) => return Err(e.into()),
         };
         if resp.status().as_u16() == 429 {
-            rate_limited(app, "Google Translate", &resp, attempt).await;
+            rate_limited(app, "Google Translate", &resp, attempt).await?;
             continue;
         }
         if resp.status().is_server_error() {
-            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            if !sleep_or_stop(app, Duration::from_secs(5 << attempt.min(4))).await {
+                bail!("translation interrupted");
+            }
             continue;
         }
         let v: Value = resp.error_for_status()?.json().await?;
@@ -336,7 +370,7 @@ async fn langbly(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<Strin
     let key = app.cfg().langbly_key.ok_or_else(|| anyhow!("Langbly is selected but no API key is set"))?;
     let body = serde_json::json!({ "q": texts, "target": lang, "format": "text" });
     for attempt in 0..8u32 {
-        let resp = app
+        let resp = match app
             .booth
             .anon
             .post("https://api.langbly.com/language/translate/v2")
@@ -344,14 +378,27 @@ async fn langbly(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<Strin
             .header("X-API-Key", &key)
             .json(&body)
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if attempt < 4 => {
+                eprintln!("langbly: {e}");
+                if !sleep_or_stop(app, Duration::from_secs(3 << attempt)).await {
+                    bail!("translation interrupted");
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let st = resp.status();
         if st.as_u16() == 429 {
-            rate_limited(app, "Langbly", &resp, attempt).await;
+            rate_limited(app, "Langbly", &resp, attempt).await?;
             continue;
         }
         if st.is_server_error() {
-            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            if !sleep_or_stop(app, Duration::from_secs(5 << attempt.min(4))).await {
+                bail!("translation interrupted");
+            }
             continue;
         }
         if st.as_u16() == 401 || st.as_u16() == 403 {
@@ -394,21 +441,34 @@ async fn deepl(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>
     };
     let body = serde_json::json!({ "text": texts, "target_lang": target });
     for attempt in 0..8u32 {
-        let resp = app
+        let resp = match app
             .booth
             .anon
             .post(format!("https://{host}/v2/translate"))
             .header("Authorization", format!("DeepL-Auth-Key {key}"))
             .json(&body)
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if attempt < 4 => {
+                eprintln!("deepl: {e}");
+                if !sleep_or_stop(app, Duration::from_secs(3 << attempt)).await {
+                    bail!("translation interrupted");
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         let st = resp.status();
         if st.as_u16() == 429 {
-            rate_limited(app, "DeepL", &resp, attempt).await;
+            rate_limited(app, "DeepL", &resp, attempt).await?;
             continue;
         }
         if st.is_server_error() {
-            tokio::time::sleep(Duration::from_secs(5 << attempt.min(4))).await;
+            if !sleep_or_stop(app, Duration::from_secs(5 << attempt.min(4))).await {
+                bail!("translation interrupted");
+            }
             continue;
         }
         if st.as_u16() == 456 {
@@ -418,11 +478,15 @@ async fn deepl(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>
             bail!("DeepL answered {st}");
         }
         let v: Value = resp.json().await?;
-        return Ok(v
+        let out: Vec<String> = v
             .get("translations")
             .and_then(Value::as_array)
             .map(|a| a.iter().map(|t| t.get("text").and_then(Value::as_str).unwrap_or("").to_string()).collect())
-            .unwrap_or_default());
+            .unwrap_or_default();
+        if out.len() != texts.len() {
+            bail!("DeepL returned {} translations for {} texts", out.len(), texts.len());
+        }
+        return Ok(out);
     }
     bail!("DeepL keeps refusing requests (rate limited)")
 }

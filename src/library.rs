@@ -176,7 +176,7 @@ fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
                         continue;
                     }
                     for c in ITEM_RE.captures_iter(v) {
-                        if &c[1] == id {
+                        if c[1] == id {
                             has_this = true;
                         } else {
                             only_this = false;
