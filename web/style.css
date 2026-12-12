@@ -296,10 +296,12 @@ main { max-width: 1800px; margin: 0 auto; padding: 18px 30px 70px; }
   object-fit: cover; border-radius: 22px; filter: blur(26px) saturate(2.2); opacity: 0; transition: opacity 0.35s; pointer-events: none;
 }
 .cell:hover .glow, .cell.sel .glow, .cell:focus-visible .glow { opacity: 0.5; }
+/* The glow is created on first hover: fade it in from 0 instead of popping in at full strength. */
+@starting-style { .cell .glow { opacity: 0; } }
 body.adult-blur .cell.adult .glow { display: none; }
 /* avatar banner: index 0 of a search that named an avatar */
 .cell.hero { grid-column: 1 / -1; width: auto; --hacc: var(--hero-acc, var(--primary)); }
-.cell.hero .glow { left: -10px; top: -10px; width: calc(100% + 20px); height: calc(100% + 20px); filter: blur(40px) saturate(2); }
+.cell.hero .glow { left: -5px; top: -5px; width: calc(100% + 10px); height: calc(100% + 10px); filter: blur(20px) saturate(2); }
 .hero-card {
   position: relative; flex-direction: row; gap: 24px; padding: 18px; border-radius: 18px; background: #101013;
   border-color: color-mix(in srgb, var(--hacc) 40%, var(--tile-b));
