@@ -21,28 +21,32 @@
         <span class="search-ic" id="searchIc"></span>
         <input id="q" type="text" placeholder="Search your library  ( / )" autocomplete="off" spellcheck="false" aria-label="Search your library">
         <button id="qClear" class="icon-btn sm" type="button" aria-label="Clear search" hidden></button>
-        <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false"></button>
+        <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false" aria-controls="qHelp"></button>
         <div id="qHelp" class="pop help-pop" hidden></div>
       </div>
       <div class="actions">
         <span id="conn" class="conn" hidden></span>
-        <button id="filtBtn" class="btn" type="button" aria-label="Filters" aria-expanded="false" hidden></button>
+        <div id="filtSlot" class="filt-slot" inert>
+          <div class="filt-clip">
+            <button id="filtBtn" class="btn" type="button" aria-label="Filters" aria-expanded="false" aria-controls="filtPop"></button>
+          </div>
+        </div>
         <div id="filtPop" class="pop filt-pop" hidden></div>
         <button id="addBtn" class="btn" type="button" aria-label="Add item"></button>
         <div class="split">
-          <button id="syncBtn" class="btn split-l" type="button"></button>
-          <button id="syncMenuBtn" class="btn split-r" type="button" aria-label="More sync options" aria-expanded="false"></button>
+          <button id="syncBtn" class="btn split-l" type="button" aria-label="Sync library"></button>
+          <button id="syncMenuBtn" class="btn split-r" type="button" aria-label="More sync options" aria-expanded="false" aria-controls="syncMenu"></button>
           <div id="syncMenu" class="pop sync-pop" hidden></div>
         </div>
         <button id="dlBtn" class="btn" type="button" aria-label="Downloads"></button>
         <button id="setBtn" class="btn" type="button" aria-label="Settings"></button>
       </div>
     </div>
-    <div id="syncStrip" class="sync-strip" hidden></div>
+    <div id="syncStrip" class="sync-strip" aria-live="polite" inert><div class="ss-clip"><div class="ss-inner"></div></div></div>
   </header>
 
-  <div id="banner" class="banner" hidden></div>
-  <div id="updateBanner" class="banner update-banner" hidden></div>
+  <div id="bannerWrap" class="banner-wrap" inert><div class="banner-clip"><div id="banner" class="banner"></div></div></div>
+  <div id="updateBannerWrap" class="banner-wrap" inert><div class="banner-clip"><div id="updateBanner" class="banner update-banner"></div></div></div>
 
   <main id="main">
     <section id="filters" class="filters" aria-label="Filters"></section>

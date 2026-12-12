@@ -139,10 +139,10 @@ function imgSrc(u) {
   if (u.startsWith('//')) return null;
   return safeUrl(u) ? u : null;
 }
-function extLink(href, children, cls) {
+function extLink(href, children, cls, extra = null) {
   const u = safeUrl(href);
-  if (!u) return h('span', { class: cls }, children);
-  return h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', class: cls }, children);
+  if (!u) return h('span', { class: cls, ...(extra || {}) }, children);
+  return h('a', { href: u, target: '_blank', rel: 'noopener noreferrer', class: cls, ...(extra || {}) }, children);
 }
 const validAccent = (c) => (typeof c === 'string' && /^#[0-9a-f]{3,8}$/i.test(c) ? c : null);
 
@@ -243,23 +243,46 @@ const ipath = (id) => encodeURIComponent(String(id));
 
 const toastBox = h('div', { id: 'toasts', 'aria-live': 'polite' });
 document.body.append(toastBox);
-function toast(level, message) {
+function toast(level, message, action = null) {
   level = ['info', 'success', 'warn', 'error'].includes(level) ? level : 'info';
   message = String(message ?? '');
-  for (const t of toastBox.children) if (t.dataset.msg === message) { t.classList.remove('out'); return; }
+  if (!action) {
+    for (const t of toastBox.children) if (t.dataset.msg === message) { t.classList.remove('out'); return; }
+  }
+  const kill = () => { clearTimeout(timer); el.classList.add('out'); setTimeout(() => el.remove(), 220); };
+  const actBtn = action ? h('button', { type: 'button', class: 'toast-act', text: action.label, onclick: (e) => {
+    e.stopPropagation(); kill(); action.run();
+  } }) : null;
   const el = h('div', { class: 'toast ' + level, role: level === 'error' ? 'alert' : 'status', dataset: { msg: message } },
-    h('span', { class: 't-dot' }), h('span', { class: 't-msg', text: message }));
-  const kill = () => { el.classList.add('out'); setTimeout(() => el.remove(), 220); };
+    h('span', { class: 't-dot' }), h('span', { class: 't-msg', text: message }), actBtn);
   el.addEventListener('click', kill);
   toastBox.append(el);
   while (toastBox.children.length > 5) toastBox.firstChild.remove();
-  setTimeout(kill, level === 'error' ? 8000 : 4500);
+  const timer = setTimeout(kill, action ? 7000 : level === 'error' ? 8000 : 4500);
 }
 
 /* ============================================================ overlays / layers */
 const layers = [];
-function pushLayer(l) { layers.push(l); lockUpdate(); }
-function removeLayer(l) { const i = layers.indexOf(l); if (i >= 0) layers.splice(i, 1); lockUpdate(); }
+const FOCUSABLE_SEL = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+function getFocusables(root) {
+  if (!root) return [];
+  return [...root.querySelectorAll(FOCUSABLE_SEL)].filter((el) => !el.hidden && !el.closest('[hidden], [inert]') && el.offsetParent !== null);
+}
+function pushLayer(l) {
+  l.prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  layers.push(l);
+  lockUpdate();
+}
+function removeLayer(l) {
+  const i = layers.indexOf(l);
+  if (i >= 0) layers.splice(i, 1);
+  lockUpdate();
+  const prev = l.prevFocus;
+  l.prevFocus = null;
+  if (!layers.length && prev?.isConnected && !prev.closest('[hidden], [inert]')) {
+    requestAnimationFrame(() => prev.focus({ preventScroll: true }));
+  }
+}
 // Locking hides the page scrollbar. Its width is put back as padding so the page behind a dialog doesn't shift.
 let lockTimer = 0;
 function lockUpdate() {
@@ -302,18 +325,22 @@ function backdropClose(o, fn) {
   o.addEventListener('click', (e) => { if (down && e.target === o) fn(); down = false; });
 }
 
+let dlgUid = 0;
 function confirmDialog(title, message, okText = 'Confirm', danger = false) {
   return new Promise((resolve) => {
     const ov = makeOverlay('confirm-ov');
-    const layer = { lock: true, close: () => finish(false) };
+    const uid = ++dlgUid;
+    const tid = 'dlg-t-' + uid, mid = 'dlg-m-' + uid;
+    const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', onclick: () => finish(true), text: okText });
+    const dlg = h('div', { class: 'dialog confirm', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': tid, 'aria-describedby': mid, tabindex: '-1' },
+      h('h3', { id: tid, text: title }), h('p', { id: mid, text: message }),
+      h('div', { class: 'row end' },
+        h('button', { class: 'btn', type: 'button', onclick: () => finish(false), text: 'Cancel' }), ok));
+    const layer = { lock: true, root: dlg, close: () => finish(false) };
     function finish(v) {
       removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); resolve(v);
     }
-    const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', onclick: () => finish(true), text: okText });
-    ov.append(h('div', { class: 'dialog confirm', role: 'alertdialog', 'aria-modal': 'true' },
-      h('h3', { text: title }), h('p', { text: message }),
-      h('div', { class: 'row end' },
-        h('button', { class: 'btn', type: 'button', onclick: () => finish(false), text: 'Cancel' }), ok)));
+    ov.append(dlg);
     backdropClose(ov, () => finish(false));
     pushLayer(layer); showOv(ov);
     setTimeout(() => ok.focus(), 30);
@@ -322,44 +349,83 @@ function confirmDialog(title, message, okText = 'Confirm', danger = false) {
 
 // Simple popover anchored below a trigger inside a position:relative wrapper.
 let openPop = null;
-function clampPop(pop) {
+let popDismissedAt = 0;
+function clampPop(pop, trigger = openPop?.trigger) {
   pop.style.right = '';
+  pop.style.left = '';
+  pop.style.maxHeight = '';
+  if (pop === el.filtPop && trigger && pop.offsetParent) {
+    const pr = pop.offsetParent.getBoundingClientRect();
+    const tr = trigger.getBoundingClientRect();
+    pop.style.left = Math.round(tr.left - pr.left) + 'px';
+    pop.style.right = 'auto';
+  }
   const r = pop.getBoundingClientRect();
-  if (r.left < 8) pop.style.right = (r.left - 8) + 'px';
+  if (r.right > innerWidth - 8) {
+    pop.style.left = '';
+    pop.style.right = '0';
+  }
+  const r2 = pop.getBoundingClientRect();
+  if (r2.left < 8) {
+    if (pop.style.right === 'auto') pop.style.left = (parseFloat(pop.style.left || 0) + (8 - r2.left)) + 'px';
+    else pop.style.right = (r2.left - 8) + 'px';
+  }
+  const top = pop.getBoundingClientRect().top;
+  if (top > 0) pop.style.maxHeight = Math.max(180, Math.floor(innerHeight - top - 12)) + 'px';
 }
 function togglePop(pop, trigger, onClose) {
   if (openPop && openPop.pop === pop) { closePop(); return; }
   closePop();
+  clearTimeout(pop._closeT);
+  pop.classList.remove('closing');
   pop.hidden = false;
-  clampPop(pop);
+  clampPop(pop, trigger);
   openPop = { pop, trigger, onClose };
   trigger?.setAttribute('aria-expanded', 'true');
 }
-function closePop() {
+function closePop(restoreFocus = false) {
   if (!openPop) return;
   const o = openPop;
   openPop = null;
-  o.pop.hidden = true;
-  o.pop.style.right = '';
   o.trigger?.setAttribute('aria-expanded', 'false');
-  o.onClose?.();
+  clearTimeout(o.pop._closeT);
+  const done = () => {
+    o.pop.classList.remove('closing');
+    o.pop.hidden = true;
+    o.pop.style.right = '';
+    o.pop.style.left = '';
+    o.pop.style.maxHeight = '';
+    o.onClose?.();
+  };
+  if (o.onClose) {
+    done();
+  } else {
+    o.pop.classList.add('closing');
+    o.pop._closeT = setTimeout(() => { if (openPop?.pop !== o.pop) done(); }, 130);
+  }
+  if (restoreFocus && o.trigger?.isConnected && !o.trigger.closest('[inert]')) o.trigger.focus({ preventScroll: true });
 }
-window.addEventListener('resize', () => { if (openPop) clampPop(openPop.pop); });
+window.addEventListener('resize', () => { if (openPop) clampPop(openPop.pop, openPop.trigger); });
 document.addEventListener('pointerdown', (e) => {
   if (e.target.closest?.('.fpanel')) return;
-  if (openPop && !openPop.pop.contains(e.target) && !openPop.trigger?.contains(e.target)) closePop();
-});
+  if (openPop && !openPop.pop.contains(e.target) && !openPop.trigger?.contains(e.target)) {
+    popDismissedAt = performance.now();
+    closePop();
+  }
+}, true);
 
 /* ============================================================ context menus */
 // items: { label, icon, run, danger, disabled, hint } or '-' (separator); falsy entries are skipped.
 let ctxMenu = null;
 let ctxDismissedAt = 0;
-function closeMenu() {
+function closeMenu(restoreFocus = false) {
   if (!ctxMenu) return;
   const m = ctxMenu;
   ctxMenu = null;
-  m.el.remove();
   m.target?.classList.remove('ctx-on');
+  m.el.classList.add('closing');
+  setTimeout(() => m.el.remove(), 130);
+  if (restoreFocus && m.target?.isConnected && !m.target.closest('[inert]')) m.target.focus({ preventScroll: true });
 }
 function showMenu(e, items, { title, target } = {}) {
   e.preventDefault(); e.stopPropagation();
@@ -393,7 +459,7 @@ function showMenu(e, items, { title, target } = {}) {
     if (k.key === 'ArrowDown' || k.key === 'ArrowUp') {
       k.preventDefault();
       btns[(i + (k.key === 'ArrowDown' ? 1 : -1) + btns.length) % btns.length]?.focus();
-    } else if (k.key === 'Escape' || k.key === 'Tab') { k.preventDefault(); k.stopPropagation(); closeMenu(); }
+    } else if (k.key === 'Escape' || k.key === 'Tab') { k.preventDefault(); k.stopPropagation(); closeMenu(true); }
   });
   if (!e.clientX && !e.clientY) menu.querySelector('.ctx-i:not(:disabled)')?.focus();
 }
@@ -524,9 +590,13 @@ function chipEditor({ values, onChange, placeholder, tagMode }) {
 const el = {
   top: $('#top'), q: $('#q'), qClear: $('#qClear'), qHelpBtn: $('#qHelpBtn'), qHelp: $('#qHelp'),
   searchIc: $('#searchIc'), conn: $('#conn'),
-  syncBtn: $('#syncBtn'), syncMenuBtn: $('#syncMenuBtn'), syncMenu: $('#syncMenu'), syncStrip: $('#syncStrip'),
-  dlBtn: $('#dlBtn'), setBtn: $('#setBtn'), banner: $('#banner'), updateBanner: $('#updateBanner'), addBtn: $('#addBtn'),
-  filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
+  syncBtn: $('#syncBtn'), syncMenuBtn: $('#syncMenuBtn'), syncMenu: $('#syncMenu'),
+  syncStrip: $('#syncStrip'), syncStripInner: $('#syncStrip .ss-inner'),
+  dlBtn: $('#dlBtn'), setBtn: $('#setBtn'),
+  bannerWrap: $('#bannerWrap'), banner: $('#banner'),
+  updateBannerWrap: $('#updateBannerWrap'), updateBanner: $('#updateBanner'),
+  addBtn: $('#addBtn'),
+  filtSlot: $('#filtSlot'), filtBtn: $('#filtBtn'), filtPop: $('#filtPop'),
   filters: $('#filters'), empty: $('#empty'), grid: $('#grid'),
 };
 el.grid.style.setProperty('--card-size', prefs.size + 'px');
@@ -560,7 +630,11 @@ const runSearchDebounced = debounce(runSearch, 250);
 el.q.addEventListener('input', () => { el.qClear.hidden = !el.q.value; runSearchDebounced(); });
 el.q.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { runSearch(); el.q.blur(); }
-  else if (e.key === 'Escape') { if (el.q.value) { setQuery(''); } else el.q.blur(); e.stopPropagation(); }
+  else if (e.key === 'Escape') {
+    if (openPop?.pop === el.qHelp) { closePop(); e.stopPropagation(); return; }
+    if (el.q.value) { setQuery(''); } else el.q.blur();
+    e.stopPropagation();
+  }
 });
 el.qClear.addEventListener('click', () => { setQuery(''); el.q.focus(); });
 function setQuery(v) {
@@ -623,17 +697,25 @@ el.filtBtn.append(icon('filter'), h('span', { class: 'lbl-t', text: 'Filters' })
 el.conn.append(h('span', { class: 'dot' }), h('span', { class: 'lbl-t', text: 'Disconnected' }));
 el.conn.title = 'Lost connection to BoothManager. Reconnecting...';
 
+let syncBusy = false;
 async function startSync(full) {
   const s = S.status;
   if (s && !s.has_cookie) { openSettings('account'); return; }
+  if (syncBusy) return;
+  syncBusy = true; el.syncBtn.disabled = true;
   try {
     const r = await post('/api/sync', full ? { full: true } : {});
     if (r && r.started === false) toast('info', 'A sync is already running.');
   } catch { /* toasted */ }
+  finally { syncBusy = false; el.syncBtn.disabled = false; }
 }
 el.syncBtn.addEventListener('click', async () => {
-  if (S.status?.sync?.running) { try { await post('/api/sync/cancel'); } catch { /* toasted */ } }
-  else startSync(false);
+  if (syncBusy) return;
+  if (S.status?.sync?.running) {
+    syncBusy = true; el.syncBtn.disabled = true;
+    try { await post('/api/sync/cancel'); } catch { /* toasted */ }
+    finally { syncBusy = false; el.syncBtn.disabled = false; }
+  } else startSync(false);
 });
 el.dlBtn.addEventListener('click', () => toggleDownloads());
 el.setBtn.addEventListener('click', () => openSettings());
@@ -663,13 +745,13 @@ function customStoreLabel(url) {
 
 function openAddItem() {
   const ov = makeOverlay('confirm-ov');
-  const layer = { lock: true, close: () => finish() };
   let busy = false;
   function finish() { if (busy) return; removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
   const input = h('input', { type: 'text', class: 'in', placeholder: 'Booth, Gumroad, Jinxxy, or Payhip link', 'aria-label': 'Item link', autocomplete: 'off', spellcheck: 'false' });
-  const msg = h('div', { class: 'form-msg' });
+  const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
   const go = h('button', { class: 'btn primary', type: 'button', onclick: () => submit() }, icon('plus'), h('span', { text: 'Add' }));
   const cancel = h('button', { class: 'btn', type: 'button', onclick: () => finish(), text: 'Cancel' });
+  const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => finish() }, icon('x'));
   const say = (text, err) => { msg.className = 'form-msg' + (err ? ' err' : ''); msg.textContent = text; };
   async function submit() {
     const v = input.value.trim();
@@ -677,7 +759,7 @@ function openAddItem() {
     const isBooth = /^\d+$/.test(v) || BOOTH_ADD_RE.test(v);
     const extStore = isBooth ? null : detectExternalStore(v);
     if (!isBooth && !extStore) { say('Paste a Booth, Gumroad, Jinxxy, or Payhip item link.', true); input.focus(); return; }
-    busy = true; go.disabled = input.disabled = cancel.disabled = true;
+    busy = true; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = true;
     if (isBooth) {
       say('Fetching the item from Booth...');
       try {
@@ -687,7 +769,7 @@ function openAddItem() {
         else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
         openItem(r.id);
       } catch (e) {
-        busy = false; go.disabled = input.disabled = cancel.disabled = false;
+        busy = false; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = false;
         say(e.message, true); input.focus();
       }
       return;
@@ -703,21 +785,23 @@ function openAddItem() {
         openCustomWizard(null, r);
       }
     } catch (e) {
-      busy = false; go.disabled = input.disabled = cancel.disabled = false;
+      busy = false; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = false;
       say(e.message, true); input.focus();
     }
   }
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
   const custom = () => { if (busy) return; finish(); openCustomWizard(); };
-  ov.append(h('div', { class: 'dialog confirm add-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add an item' },
-    h('h3', { text: 'Add an item' }),
-    h('div', { class: 'seg add-mode', role: 'tablist' },
-      h('button', { type: 'button', class: 'seg-b on', role: 'tab', 'aria-selected': 'true' }, icon('link'), h('span', { text: 'From link' })),
-      h('button', { type: 'button', class: 'seg-b', role: 'tab', 'aria-selected': 'false', onclick: custom }, icon('edit'), h('span', { text: 'Custom item' }))),
-    h('p', { text: 'Paste a link from Booth, Gumroad, Jinxxy, or Payhip. Booth items are added and downloaded automatically when connected; items from other stores are fetched into the custom item wizard so you can attach your files.' }),
+  const dlg = h('div', { class: 'dialog confirm add-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Add an item', tabindex: '-1' },
+    h('div', { class: 'dlg-head' }, h('h3', { text: 'Add an item' }), closeBtn),
+    h('div', { class: 'seg add-mode', role: 'group', 'aria-label': 'Add mode' },
+      h('button', { type: 'button', class: 'seg-b on', 'aria-pressed': 'true' }, icon('link'), h('span', { text: 'From link' })),
+      h('button', { type: 'button', class: 'seg-b', 'aria-pressed': 'false', onclick: custom }, icon('edit'), h('span', { text: 'Custom item' }))),
+    h('p', { text: 'Paste a link from Booth, Gumroad, Jinxxy, or Payhip. Booth items are added to your library (and downloaded automatically if auto-download is enabled); items from other stores open in the custom item wizard so you can attach your files.' }),
     input, msg,
     h('p', { class: 'muted small', text: 'Have something from elsewhere? Choose Custom item to enter your own name, images and files.' }),
-    h('div', { class: 'row end' }, cancel, go)));
+    h('div', { class: 'row end' }, cancel, go));
+  const layer = { lock: true, root: dlg, close: () => finish() };
+  ov.append(dlg);
   backdropClose(ov, () => finish());
   pushLayer(layer); showOv(ov);
   setTimeout(() => input.focus(), 30);
@@ -802,7 +886,8 @@ async function openCustomWizard(edit = null, prefetched = null) {
   let step = 0;
   const stepper = h('ol', { class: 'wiz-steps' });
   const body = h('div', { class: 'wiz-body' });
-  const msg = h('div', { class: 'form-msg' });
+  const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
+  const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('x'));
   const back = h('button', { class: 'btn', type: 'button', onclick: () => go(step - 1) }, h('span', { text: 'Back' }));
   const next = h('button', { class: 'btn primary', type: 'button', onclick: () => (step < steps.length - 1 ? go(step + 1) : submit()) });
   const cancel = h('button', { class: 'btn ghost', type: 'button', onclick: () => {
@@ -824,7 +909,13 @@ async function openCustomWizard(edit = null, prefetched = null) {
   descIn.addEventListener('input', () => { f.description = descIn.value; });
   const typeSeg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Type' });
   const drawType = () => fill(typeSeg, ...[[false, 'Asset'], [true, 'Avatar']].map(([v, l]) =>
-    h('button', { type: 'button', class: 'seg-b' + (f.is_avatar === v ? ' on' : ''), role: 'radio', 'aria-checked': String(f.is_avatar === v), onclick: () => { f.is_avatar = v; drawType(); } }, h('span', { text: l }))));
+    h('button', { type: 'button', class: 'seg-b' + (f.is_avatar === v ? ' on' : ''), role: 'radio', 'aria-checked': String(f.is_avatar === v), tabindex: f.is_avatar === v ? '0' : '-1',
+      onclick: () => { f.is_avatar = v; drawType(); },
+      onkeydown: (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          e.preventDefault(); f.is_avatar = !f.is_avatar; drawType(); typeSeg.querySelector('.seg-b.on')?.focus();
+        }
+      } }, h('span', { text: l }))));
   drawType();
   const tagsEd = chipEditor({ values: f.tags, placeholder: 'Add a tag, press Enter', onChange: (l) => { f.tags = l; } });
   const detailsPane = h('div', { class: 'wiz-form' },
@@ -892,7 +983,7 @@ async function openCustomWizard(edit = null, prefetched = null) {
   // ---- step 4: review / progress
   const reviewPane = h('div', { class: 'wiz-review' });
   const progBar = bar(0, 0);
-  const progText = h('div', { class: 'muted small' });
+  const progText = h('div', { class: 'muted small', 'aria-live': 'polite' });
   function drawReview() {
     const row = (k, v) => h('div', { class: 'wr' }, h('span', { class: 'muted', text: k }), h('span', { text: v || '-' }));
     const newImgs = imgs.filter((x) => x.file).length;
@@ -940,7 +1031,7 @@ async function openCustomWizard(edit = null, prefetched = null) {
   async function submit() {
     if (!validDetails()) return;
     busy = true; cancelled = false;
-    back.disabled = next.disabled = true; cancel.textContent = 'Stop';
+    back.disabled = next.disabled = closeBtn.disabled = true; cancel.textContent = 'Stop';
     drawReview();
     const payload = { name: f.name.trim(), author: f.author.trim(), description: f.description.trim(), tags: f.tags,
       is_avatar: f.is_avatar, is_adult: f.is_adult, url: f.url.trim(), price: f.price.trim() };
@@ -1027,7 +1118,7 @@ async function openCustomWizard(edit = null, prefetched = null) {
       else openItem(id);
     } catch (e) {
       current = null; busy = false;
-      back.disabled = next.disabled = false; cancel.textContent = 'Cancel';
+      back.disabled = next.disabled = closeBtn.disabled = false; cancel.textContent = 'Cancel';
       if (id) post(`/api/items/${ipath(id)}/scan`, {}, { quiet: true }).catch(() => {});
       const partial = createdId ? ' The item exists with everything copied so far. Press the button again to copy the rest.' : '';
       say((e.cancelled ? 'Stopped.' : e.message || 'Something went wrong.') + partial, true);
@@ -1042,11 +1133,13 @@ async function openCustomWizard(edit = null, prefetched = null) {
       h('span', { text: prefetched.warning || `Fetched from ${prefetched.store_name}. Review details or images, then attach your downloaded files.` }),
       !prefetched.warning ? h('button', { type: 'button', class: 'btn sm', onclick: () => go(2), text: 'Attach files' }) : null)
     : null;
-  ov.append(h('div', { class: 'dialog wiz', role: 'dialog', 'aria-modal': 'true', 'aria-label': wizTitle },
-    h('h3', { text: wizTitle }),
+  const wizDlg = h('div', { class: 'dialog wiz', role: 'dialog', 'aria-modal': 'true', 'aria-label': wizTitle, tabindex: '-1' },
+    h('div', { class: 'dlg-head' }, h('h3', { text: wizTitle }), closeBtn),
     banner,
     stepper, body, msg,
-    h('div', { class: 'row end' }, cancel, h('span', { class: 'grow' }), back, next)));
+    h('div', { class: 'row end wiz-foot' }, cancel, h('span', { class: 'grow' }), back, next));
+  layer.root = wizDlg;
+  ov.append(wizDlg);
   backdropClose(ov, () => close());
   pushLayer(layer); showOv(ov);
   go(0, true);
@@ -1065,9 +1158,20 @@ function renderSync() {
   el.syncBtn.querySelector('.lbl-t').textContent = running ? 'Cancel' : 'Sync';
   el.syncBtn.querySelector('.sync-pct').textContent = running && s.total ? pct(s.done, s.total) + '%' : '';
   el.syncBtn.title = running ? 'Cancel the running sync' : 'Sync your Booth library';
+  el.syncBtn.setAttribute('aria-label', running ? 'Cancel sync' : 'Sync library');
   const showErr = !running && s?.last_error && s.last_error !== dismissedSyncError;
-  if (!running && !showErr) { el.syncStrip.hidden = true; el.syncStrip._live = null; el.syncStrip._errKey = null; fill(el.syncStrip); return; }
-  el.syncStrip.hidden = false;
+  if (!running && !showErr) {
+    el.syncStrip.classList.remove('show');
+    el.syncStrip.inert = true;
+    el.syncStrip._live = null;
+    el.syncStrip._errKey = null;
+    clearTimeout(el.syncStrip._clearT);
+    el.syncStrip._clearT = setTimeout(() => { if (!el.syncStrip.classList.contains('show')) fill(el.syncStripInner); }, 260);
+    return;
+  }
+  clearTimeout(el.syncStrip._clearT);
+  el.syncStrip.classList.add('show');
+  el.syncStrip.inert = false;
   el.syncStrip.classList.toggle('err', !!showErr);
   if (running) {
     el.syncStrip._errKey = null;
@@ -1077,7 +1181,7 @@ function renderSync() {
         phase: h('b', { class: 'ss-phase' }), msg: h('span', { class: 'ss-msg' }), n: h('span', { class: 'ss-n' }),
         bar: bar(0, 0),
       };
-      fill(el.syncStrip, h('div', { class: 'ss-line' }, st.phase, st.msg, st.n), st.bar);
+      fill(el.syncStripInner, h('div', { class: 'ss-line' }, st.phase, st.msg, st.n), st.bar);
     }
     st.phase.textContent = PHASES[s.phase] || s.phase || 'Working';
     st.msg.textContent = s.message || '';
@@ -1087,7 +1191,7 @@ function renderSync() {
     el.syncStrip._live = null;
     if (el.syncStrip._errKey === s.last_error) return;
     el.syncStrip._errKey = s.last_error;
-    fill(el.syncStrip, h('div', { class: 'ss-line' }, icon('alert'), h('b', { text: 'Last sync failed' }),
+    fill(el.syncStripInner, h('div', { class: 'ss-line' }, icon('alert'), h('b', { text: 'Last sync failed' }),
       h('span', { class: 'ss-msg', text: s.last_error }),
       h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => { dismissedSyncError = s.last_error; renderSync(); } }, icon('x'))));
   }
@@ -1106,20 +1210,28 @@ function renderDlBadge() {
   el.dlBtn.title = `${d.active} active, ${d.queued} queued, ${d.failed} failed` + (d.paused ? ' (paused)' : '');
 }
 
+function isOnboarding() {
+  return !!(S.loaded && !S.items.length && !S.loadError && !isFiltered());
+}
 function renderBanner() {
   const s = S.status;
   let dismissed = false;
   try { dismissed = sessionStorage.getItem('bm.bannerDismissed') === '1'; } catch { /* ignore */ }
-  const show = !!(s && (!s.has_cookie || s.logged_in === false) && !dismissed);
+  const show = !!(s && (!s.has_cookie || s.logged_in === false) && !dismissed && !isOnboarding());
   const key = show ? (s.has_cookie ? 'expired' : 'noconn') : '';
   if (el.banner._key === key) return;
   el.banner._key = key;
-  el.banner.hidden = !show;
-  if (!show) { fill(el.banner); return; }
+  clearTimeout(el.banner._clearT);
+  el.bannerWrap.classList.toggle('show', show);
+  el.bannerWrap.inert = !show;
+  if (!show) {
+    el.banner._clearT = setTimeout(() => { if (!el.bannerWrap.classList.contains('show')) fill(el.banner); }, 260);
+    return;
+  }
   const msg = !s.has_cookie
     ? 'Connect your Booth account to start syncing your purchases.'
     : 'Your Booth session is no longer valid. Paste a fresh session cookie to keep syncing.';
-  fill(el.banner, 
+  fill(el.banner,
     icon('alert'), h('span', { class: 'bn-msg' }, h('b', { text: !s.has_cookie ? 'Not connected. ' : 'Logged out. ' }), msg),
     h('button', { class: 'btn primary sm', type: 'button', onclick: () => openSettings('account'), text: 'Open account settings' }),
     h('button', { class: 'icon-btn sm', type: 'button', 'aria-label': 'Dismiss', onclick: () => {
@@ -1144,8 +1256,13 @@ function renderUpdate() {
   const key = show ? `${u.tag}|${u.url || ''}|${s.version || ''}` : '';
   if (el.updateBanner._key === key) return;
   el.updateBanner._key = key;
-  el.updateBanner.hidden = !show;
-  if (!show) { fill(el.updateBanner); return; }
+  clearTimeout(el.updateBanner._clearT);
+  el.updateBannerWrap.classList.toggle('show', show);
+  el.updateBannerWrap.inert = !show;
+  if (!show) {
+    el.updateBanner._clearT = setTimeout(() => { if (!el.updateBannerWrap.classList.contains('show')) fill(el.updateBanner); }, 260);
+    return;
+  }
   const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
   fill(el.updateBanner,
     icon('download'),
@@ -1258,6 +1375,7 @@ async function removeLabelFrom(it, l) {
 }
 function showLabel(l) {
   if (ST.open) closeSettings();
+  if (DP.open) closeDownloads();
   if (S.openId !== null) { hideItem(); setUrl({ id: '' }, 'clear'); }
   prefs.labels = [l.id]; savePrefs();
   renderLabelFilter(); loadItems();
@@ -1268,13 +1386,16 @@ function showLabel(l) {
 // Anchored to an element or a point. Unlike .pop it can open from inside the filter popover or a dialog.
 // `key` names the opener, so a button that was re-rendered while its panel was open still closes it.
 const FP = { el: null, anchor: null, refresh: null, key: null };
+let floatDismissedAt = 0;
 let ctxPoint = { x: 0, y: 0 };
-function closeFloat() {
+function closeFloat(restoreFocus = false) {
   if (!FP.el) return;
   const { el: p, anchor } = FP;
   FP.el = null; FP.anchor = null; FP.refresh = null; FP.key = null;
-  p.remove();
   anchor?.setAttribute?.('aria-expanded', 'false');
+  p.classList.add('closing');
+  setTimeout(() => p.remove(), 130);
+  if (restoreFocus && anchor?.isConnected && !anchor.closest?.('[inert]')) anchor.focus?.({ preventScroll: true });
 }
 // Returns false when the click on the anchor closed its own panel instead.
 function openFloat(anchor, panel, { refresh, key = null } = {}) {
@@ -1292,11 +1413,10 @@ function openFloat(anchor, panel, { refresh, key = null } = {}) {
 function placeFloat(first) {
   const { el: panel, anchor } = FP;
   const r = anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y };
-  if (first) {
-    const below = innerHeight - r.bottom - 12, above = r.top - 12;
-    panel.dataset.down = String(below >= 260 || below >= above);
-    panel.style.maxHeight = Math.max(160, panel.dataset.down === 'true' ? below : above) + 'px';
-  }
+  const below = innerHeight - r.bottom - 12, above = r.top - 12;
+  if (first) panel.dataset.down = String(below >= 260 || below >= above);
+  const avail = panel.dataset.down === 'true' ? below : above;
+  panel.style.maxHeight = Math.max(140, avail) + 'px';
   if (panel.dataset.down === 'true') { panel.style.top = (r.bottom + 6) + 'px'; panel.style.bottom = ''; }
   else { panel.style.bottom = (innerHeight - r.top + 6) + 'px'; panel.style.top = ''; }
   panel.style.left = Math.max(8, Math.min(r.left, innerWidth - panel.offsetWidth - 8)) + 'px';
@@ -1304,6 +1424,7 @@ function placeFloat(first) {
 document.addEventListener('pointerdown', (e) => {
   if (!FP.el || FP.el.contains(e.target) || FP.anchor?.contains?.(e.target)) return;
   if (FP.key && e.target.closest?.('[data-fkey]')?.dataset.fkey === FP.key) return;
+  floatDismissedAt = performance.now();
   closeFloat();
 }, true);
 // Page scrolls move the panel along with its button; one opened at the pointer (context menu) closes.
@@ -1345,7 +1466,7 @@ function openLabelPicker(anchor, items, key = null) {
           dataset: { lid: String(l.id) }, onclick: () => toggle(l) },
         h('span', { class: 'cbx ' + st }, st === 'all' ? icon('check') : st === 'some' ? icon('minus') : null), labelDot(l), h('span', { class: 'lp-n', text: l.name }));
       }),
-      q && !exact ? h('button', { type: 'button', class: 'lp-row create', onclick: () => create(q) }, icon('plus'), h('span', { class: 'lp-n' }, 'Create ', h('b', { text: q }))) : null,
+      q && !exact ? h('button', { type: 'button', class: 'lp-row create', role: 'menuitem', onclick: () => create(q) }, icon('plus'), h('span', { class: 'lp-n' }, 'Create ', h('b', { text: q }))) : null,
       !L.list.length && !q ? h('p', { class: 'muted small lp-empty', text: 'No labels yet. Type a name to create one.' }) : null);
     list.scrollTop = scrollTop;
     if (activeLid) list.querySelector(`.lp-row[data-lid="${activeLid}"]`)?.focus({ preventScroll: true });
@@ -1404,7 +1525,7 @@ function openLabelPicker(anchor, items, key = null) {
 // Ctrl+click toggles a card, Shift+click selects a range. While anything is selected a plain click toggles too.
 const SEL = new Set();
 let selAnchor = -1;
-const selBar = h('div', { class: 'selbar', role: 'toolbar', 'aria-label': 'Selected items', hidden: true });
+const selBar = h('div', { class: 'selbar', role: 'toolbar', 'aria-label': 'Selected items', inert: true });
 document.body.append(selBar);
 function setPicked(i, on) {
   const it = S.items[i];
@@ -1427,21 +1548,34 @@ function pickAll() {
 const pickedItems = () => S.items.filter((x) => SEL.has(x.id));
 async function bulkFavorite(items, fav) {
   const todo = items.filter((it) => !!it.favorite !== fav);
+  if (!todo.length) return;
+  let ok = 0, fail = 0;
   for (let i = 0; i < todo.length; i += 8) {
-    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { favorite: fav }, { quiet: true }).then(patchCard).catch(() => {})));
+    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { favorite: fav }, { quiet: true })
+      .then((r) => { ok++; patchCard(r); })
+      .catch(() => { fail++; })));
   }
-  toast('success', fav ? `Added ${plural(todo.length, 'item', 'items')} to favorites.` : `Removed ${plural(todo.length, 'item', 'items')} from favorites.`);
+  if (fail && !ok) toast('error', `Could not update ${plural(fail, 'item', 'items')}.`);
+  else if (fail) toast('warn', `${fav ? 'Added' : 'Removed'} ${plural(ok, 'item', 'items')}, ${fail} failed.`);
+  else toast('success', fav ? `Added ${plural(ok, 'item', 'items')} to favorites.` : `Removed ${plural(ok, 'item', 'items')} from favorites.`);
 }
 async function bulkHidden(items, hidden) {
   const todo = items.filter((it) => !!it.hidden !== hidden);
   if (!todo.length) return;
+  const done = [];
+  let fail = 0;
   for (let i = 0; i < todo.length; i += 8) {
-    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { hidden }, { quiet: true }).catch(() => {})));
+    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { hidden }, { quiet: true })
+      .then((r) => { it.hidden = hidden; done.push(r || it); })
+      .catch(() => { fail++; })));
   }
-  for (const it of todo) SEL.delete(it.id);
+  for (const it of done) SEL.delete(it.id);
   renderSelBar();
   loadItems({ silent: true });
-  toast('success', hidden ? `Hid ${plural(todo.length, 'item', 'items')}. Switch Status to Hidden to see them.` : `Unhid ${plural(todo.length, 'item', 'items')}.`);
+  if (fail && !done.length) { toast('error', `Could not ${hidden ? 'hide' : 'unhide'} ${plural(fail, 'item', 'items')}.`); return; }
+  const undo = hidden && done.length ? { label: 'Undo', run: () => bulkHidden(done, false) } : null;
+  if (fail) toast('warn', `${hidden ? 'Hid' : 'Unhid'} ${plural(done.length, 'item', 'items')}, ${fail} failed.`, undo);
+  else toast('success', hidden ? `Hid ${plural(done.length, 'item', 'items')}. Switch Status to Hidden to see them.` : `Unhid ${plural(done.length, 'item', 'items')}.`, undo);
 }
 function selMenu() {
   const items = pickedItems();
@@ -1457,9 +1591,9 @@ function selMenu() {
   ];
 }
 const selCount = h('b', { class: 'tnum' });
-const selLblBtn = h('button', { type: 'button', class: 'btn sm', dataset: { fkey: 'sel-labels' }, onclick: (e) => openLabelPicker(e.currentTarget, pickedItems(), 'sel-labels') },
+const selLblBtn = h('button', { type: 'button', class: 'btn sm', 'aria-haspopup': 'true', 'aria-expanded': 'false', dataset: { fkey: 'sel-labels' }, onclick: (e) => openLabelPicker(e.currentTarget, pickedItems(), 'sel-labels') },
   icon('tag'), h('span', { text: 'Labels' }));
-const selMoreBtn = h('button', { type: 'button', class: 'btn sm ghost', title: 'More actions', onclick: (e) => {
+const selMoreBtn = h('button', { type: 'button', class: 'btn sm ghost', title: 'More actions', 'aria-haspopup': 'menu', onclick: (e) => {
   const r = e.currentTarget.getBoundingClientRect();
   showMenu({ preventDefault() {}, stopPropagation() {}, clientX: r.left, clientY: r.top - 4, target: e.currentTarget }, selMenu(), { title: `${SEL.size} selected` });
 } }, h('span', { text: 'More' }), icon('chevD'));
@@ -1469,7 +1603,8 @@ selBar.append(selCount, selLblBtn, selMoreBtn, selAllBtn, selClearBtn);
 function renderSelBar() {
   const n = SEL.size;
   document.body.classList.toggle('picking', n > 0);
-  selBar.hidden = !n;
+  selBar.classList.toggle('show', n > 0);
+  selBar.inert = !n;
   if (!n) { if (FP.key === 'sel-labels') closeFloat(); return; }
   selCount.textContent = `${n.toLocaleString()} selected`;
   selAllBtn.hidden = !(n < S.items.length);
@@ -1508,7 +1643,14 @@ function openLabelFilter(anchor) {
     count != null ? h('span', { class: 'lp-c tnum', text: count.toLocaleString() }) : null);
     const mode = (v, t) => h('button', { type: 'button', class: 'seg-b' + (prefs.labelMode === v || (v === 'any' && prefs.labelMode !== 'all') ? ' on' : ''),
       onclick: () => { setLabelFilter([...picked], v); draw(); } }, h('span', { text: t }));
-    const listEl = h('div', { class: 'lp-list' }, L.list.map((l) => row(l.id, l.name, labelDot(l), l.count)), row('none', 'No label', h('span', { class: 'ldot none' }), null));
+    const listEl = h('div', { class: 'lp-list', role: 'menu' }, L.list.map((l) => row(l.id, l.name, labelDot(l), l.count)), row('none', 'No label', h('span', { class: 'ldot none' }), null));
+    listEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      const rows = [...listEl.querySelectorAll('.lp-row')];
+      const i = rows.indexOf(document.activeElement);
+      rows[(i + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]?.focus();
+    });
     fill(panel,
       L.list.length ? null : h('p', { class: 'muted small lp-empty', text: 'No labels yet. Right-click items or open an item to label it.' }),
       listEl,
@@ -1521,7 +1663,7 @@ function openLabelFilter(anchor) {
     if (activeKey) panel.querySelector(`.lp-row[data-lkey="${activeKey}"]`)?.focus({ preventScroll: true });
   }
   draw();
-  openFloat(anchor, panel, { refresh: draw });
+  if (openFloat(anchor, panel, { refresh: draw })) setTimeout(() => panel.querySelector('.lp-row')?.focus({ preventScroll: true }), 0);
 }
 
 /* ============================================================ filter bar */
@@ -1596,10 +1738,21 @@ const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'ar
   refreshNames();
 } }, h('span', { class: 'knob' }), h('span', { class: 'sw-l', text: 'English titles' }));
 const countEl = h('div', { class: 'count', 'aria-live': 'polite' });
+function resetFilters(clearSearch = false) {
+  Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] });
+  savePrefs(); renderLabelFilter();
+  for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
+  for (const b of [segType.btns.all, segStatus.btns.all, segAdult.btns.show]) { b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); }
+  prevAdult = 'show'; document.body.classList.remove('adult-blur');
+  if (clearSearch) setQuery('');
+  else loadItems();
+}
+const filtResetBtn = h('button', { type: 'button', class: 'btn sm ghost filt-reset', text: 'Reset filters', hidden: true, onclick: () => resetFilters(false) });
+const countWrap = h('div', { class: 'count-wrap' }, filtResetBtn, countEl);
 const fgroup = (label, ...kids) => h('div', { class: 'fg' }, h('span', { class: 'lbl', text: label }), h('div', { class: 'fg-c' }, kids));
 el.filters.append(
   fgroup('Type', segType), fgroup('Status', segStatus), fgroup('Labels', btnLabels), fgroup('Adult', segAdult),
-  fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), h('div', { class: 'fg' }, tglEn), countEl);
+  fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), fgroup('Titles', tglEn), countWrap);
 renderLabelFilter();
 
 // Filters stay reachable after scrolling: once they leave the screen, a header button shows
@@ -1609,6 +1762,10 @@ el.filters.replaceWith(filtersHome);
 filtersHome.append(el.filters);
 const filtersOut = () => el.filters.parentNode === el.filtPop;
 let filtersAbove = false;
+function setFiltBtn(show) {
+  el.filtSlot.classList.toggle('show', show);
+  el.filtSlot.inert = !show;
+}
 el.filtBtn.addEventListener('click', () => {
   if (filtersOut()) { closePop(); return; }
   filtersHome.style.height = filtersHome.getBoundingClientRect().height + 'px';
@@ -1616,18 +1773,19 @@ el.filtBtn.addEventListener('click', () => {
   togglePop(el.filtPop, el.filtBtn, () => {
     filtersHome.append(el.filters);
     filtersHome.style.height = '';
-    el.filtBtn.hidden = !filtersAbove;
+    setFiltBtn(filtersAbove && !filtersHome.hidden);
   });
 });
 new IntersectionObserver(([e]) => {
-  filtersAbove = !e.isIntersecting && e.boundingClientRect.top < 100;
-  if (!filtersOut()) el.filtBtn.hidden = !filtersAbove;
+  filtersAbove = !filtersHome.hidden && !e.isIntersecting && e.boundingClientRect.top < 100;
+  if (!filtersOut()) setFiltBtn(filtersAbove);
 }, { rootMargin: '-90px 0px 0px 0px' }).observe(filtersHome);
 function updateFiltBadge() {
   const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show') + (prefs.labels?.length > 0);
   const b = el.filtBtn.querySelector('.badge');
   b.hidden = !n; b.textContent = String(n);
   el.filtBtn.classList.toggle('on', !!n);
+  filtResetBtn.hidden = !n;
 }
 
 function updateFilterCounts() {
@@ -1688,13 +1846,15 @@ function makeCell(it, idx) {
   const files = it.dl_state === 'no_files' || !it.file_count ? 'No files'
     : (it.size_bytes > 0 ? fmtBytes(it.size_bytes) + ' · ' : '') + plural(it.file_count, 'file', 'files');
   const name = itemName(it);
+  const shop = shopName(it);
+  const a11y = [name, shop, files, it.favorite ? 'Favorite' : '', it.has_update ? 'Update available' : '', it.is_adult ? '18+' : ''].filter(Boolean).join(', ');
   const card = h('article', { class: 'card', title: fullName(it) },
     thumb,
     h('div', { class: 'meta' },
       h('div', { class: 'name', text: name }),
-      h('div', { class: 'shop', text: shopName(it) || ' ' }),
+      h('div', { class: 'shop', text: shop || '\u00a0' }),
       h('div', { class: 'stat', text: files })));
-  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: '-1', role: 'button', 'aria-label': name, dataset: { idx, id: it.id } }, card);
+  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button', 'aria-label': a11y, dataset: { idx, id: it.id } }, card);
   li._lkey = cardLabelsKey(it);
   li._item = it;
   const ac = validAccent(it.accent);
@@ -1751,6 +1911,7 @@ function replaceCell(idx) {
   const old = cells[idx];
   if (old) {
     const focused = document.activeElement === old;
+    n.tabIndex = old.tabIndex;
     if (old.classList.contains('sel')) n.classList.add('sel');
     if (old.classList.contains('ctx-on')) { n.classList.add('ctx-on'); if (ctxMenu?.target === old) ctxMenu.target = n; }
     // Keep an already-loaded thumbnail (and hover glow) so patching a card never blinks black.
@@ -1888,6 +2049,7 @@ function renderGrid() {
         cell = hit.cell;
         cell._item = it;
         cell.dataset.idx = String(i);
+        cell.tabIndex = i === 0 ? 0 : -1;
         cell.classList.toggle('picked', SEL.has(it.id));
         if (grid.children[i] !== cell) grid.insertBefore(cell, grid.children[i] || null);
       } else {
@@ -2018,6 +2180,12 @@ function isFiltered() {
 }
 function renderEmpty() {
   const box = el.empty;
+  const onboard = isOnboarding();
+  if (filtersHome.hidden !== onboard) {
+    filtersHome.hidden = onboard;
+    if (onboard) { closePop(); setFiltBtn(false); }
+    renderBanner();
+  }
   if (!S.loaded || S.items.length) {
     if (box._key !== '') { box._key = ''; box.hidden = true; fill(box); }
     return;
@@ -2037,13 +2205,7 @@ function renderEmpty() {
   if (isFiltered()) {
     fill(box, h('div', { class: 'card-msg' }, h('h2', { text: 'Nothing matches' }),
       h('p', { class: 'muted', text: 'No items fit the current search and filters.' }),
-      h('button', { class: 'btn', type: 'button', text: 'Clear search and filters', onclick: () => {
-        Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] }); savePrefs(); renderLabelFilter();
-        for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
-        for (const b of [segType.btns.all, segStatus.btns.all, segAdult.btns.show]) { b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); }
-        prevAdult = 'show'; document.body.classList.remove('adult-blur');
-        setQuery('');
-      } })));
+      h('button', { class: 'btn', type: 'button', text: 'Clear search and filters', onclick: () => resetFilters(true) })));
     return;
   }
   fill(box, h('div', { class: 'card-msg onboard' },
@@ -2064,6 +2226,8 @@ function renderEmpty() {
 /* ---------- grid interaction ---------- */
 let selIdx = -1;
 el.grid.addEventListener('click', (e) => {
+  const now = performance.now();
+  if (now - popDismissedAt < 350 || now - ctxDismissedAt < 350 || now - floatDismissedAt < 350) return;
   const c = e.target.closest('.cell');
   if (!c) return;
   const idx = +c.dataset.idx;
@@ -2170,21 +2334,22 @@ function renameHint(it) {
 }
 function renameDialog(it) {
   const ov = makeOverlay('confirm-ov');
-  const layer = { lock: true, close: () => finish() };
   function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
   const input = h('input', { type: 'text', class: 'in', value: itemName(it), maxlength: 200, 'aria-label': 'Name', spellcheck: 'false', autocomplete: 'off' });
   const save = async () => { save.btn.disabled = true; if (await saveName(it, input.value)) finish(); else save.btn.disabled = false; };
   save.btn = h('button', { class: 'btn primary', type: 'button', onclick: save, text: 'Save' });
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
   const auto = autoName(it);
-  ov.append(h('div', { class: 'dialog confirm rename', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Rename' },
-    h('h3', { text: 'Rename' }),
+  const dlg = h('div', { class: 'dialog confirm rename', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Rename', tabindex: '-1' },
+    h('div', { class: 'dlg-head' }, h('h3', { text: 'Rename' }), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x'))),
     input,
     h('p', { class: 'muted small', text: renameHint(it) }),
     it.display_name ? h('p', { class: 'muted small' }, 'Automatic name: ', h('b', { text: auto })) : null,
     h('div', { class: 'row end' },
       it.display_name ? h('button', { class: 'btn', type: 'button', text: 'Use automatic name', onclick: async () => { if (await saveName(it, '')) finish(); } }) : null,
-      h('button', { class: 'btn', type: 'button', onclick: finish, text: 'Cancel' }), save.btn)));
+      h('button', { class: 'btn', type: 'button', onclick: finish, text: 'Cancel' }), save.btn));
+  const layer = { lock: true, root: dlg, close: () => finish() };
+  ov.append(dlg);
   backdropClose(ov, finish);
   pushLayer(layer); showOv(ov);
   setTimeout(() => { input.focus(); input.select(); }, 30);
@@ -2214,7 +2379,11 @@ async function itemDownload(id) {
   catch { /* toasted */ }
   if (S.openId === String(id)) refreshOpen();
 }
+const busyItemActs = new Set();
 async function toggleFavorite(it) {
+  const k = 'fav:' + it.id;
+  if (busyItemActs.has(k)) return;
+  busyItemActs.add(k);
   try {
     const r = await post('/api/items/' + ipath(it.id), { favorite: !it.favorite });
     it.favorite = r.favorite;
@@ -2222,8 +2391,12 @@ async function toggleFavorite(it) {
     if (S.detail && S.detail.id === r.id) { S.detail.favorite = r.favorite; renderHead(); }
     else if (S.detail) refreshOpen();
   } catch { /* toasted */ }
+  finally { busyItemActs.delete(k); }
 }
 async function toggleHidden(it) {
+  const k = 'hide:' + it.id;
+  if (busyItemActs.has(k)) return;
+  busyItemActs.add(k);
   const next = !it.hidden;
   try {
     const r = await post('/api/items/' + ipath(it.id), { hidden: next });
@@ -2232,11 +2405,17 @@ async function toggleHidden(it) {
     if (S.detail && S.detail.id === r.id) { S.detail.hidden = r.hidden; renderHead(); }
     else if (S.detail) refreshOpen();
     loadItems({ silent: true });
-    toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`);
+    toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`,
+      r.hidden ? { label: 'Undo', run: () => toggleHidden(r) } : null);
   } catch { /* toasted */ }
+  finally { busyItemActs.delete(k); }
 }
 async function dismissUpdate(id) {
+  const k = 'upd:' + id;
+  if (busyItemActs.has(k)) return;
+  busyItemActs.add(k);
   try { const r = await post('/api/items/' + ipath(id), { dismiss_update: true }); patchCard(r); if (S.openId === r.id) setDetail(r); } catch { /* toasted */ }
+  finally { busyItemActs.delete(k); }
 }
 const refreshingItems = new Set();
 async function refreshItem(id, btn = null) {
@@ -2277,10 +2456,11 @@ el.grid.addEventListener('mousemove', () => {
 function selectCell(i, scroll = true, mark = true) {
   i = Math.max(0, Math.min(cells.length - 1, i));
   if (!cells[i]) return;
-  const prev = cells[selIdx];
-  if (prev && prev !== cells[i]) { prev.classList.remove('sel'); syncGif(prev); }
+  const prev = cells[selIdx] || cells[0];
+  if (prev && prev !== cells[i]) { prev.classList.remove('sel'); prev.tabIndex = -1; syncGif(prev); }
   selIdx = i;
   const c = cells[i];
+  c.tabIndex = 0;
   if (!mark) { c.classList.remove('sel'); syncGif(c); c.focus({ preventScroll: true }); return; }
   c.classList.add('sel');
   ensureGlow(c);
@@ -2288,6 +2468,10 @@ function selectCell(i, scroll = true, mark = true) {
   if (scroll) c.scrollIntoView({ block: 'nearest', behavior: 'auto' });
   c.focus({ preventScroll: true });
 }
+el.grid.addEventListener('focusin', (e) => {
+  const c = e.target.closest?.('.cell');
+  if (c && c.dataset.idx != null) selIdx = +c.dataset.idx;
+});
 function gridKey(e) {
   if (!cells.length) return false;
   const cols = Math.max(1, getComputedStyle(el.grid).gridTemplateColumns.split(' ').length);
@@ -2300,7 +2484,12 @@ function gridKey(e) {
     case 'Home': n = 0; break;
     case 'End': n = cells.length - 1; break;
     case 'Enter':
-      if (selIdx >= 0 && S.items[selIdx]) { openItem(S.items[selIdx].id); return true; }
+    case ' ':
+      if (selIdx >= 0 && S.items[selIdx] && (e.key === 'Enter' || document.activeElement === cells[selIdx])) {
+        if (e.key === ' ' && SEL.size) { setPicked(selIdx, !SEL.has(S.items[selIdx].id)); renderSelBar(); }
+        else openItem(S.items[selIdx].id);
+        return true;
+      }
       return false;
     default: return false;
   }
@@ -2311,19 +2500,23 @@ function gridKey(e) {
 /* ============================================================ carousel + fullscreen viewer */
 function openViewer(images, start, onChange) {
   const ov = makeOverlay('viewer-ov');
+  ov.setAttribute('role', 'dialog');
+  ov.setAttribute('aria-modal', 'true');
+  ov.setAttribute('aria-label', 'Image viewer');
+  ov.tabIndex = -1;
   let i = start;
   const img = h('img', { alt: '', draggable: 'false' });
   const counter = h('div', { class: 'v-count' });
   const show = () => { img.src = images[i]; counter.textContent = images.length > 1 ? `${i + 1} / ${images.length}` : ''; };
   const go = (d) => { i = (i + d + images.length) % images.length; show(); onChange?.(i); };
   const layer = {
-    lock: true, close: finish,
+    lock: true, root: ov, close: finish,
     key(e) { if (images.length < 2) return false; if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'ArrowRight') go(1); else return false; return true; },
   };
   function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
+  const closeBtn = h('button', { class: 'v-close icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x'));
   const nav = (cls, ic, d, label) => h('button', { class: 'v-btn ' + cls, type: 'button', 'aria-label': label, onclick: (e) => { e.stopPropagation(); go(d); } }, icon(ic));
-  add(ov, [img, counter,
-    h('button', { class: 'v-close icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x')),
+  add(ov, [img, counter, closeBtn,
     images.length > 1 ? [nav('prev', 'chevL', -1, 'Previous image'), nav('next', 'chevR', 1, 'Next image')] : null]);
   ov.addEventListener('click', (e) => {
     if (performance.now() - ctxDismissedAt < 350) return;
@@ -2343,6 +2536,7 @@ function openViewer(images, start, onChange) {
   });
   ov.addEventListener('wheel', (e) => { e.preventDefault(); if (images.length > 1) go(e.deltaY > 0 || e.deltaX > 0 ? 1 : -1); }, { passive: false });
   show(); pushLayer(layer); showOv(ov);
+  setTimeout(() => closeBtn.focus({ preventScroll: true }), 30);
 }
 
 const CAR_STRIP_MAX = 24;
@@ -2603,20 +2797,34 @@ function buildItemModal() {
   });
   M.tabBtns = {};
   const tabs = h('div', { class: 'tabs', role: 'tablist' }, TABS.map(([k, l]) => (M.tabBtns[k] = h('button', {
-    type: 'button', role: 'tab', class: 'tab', onclick: () => setTab(k), dataset: { k } }, h('span', { text: l }), h('span', { class: 'tc' })))));
-  M.pFiles = h('div', { class: 'pane', role: 'tabpanel' });
-  M.pDetails = h('div', { class: 'pane', role: 'tabpanel' });
-  M.pDesc = h('div', { class: 'pane', role: 'tabpanel' });
+    type: 'button', role: 'tab', id: 'im-tab-' + k, 'aria-controls': 'im-pane-' + k, class: 'tab', onclick: () => setTab(k), dataset: { k } },
+    h('span', { text: l }), h('span', { class: 'tc' })))));
+  M.pFiles = h('div', { class: 'pane', role: 'tabpanel', id: 'im-pane-files', 'aria-labelledby': 'im-tab-files' });
+  M.pDetails = h('div', { class: 'pane', role: 'tabpanel', id: 'im-pane-details', 'aria-labelledby': 'im-tab-details' });
+  M.pDesc = h('div', { class: 'pane', role: 'tabpanel', id: 'im-pane-desc', 'aria-labelledby': 'im-tab-desc' });
   M.body = h('div', { class: 'info-body' }, M.pFiles, M.pDetails, M.pDesc);
-  M.dialog = h('div', { class: 'dialog item-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Item details' },
+  M.dialog = h('div', { class: 'dialog item-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Item details', tabindex: '-1' },
     h('div', { class: 'car-wrap' }, M.car.el),
     h('div', { class: 'info' }, M.head, tabs, M.body),
     h('button', { class: 'icon-btn close', type: 'button', 'aria-label': 'Close', onclick: closeItem }, icon('x')));
   M.ov.append(M.dialog);
   backdropClose(M.ov, closeItem);
   M.layer = {
-    lock: true, close: closeItem,
-    key(e) { if (e.key === 'ArrowLeft') M.car.go(-1); else if (e.key === 'ArrowRight') M.car.go(1); else return false; return true; },
+    lock: true, root: M.dialog, close: closeItem,
+    key(e) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return false;
+      const focusedTab = document.activeElement?.closest?.('.tabs .tab');
+      if (focusedTab) {
+        const ks = TABS.map(([k]) => k);
+        const i = ks.indexOf(focusedTab.dataset.k);
+        const next = ks[(i + (e.key === 'ArrowRight' ? 1 : -1) + ks.length) % ks.length];
+        setTab(next);
+        M.tabBtns[next]?.focus();
+        return true;
+      }
+      if (e.key === 'ArrowLeft') M.car.go(-1); else M.car.go(1);
+      return true;
+    },
   };
   M.rows = new Map();
 }
@@ -2630,7 +2838,7 @@ function setTab(k, resetScroll = true) {
     else if (k === 'details' && M.dirtyDetails) { M.dirtyDetails = false; renderDetails(); }
     else if (k === 'desc' && M.dirtyDesc) { M.dirtyDesc = false; renderDesc(); }
   }
-  if (resetScroll) M.body.scrollTop = 0;
+  if (resetScroll) { M.body.scrollTop = 0; M.dialog.scrollTop = 0; }
 }
 
 function stubDetail(id) {
@@ -2651,16 +2859,17 @@ async function openItem(id, { fromUrl = false } = {}) {
   S.openId = id;
   if (!fromUrl) setUrl({ id }, wasOpen ? 'replace' : 'push');
   if (!wasOpen) pushLayer(M.layer);
-  M.imgKey = null; M.detailsKey = null; M.descKey = null;
+  M.imgKey = null; M.filesKey = null; M.detailsKey = null; M.descKey = null;
   // Delay showing the stub briefly so local fetches (<10ms) render the final layout directly without a jump.
   let shown = wasOpen;
+  const focusModal = () => { if (!wasOpen && !M.dialog.contains(document.activeElement)) M.dialog.focus({ preventScroll: true }); };
   openStubTimer = setTimeout(() => {
     if (S.openId !== id) return;
     S.detail = stubDetail(id);
     M.dialog.classList.add('loading');
     renderModal(true);
-    M.body.scrollTop = 0;
-    if (!shown) { shown = true; showOv(M.ov); }
+    M.body.scrollTop = 0; M.dialog.scrollTop = 0;
+    if (!shown) { shown = true; showOv(M.ov); setTimeout(focusModal, 30); }
   }, 80);
   try {
     const d = await api('/api/items/' + ipath(id));
@@ -2669,8 +2878,8 @@ async function openItem(id, { fromUrl = false } = {}) {
     S.detail = d;
     M.dialog.classList.remove('loading');
     renderModal(true);
-    M.body.scrollTop = 0;
-    if (!shown) { shown = true; showOv(M.ov); }
+    M.body.scrollTop = 0; M.dialog.scrollTop = 0;
+    if (!shown) { shown = true; showOv(M.ov); setTimeout(focusModal, 30); }
     patchCard(d);
   } catch {
     clearTimeout(openStubTimer);
@@ -2717,7 +2926,8 @@ function renderModal(full) {
   const key = d.id + '|' + (d.images || []).join('|');
   if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images, d.thumb_url); }
   M.car.setAdult(d.is_adult);
-  M.dirtyFiles = true;
+  const fKey = JSON.stringify([d.id, d._stub, d.source, d.has_update, d.folder, d.downloadables, d.local_files, S.status?.logged_in === true, refreshingItems.has(d.id)]);
+  if (full || fKey !== M.filesKey) { M.filesKey = fKey; M.dirtyFiles = true; }
   const editing = M.pDetails.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
   const dKey = JSON.stringify([d.id, d._stub, d.shop_name, d.shop_name_en, d.avatars, d.assets, d.tags, d.note, d.aliases, d.more_by_shop]);
   if (full || (!editing && dKey !== M.detailsKey)) { M.detailsKey = dKey; M.dirtyDetails = true; }
@@ -2732,6 +2942,7 @@ function renderHead() {
   const d = S.detail;
   if (!d || !M.head) return;
   const main = itemName(d);
+  M.dialog?.setAttribute('aria-label', main);
   // Under a short avatar name: the full title, then the title in the other language.
   const otherLang = prefs.english ? d.name : (d.name_en ? cleanTitle(d.name_en) : null);
   const subs = [...new Set([fullName(d), otherLang])].filter((t) => t && t !== main);
@@ -2778,15 +2989,18 @@ function renderHead() {
   if (d.vrc_avatar) links.push(extLink(d.vrc_avatar, ['VRChat avatar', icon('external')], 'hchip link'));
   if (d.vrc_world) links.push(extLink(d.vrc_world, ['VRChat world', icon('external')], 'hchip link'));
 
+  const favLabel = d.favorite ? 'Remove from favorites' : 'Add to favorites';
   const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
-    title: d.favorite ? 'Remove from favorites' : 'Add to favorites', disabled: d._stub, onclick: async () => {
+    title: favLabel, 'aria-label': favLabel, disabled: d._stub, onclick: async () => {
+      favBtn.disabled = true;
       try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
+      finally { if (favBtn.isConnected) favBtn.disabled = false; }
     } }, icon('star'));
   const hideBtn = h('button', { type: 'button', class: 'icon-btn hide-btn' + (d.hidden ? ' on' : ''), 'aria-pressed': String(!!d.hidden),
     title: d.hidden ? 'Unhide item' : 'Hide item', 'aria-label': d.hidden ? 'Unhide item' : 'Hide item', disabled: d._stub,
-    onclick: () => toggleHidden(d) }, icon(d.hidden ? 'eye' : 'eyeOff'));
+    onclick: async () => { hideBtn.disabled = true; await toggleHidden(d); if (hideBtn.isConnected) hideBtn.disabled = false; } }, icon(d.hidden ? 'eye' : 'eyeOff'));
 
-  const lpAddBtn = h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', disabled: d._stub, dataset: { fkey: 'item-labels' },
+  const lpAddBtn = h('button', { type: 'button', class: 'lp-add', title: 'Add or remove labels', 'aria-haspopup': 'true', 'aria-expanded': 'false', disabled: d._stub, dataset: { fkey: 'item-labels' },
     onclick: (e) => openLabelPicker(e.currentTarget, [S.detail], 'item-labels') },
     icon(d.labels?.length ? 'plus' : 'tag'), h('span', { text: d.labels?.length ? 'Label' : 'Add label' }));
 
@@ -2795,16 +3009,16 @@ function renderHead() {
   if (shop) {
     byParts.push(h('span', { class: 'by-shop' },
       h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })),
-      d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini') : null));
+      d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini', { title: `Open ${shop} on Booth`, 'aria-label': `Open ${shop} on Booth` }) : null));
   }
   for (const m of byMeta) { if (byParts.length) byParts.push(sep()); byParts.push(m); }
 
   fill(M.head,
     h('div', { class: 'title-row' },
       h('div', { class: 'title-col' },
-        d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', text: main, title: 'Click to rename', tabindex: 0,
+        d._stub ? h('h2', { class: 'title', text: main }) : h('h2', { class: 'title editable', role: 'button', text: main, title: 'Click or press F2 to rename', tabindex: 0,
           onclick: (e) => editTitleInline(e.currentTarget),
-          onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); e.stopPropagation(); editTitleInline(e.currentTarget); } } }),
+          onkeydown: (e) => { if (e.key === 'Enter' || e.key === 'F2' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); editTitleInline(e.currentTarget); } } }),
         subs.length ? h('div', { class: 'subtitles' }, subs.map((t) => h('div', { class: 'subtitle', text: t }))) : null),
       h('div', { class: 'head-acts' },
         d.source === 'custom' && !d._stub ? h('button', { type: 'button', class: 'icon-btn', title: 'Edit item', 'aria-label': 'Edit item', onclick: () => openCustomWizard(d) }, icon('edit')) : null,
@@ -2828,6 +3042,7 @@ function renderHead() {
 }
 
 function searchFromModal(q) {
+  if (DP.open) closeDownloads();
   hideItem();
   S.q = q; el.q.value = q; el.qClear.hidden = !q;
   setUrl({ q, id: '' }, 'clear');
@@ -2874,17 +3089,18 @@ function needLogin(b) {
 }
 function fileActions(d) {
   const btn = (label, ic, fn, cls = '') => h('button', { type: 'button', class: 'btn sm ' + cls, onclick: fn }, icon(ic), h('span', { text: label }));
-  const act = (a) => () => fileAction(d, a);
+  const act = (a) => (e) => fileAction(d, a, e.currentTarget);
   switch (d.state) {
-    case 'available': return d.removed ? [] : [needLogin(btn('Download', 'download', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'available': return d.removed ? [] : [needLogin(btn('Download', 'download', act('download'), 'primary')), btn('Ignore', 'eyeOff', act('ignore'), 'ghost')];
     case 'queued': case 'downloading': return [btn('Cancel', 'x', act('cancel'))];
-    case 'failed': return d.removed ? [] : [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eye', act('ignore'), 'ghost')];
+    case 'failed': return d.removed ? [] : [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eyeOff', act('ignore'), 'ghost')];
     case 'ignored': return d.removed ? [] : [btn('Unignore', 'eye', act('unignore'))];
-    case 'done': return [btn('Show in folder', 'folder', act('reveal')), btn('Delete local copy', 'trash', async () => {
+    case 'done': return [btn('Show in folder', 'folder', act('reveal')), btn('Delete local copy', 'trash', async (e) => {
+      const b = e.currentTarget;
       const msg = d.removed
         ? `"${d.label || d.filename || 'This file'}" will be deleted from your disk. Booth no longer offers this file, so you won't be able to download it again.`
         : `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`;
-      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete');
+      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete', b);
     }, 'ghost danger-t')];
     default: return [];
   }
@@ -2901,7 +3117,7 @@ function fileMenu(d) {
     d.state === 'done' && safeUrl(d.url) && { label: 'Open file', icon: 'external', run: () => window.open(safeUrl(d.url), '_blank', 'noopener,noreferrer') },
     d.state === 'done' && { label: 'Show in folder', icon: 'folder', run: act('reveal') },
     '-',
-    (d.state === 'available' || d.state === 'failed') && !d.removed && { label: 'Ignore', icon: 'eye', run: act('ignore') },
+    (d.state === 'available' || d.state === 'failed') && !d.removed && { label: 'Ignore', icon: 'eyeOff', run: act('ignore') },
     d.state === 'ignored' && !d.removed && { label: 'Unignore', icon: 'eye', run: act('unignore') },
     name && { label: 'Copy file name', icon: 'copy', run: () => copyText(name, 'File name copied.') },
     d.state === 'done' && '-',
@@ -2913,7 +3129,8 @@ function fileMenu(d) {
     } },
   ];
 }
-async function fileAction(d, action) {
+async function fileAction(d, action, btn = null) {
+  if (btn) btn.disabled = true;
   try {
     const r = await post(`/api/downloadables/${ipath(d.id)}/${action}`);
     const det = S.detail;
@@ -2925,8 +3142,12 @@ async function fileAction(d, action) {
       }
       renderFiles();
     }
+    if (action === 'ignore') {
+      toast('info', `Ignored "${d.label || d.filename || 'file'}".`, { label: 'Undo', run: () => fileAction(d, 'unignore') });
+    }
     if (action !== 'reveal') refreshOpen();
   } catch { /* toasted */ }
+  finally { if (btn && btn.isConnected) btn.disabled = false; }
 }
 
 function renderFiles() {
@@ -2937,15 +3158,20 @@ function renderFiles() {
   const dls = d.downloadables || [];
   const custom = d.source === 'custom';
   const canAll = dls.some((x) => !x.removed && (x.state === 'available' || x.state === 'failed'));
+  const allDone = !canAll && dls.length > 0 && dls.every((x) => x.state === 'done' || x.state === 'ignored' || x.removed) && dls.some((x) => x.state === 'done');
   // Custom items have no Booth downloads: just their own files, plus a way to edit them.
+  const dlAllBtn = needLogin(h('button', { class: 'btn sm' + (canAll ? ' primary' : ''), type: 'button', disabled: !canAll || d._stub, onclick: async (e) => {
+    const b = e.currentTarget; b.disabled = true;
+    try { const r = await post(`/api/items/${ipath(d.id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); refreshOpen(); } catch { /* toasted */ }
+    finally { if (b.isConnected) b.disabled = !canAll || d._stub; }
+  } }, icon(allDone ? 'check' : 'download'), h('span', { text: allDone ? 'All downloaded' : 'Download all' })));
+  const openDirBtn = h('button', { class: 'btn sm' + (allDone ? ' primary' : ''), type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' }));
   const tb = custom ? h('div', { class: 'toolbar' },
     h('button', { class: 'btn primary sm', type: 'button', disabled: d._stub, onclick: () => openCustomWizard(d) }, icon('edit'), h('span', { text: 'Edit item' })),
     h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })))
   : h('div', { class: 'toolbar' },
-    needLogin(h('button', { class: 'btn primary sm', type: 'button', disabled: !canAll || d._stub, onclick: async () => {
-      try { const r = await post(`/api/items/${ipath(d.id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); refreshOpen(); } catch { /* toasted */ }
-    } }, icon('download'), h('span', { text: 'Download all' }))),
-    h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })),
+    allDone ? openDirBtn : dlAllBtn,
+    allDone ? dlAllBtn : openDirBtn,
     h('button', { class: 'btn sm', type: 'button', disabled: d._stub || d.source === 'custom' || refreshingItems.has(d.id), title: 'Refetch metadata and images from Booth', onclick: (e) => refreshItem(d.id, e.currentTarget) },
       icon('sync'), h('span', { text: refreshingItems.has(d.id) ? 'Refreshing...' : 'Refresh from Booth' })));
   const upd = d.has_update ? h('div', { class: 'upd-box' }, icon('alert'),
@@ -3010,20 +3236,23 @@ function dsec(title, opts, ...kids) {
 // Search-as-you-type picker to link another library item (by name, id or Booth link).
 function linkPicker(d) {
   const linked = new Set([...(d.avatars || []), ...(d.assets || [])].map((m) => m.id));
+  const listId = 'lp-list-' + (++dlgUid);
   const input = h('input', { type: 'text', class: 'in', placeholder: 'Link an item: search by name, or paste an id or Booth link',
-    'aria-label': 'Link an item', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list' });
-  const list = h('div', { class: 'picker-list', role: 'listbox', hidden: true });
+    'aria-label': 'Link an item', autocomplete: 'off', spellcheck: 'false', role: 'combobox', 'aria-expanded': 'false', 'aria-autocomplete': 'list', 'aria-controls': listId });
+  const list = h('div', { id: listId, class: 'picker-list', role: 'listbox', hidden: true });
   let results = [], active = -1, ctl = null, done = false;
-  const open = (v) => { list.hidden = !v; input.setAttribute('aria-expanded', String(v)); };
+  const open = (v) => { list.hidden = !v; input.setAttribute('aria-expanded', String(v)); if (!v) input.removeAttribute('aria-activedescendant'); };
   function draw() {
     if (!input.value.trim()) { open(false); return; }
     fill(list, results.length ? results.map((m, i) => h('button', {
-      type: 'button', role: 'option', class: 'picker-opt' + (i === active ? ' on' : ''), disabled: linked.has(m.id),
+      id: `${listId}-o-${i}`, type: 'button', role: 'option', class: 'picker-opt' + (i === active ? ' on' : ''), disabled: linked.has(m.id),
       'aria-selected': String(i === active), onpointerdown: (e) => e.preventDefault(), onclick: () => pick(m),
     }, thumbImg(m.thumb_url, 'mini-th'), h('span', { class: 'po-t' }, h('span', { class: 'po-n', text: itemName(m) }),
       h('span', { class: 'po-s', text: [shopName(m), m.is_avatar ? 'Avatar' : 'Asset'].filter(Boolean).join(' · ') })),
       linked.has(m.id) ? h('span', { class: 'tag', text: 'linked' }) : null))
       : h('div', { class: 'picker-empty', text: done ? 'No matching item in your library.' : 'Searching...' }));
+    if (active >= 0 && results[active]) input.setAttribute('aria-activedescendant', `${listId}-o-${active}`);
+    else input.removeAttribute('aria-activedescendant');
     open(true);
   }
   async function pick(m) {
@@ -3058,7 +3287,7 @@ function linkPicker(d) {
       const on = i === active;
       b.classList.toggle('on', on);
       b.setAttribute('aria-selected', String(on));
-      if (on) b.scrollIntoView({ block: 'nearest' });
+      if (on) { b.scrollIntoView({ block: 'nearest' }); input.setAttribute('aria-activedescendant', b.id); }
     });
   }
   input.addEventListener('input', () => {
@@ -3088,6 +3317,7 @@ function renderDetails() {
 
   // Linked items (relations), with the picker to add more.
   const unlinkItem = (m) => ['-', { label: 'Unlink from this item', icon: 'unlink', danger: true, run: async () => {
+    if (!await confirmDialog('Unlink item?', `Remove the link between "${itemName(d)}" and "${itemName(m)}"?`, 'Unlink', true)) return;
     try { const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'remove', target: m.id }); setDetail(r); toast('success', 'Unlinked.'); } catch { /* toasted */ }
   } }];
   const av = d.avatars || [], as = d.assets || [];
@@ -3185,36 +3415,50 @@ function buildPanel() {
   if (DP.ov) return;
   DP.ov = makeOverlay('panel-ov');
   DP.pause = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
-    try { await post(DP.data?.paused ? '/api/downloads/resume' : '/api/downloads/pause'); loadDownloads(); } catch { /* toasted */ }
+    DP.pause.disabled = true;
+    try { await post(DP.data?.paused ? '/api/downloads/resume' : '/api/downloads/pause'); await loadDownloads(); } catch { /* toasted */ }
+    finally { renderDlSummary(); }
   } });
   DP.summary = h('div', { class: 'muted small tnum' });
   DP.body = h('div', { class: 'panel-body' });
-  DP.retry = h('button', { type: 'button', class: 'btn sm', onclick: async () => { try { await post('/api/downloads/retry-failed'); loadDownloads(); } catch { /* toasted */ } } }, icon('retry'), h('span', { text: 'Retry failed' }));
+  DP.retry = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
+    DP.retry.disabled = true;
+    try { await post('/api/downloads/retry-failed'); await loadDownloads(); } catch { /* toasted */ }
+    finally { renderDlSummary(); }
+  } }, icon('retry'), h('span', { text: 'Retry failed' }));
   DP.cancelAll = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
-      if (await confirmDialog('Cancel all downloads?', 'Every active and queued download will be stopped.', 'Cancel all', true)) { try { await post('/api/downloads/cancel-all'); loadDownloads(); } catch { /* toasted */ } }
+      if (await confirmDialog('Cancel all downloads?', 'Every active and queued download will be stopped.', 'Cancel all', true)) {
+        DP.cancelAll.disabled = true;
+        try { await post('/api/downloads/cancel-all'); await loadDownloads(); } catch { /* toasted */ }
+        finally { renderDlSummary(); }
+      }
     } }, icon('x'), h('span', { text: 'Cancel all' }));
   const tb = h('div', { class: 'toolbar' },
     DP.pause, DP.retry, DP.cancelAll,
     DP.all = h('button', { type: 'button', class: 'btn sm primary', onclick: async () => {
       if (await confirmDialog('Download everything missing?', 'This queues every file in your library that is not downloaded yet. That can be a lot of data.', 'Download everything')) {
-        try { const r = await post('/api/downloads/all'); toast('success', `Queued ${plural(r?.queued ?? 0, 'file', 'files')}.`); loadDownloads(); } catch { /* toasted */ }
+        DP.all.disabled = true;
+        try { const r = await post('/api/downloads/all'); toast('success', `Queued ${plural(r?.queued ?? 0, 'file', 'files')}.`); await loadDownloads(); } catch { /* toasted */ }
+        finally { renderDlSummary(); }
       }
     } }, icon('download'), h('span', { text: 'Download everything missing' })));
-  DP.panel = h('aside', { class: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Downloads' },
+  DP.panel = h('aside', { class: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Downloads', tabindex: '-1' },
     h('div', { class: 'panel-head' }, h('div', {}, h('h2', { text: 'Downloads' }), DP.summary),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: closeDownloads }, icon('x'))),
     tb, DP.body);
   DP.ov.append(DP.panel);
   backdropClose(DP.ov, closeDownloads);
-  DP.layer = { lock: false, close: closeDownloads };
+  DP.layer = { lock: true, root: DP.panel, close: closeDownloads };
 }
 function toggleDownloads() { DP.open ? closeDownloads() : openDownloads(); }
 function openDownloads() {
   buildPanel();
   if (DP.open) return;
+  closePop();
   DP.open = true;
   pushLayer(DP.layer); showOv(DP.ov);
   el.dlBtn.classList.add('on');
+  setTimeout(() => { if (DP.open) DP.panel.focus({ preventScroll: true }); }, 30);
   loadDownloads();
 }
 function closeDownloads() {
@@ -3237,13 +3481,18 @@ function dlRow(r, kind) {
   DP.rows.set(r.id, entry);
   fillDlSub(entry, r.speed_bps);
   const act = [];
-  if (kind === 'active' || kind === 'queued') act.push(h('button', { class: 'btn sm', type: 'button', onclick: () => dlAct(r, 'cancel') }, icon('x'), h('span', { text: 'Cancel' })));
-  if (kind === 'failed') act.push(h('button', { class: 'btn sm primary', type: 'button', onclick: () => dlAct(r, 'download') }, icon('retry'), h('span', { text: 'Retry' })));
+  if (kind === 'active' || kind === 'queued') act.push(h('button', { class: 'btn sm', type: 'button', onclick: (e) => dlAct(r, 'cancel', e.currentTarget) }, icon('x'), h('span', { text: 'Cancel' })));
+  if (kind === 'failed') {
+    act.push(
+      h('button', { class: 'btn sm', type: 'button', onclick: (e) => dlAct(r, 'download', e.currentTarget) }, icon('retry'), h('span', { text: 'Retry' })),
+      h('button', { class: 'icon-btn sm', type: 'button', title: 'Ignore file', 'aria-label': 'Ignore failed download', onclick: (e) => dlAct(r, 'ignore', e.currentTarget) }, icon('eyeOff')));
+  }
   const menu = (e) => showMenu(e, [
     { label: 'Open item', icon: 'open', run: () => openItem(r.item_id) },
     '-',
     (kind === 'active' || kind === 'queued') && { label: 'Cancel download', icon: 'x', run: () => dlAct(r, 'cancel') },
     kind === 'failed' && { label: 'Retry', icon: 'retry', run: () => dlAct(r, 'download') },
+    kind === 'failed' && { label: 'Ignore', icon: 'eyeOff', run: () => dlAct(r, 'ignore') },
     kind === 'recent' && { label: 'Show in folder', icon: 'folder', run: () => dlAct(r, 'reveal') },
     '-',
     (r.filename || r.label) && { label: 'Copy file name', icon: 'copy', run: () => copyText(r.filename || r.label, 'File name copied.') },
@@ -3268,8 +3517,16 @@ function fillDlSub(entry, speed) {
   else if (kind === 'failed') parts.push('Failed');
   fill(sub, parts.join(' · '));
 }
-async function dlAct(r, action) {
-  try { await post(`/api/downloadables/${ipath(r.id)}/${action}`); loadDownloads(); } catch { /* toasted */ }
+async function dlAct(r, action, btn = null) {
+  if (btn) btn.disabled = true;
+  try {
+    await post(`/api/downloadables/${ipath(r.id)}/${action}`);
+    if (action === 'ignore') {
+      toast('info', `Ignored "${r.label || r.filename || 'file'}".`, { label: 'Undo', run: () => dlAct(r, 'unignore') });
+    }
+    loadDownloads();
+  } catch { /* toasted */ }
+  finally { if (btn && btn.isConnected) btn.disabled = false; }
 }
 function renderDownloads() {
   const d = DP.data;
@@ -3280,11 +3537,12 @@ function renderDownloads() {
   const sec = (title, kind, list, emptyText) => h('section', { class: 'dl-sec' },
     h('div', { class: 'lbl sec' }, title, h('span', { class: 'count-pill', text: String(list.length) })),
     list.length ? h('div', { class: 'dl-list' }, list.map((r) => dlRow(r, kind))) : (emptyText ? h('p', { class: 'muted small', text: emptyText }) : null));
-  fill(DP.body, 
+  const failed = d.failed || [];
+  fill(DP.body,
     d.paused ? h('div', { class: 'warn-box soft' }, icon('pause'), h('span', { text: 'Downloads are paused.' })) : null,
     sec('Active', 'active', d.active || [], 'Nothing is downloading.'),
-    sec('Queued', 'queued', d.queued || []),
-    sec('Failed', 'failed', d.failed || []),
+    sec('Queued', 'queued', d.queued || [], 'Nothing is queued.'),
+    failed.length ? sec('Failed', 'failed', failed) : null,
     sec('Recently completed', 'recent', d.recent || [], 'No completed downloads yet.'));
   DP.body.scrollTop = scrollTop;
   renderDlSummary();
@@ -3295,6 +3553,8 @@ function renderDlSummary() {
   const d = DP.data;
   const nFailed = s ? s.failed : (d?.failed || []).length;
   const nBusy = s ? s.active + s.queued : (d?.active || []).length + (d?.queued || []).length;
+  const paused = !!(s ? s.paused : d?.paused);
+  DP.pause.disabled = !nBusy && !paused;
   DP.retry.disabled = !nFailed;
   DP.cancelAll.disabled = !nBusy;
   const connected = S.status?.logged_in === true;
@@ -3325,12 +3585,12 @@ function buildSettings() {
   ST.saved = h('span', { class: 'saved-note', 'aria-live': 'polite' });
   ST.nav = h('nav', { class: 'set-nav', 'aria-label': 'Settings sections' }, SECTIONS.map(([k, l]) => h('button', { type: 'button', class: 'set-tab', dataset: { k }, onclick: () => showSection(k), text: l })));
   ST.pane = h('div', { class: 'set-pane' });
-  ST.dialog = h('div', { class: 'dialog settings-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Settings' },
+  ST.dialog = h('div', { class: 'dialog settings-dlg', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Settings', tabindex: '-1' },
     h('div', { class: 'set-head' }, h('h2', { text: 'Settings' }), ST.saved, h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: closeSettings }, icon('x'))),
     h('div', { class: 'set-body' }, ST.nav, ST.pane));
   ST.ov.append(ST.dialog);
   backdropClose(ST.ov, closeSettings);
-  ST.layer = { lock: true, close: closeSettings };
+  ST.layer = { lock: true, root: ST.dialog, close: closeSettings };
 }
 async function openSettings(section = 'account') {
   buildSettings();
@@ -3341,15 +3601,20 @@ async function openSettings(section = 'account') {
   const wasOpen = !!ST.open;
   ST.open = true;
   if (!wasOpen) pushLayer(ST.layer);
+  const focusSet = () => {
+    if (!wasOpen && ST.open && !ST.dialog.contains(document.activeElement)) {
+      (ST.nav.querySelector('.set-tab.on') || ST.dialog).focus({ preventScroll: true });
+    }
+  };
   if (hadSettings) {
     showSection(section);
-    if (!wasOpen) showOv(ST.ov);
+    if (!wasOpen) { showOv(ST.ov); setTimeout(focusSet, 30); }
   }
   try { S.settings = await api('/api/settings'); } catch { /* toasted */ }
   if (!ST.open) return;
   if (!hadSettings) {
     showSection(section);
-    if (!wasOpen) showOv(ST.ov);
+    if (!wasOpen) { showOv(ST.ov); setTimeout(focusSet, 30); }
   } else if (ST.cur === section && JSON.stringify(S.settings) !== prevJson && !ST.pane.contains(document.activeElement)) {
     showSection(section);
   }
@@ -3359,11 +3624,17 @@ function closeSettings() {
   if (!ST.open) return;
   ST.open = false; removeLayer(ST.layer); hideOv(ST.ov);
 }
-function showSection(k) {
+function showSection(k, { keepScroll = false } = {}) {
   ST.cur = k;
-  for (const b of ST.nav.children) { const on = b.dataset.k === k; b.classList.toggle('on', on); b.setAttribute('aria-current', on ? 'page' : 'false'); }
+  const prevScroll = keepScroll ? ST.pane.scrollTop : 0;
+  for (const b of ST.nav.children) {
+    const on = b.dataset.k === k;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-current', on ? 'page' : 'false');
+    if (on) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
   fill(ST.pane, SECTION_FN[k]());
-  ST.pane.scrollTop = 0;
+  ST.pane.scrollTop = prevScroll;
 }
 let savedTimer = 0;
 function flashSaved() {
@@ -3400,7 +3671,8 @@ function secAccount() {
   else if (hasCookie) { cls = 'neutral'; label = 'Cookie saved, not verified yet'; }
   const input = h('input', { type: 'password', class: 'in', placeholder: 'Paste the _plaza_session_nktz7u value', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Session cookie' });
   const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
-  const save = h('button', { type: 'button', class: 'btn primary', text: 'Validate & save' });
+  const save = h('button', { type: 'button', class: 'btn primary', text: 'Validate & save', disabled: true });
+  input.addEventListener('input', () => { save.disabled = !input.value.trim(); });
   const submit = async () => {
     const v = input.value.trim();
     if (!v) { msg.className = 'form-msg err'; msg.textContent = 'Paste your session cookie first.'; return; }
@@ -3416,7 +3688,7 @@ function secAccount() {
       }
       msg.className = 'form-msg err'; msg.textContent = r?.error || 'Booth did not accept this cookie. Make sure you are logged in and copied the full value.';
     } catch (e) { msg.className = 'form-msg err'; msg.textContent = e.message || 'Request failed.'; }
-    finally { save.disabled = false; }
+    finally { save.disabled = !input.value.trim(); }
   };
   save.addEventListener('click', submit);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
@@ -3424,9 +3696,11 @@ function secAccount() {
     secTitle('Account', 'BoothManager reads your library using your own Booth login session.'),
     h('div', { class: 'status-line' }, h('span', { class: 'dotp ' + cls }), h('b', { text: label }),
       hasCookie && s.cookie_hint ? h('span', { class: 'muted small mono', text: 'cookie ' + s.cookie_hint }) : null,
-      hasCookie ? h('button', { type: 'button', class: 'btn sm ghost danger-t', onclick: async () => {
+      hasCookie ? h('button', { type: 'button', class: 'btn sm ghost danger-t', onclick: async (e) => {
+        const b = e.currentTarget;
         if (!await confirmDialog('Log out?', 'The stored session cookie will be removed from this PC. Your downloaded files stay.', 'Log out', true)) return;
-        try { await post('/api/logout'); S.settings = await api('/api/settings', { quiet: true }); loadStatus(); showSection('account'); } catch { /* toasted */ }
+        b.disabled = true;
+        try { await post('/api/logout'); S.settings = await api('/api/settings', { quiet: true }); loadStatus(); showSection('account'); } catch { if (b.isConnected) b.disabled = false; }
       }, text: 'Log out' }) : null),
     h('div', { class: 'lbl sec', text: 'Session cookie' }),
     h('div', { class: 'row' }, input, save), msg,
@@ -3624,7 +3898,7 @@ function secTranslation() {
     TR.el);
   const prov = h('select', { class: 'sel', 'aria-label': 'Translation provider', onchange: async () => {
     await saveTranslate({ provider: prov.value });
-    if (ST.open) showSection('translation');
+    if (ST.open) { showSection('translation', { keepScroll: true }); ST.pane.querySelector('select[aria-label="Translation provider"]')?.focus({ preventScroll: true }); }
   } },
     h('option', { value: 'google', text: 'Google (free, no key)' }),
     h('option', { value: 'langbly', text: 'Langbly' }),
@@ -3637,13 +3911,19 @@ function secTranslation() {
   if (k) {
     const isSet = !!t[k.set];
     const key = h('input', { type: 'password', class: 'in', placeholder: isSet ? 'A key is saved (hidden)' : `${k.name} API key`, autocomplete: 'off', 'aria-label': `${k.name} API key` });
-    const keyBtn = h('button', { type: 'button', class: 'btn', text: 'Save key', onclick: async () => {
+    const keyBtn = h('button', { type: 'button', class: 'btn', text: 'Save key', disabled: true, onclick: async () => {
       if (!key.value.trim()) return;
-      if (await saveSetting({ [k.field]: key.value.trim() }) && ST.open) showSection('translation');
+      keyBtn.disabled = true;
+      if (await saveSetting({ [k.field]: key.value.trim() }) && ST.open) showSection('translation', { keepScroll: true });
+      else if (keyBtn.isConnected) keyBtn.disabled = !key.value.trim();
     } });
-    key.addEventListener('keydown', (e) => { if (e.key === 'Enter') keyBtn.click(); });
+    key.addEventListener('input', () => { keyBtn.disabled = !key.value.trim(); });
+    key.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !keyBtn.disabled) keyBtn.click(); });
     const keyClear = isSet ? h('button', { type: 'button', class: 'btn ghost danger-t', text: 'Remove key', onclick: async () => {
-      if (await saveSetting({ [k.field]: '' }) && ST.open) showSection('translation');
+      if (!await confirmDialog(`Remove ${k.name} API key?`, `Your stored ${k.name} key will be deleted. Because it is write-only, you will need to paste it again if you want to keep using ${k.name}.`, 'Remove key', true)) return;
+      keyClear.disabled = true;
+      if (await saveSetting({ [k.field]: '' }) && ST.open) showSection('translation', { keepScroll: true });
+      else if (keyClear.isConnected) keyClear.disabled = false;
     } }) : null;
     keyBox = [
       h('div', { class: 'lbl sec', text: `${k.name} key` }),
@@ -3868,14 +4148,17 @@ function secAbout() {
     h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
     oflBox,
     h('div', { class: 'lbl sec', text: 'Keyboard' }),
-    kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Enter', 'Open the selected card'),
+    kb('/', 'Focus the search box'), kb('Arrow keys', 'Move between cards'), kb('Home / End', 'Jump to the first / last card'),
+    kb('Enter / Space', 'Open the selected card'), kb('F2', 'Rename the item title while focused'),
     kb('Ctrl+click', 'Select several cards (Shift+click for a range)'), kb('Ctrl+A', 'Select every card'),
-    kb('Esc', 'Close the topmost window'), kb('Left / Right', 'Previous / next image in an item'),
-    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async () => {
+    kb('Esc', 'Close menus/windows, clear search, or clear selection'), kb('Left / Right', 'Previous / next image in an item or viewer'),
+    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async (e) => {
+      const b = e.currentTarget;
       const st = S.status || {};
       const busy = st.sync?.running || st.downloads?.active || st.downloads?.queued;
       if (!await confirmDialog('Quit BoothManager?', busy ? 'Downloads or a sync are still running. Unfinished downloads continue where they stopped next time.' : 'The app closes. Your library stays as it is.', 'Quit', true)) return;
-      try { await post('/api/quit'); } catch { return; }
+      b.disabled = true;
+      try { await post('/api/quit'); } catch { if (b.isConnected) b.disabled = false; return; }
       document.body.replaceChildren(h('p', { class: 'muted', style: 'padding:40px;text-align:center', text: 'BoothManager has quit. You can close this tab.' }));
     } }, h('span', { text: 'Quit BoothManager' }))));
 }
@@ -3884,19 +4167,23 @@ function secLabels() {
   LS.el = h('div', { class: 'lset' });
   renderLabelSettings();
   const input = h('input', { type: 'text', class: 'in', placeholder: 'New label, e.g. Outfits or To try', maxlength: 40, spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New label name' });
+  let adding = false;
+  const addBtn = h('button', { type: 'button', class: 'btn primary sm', onclick: add }, icon('plus'), h('span', { text: 'Add label' }));
   async function add() {
     const name = input.value.trim();
-    if (!name) { input.focus(); return; }
+    if (!name || adding) { input.focus(); return; }
+    adding = true; addBtn.disabled = true;
     try {
       const r = await post('/api/labels', { name });
       input.value = '';
       if (r?.label) setLabels([...L.list.filter((x) => x.id !== r.label.id), r.label]);
     } catch { /* toasted */ }
+    finally { adding = false; addBtn.disabled = false; }
     input.focus();
   }
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
   return h('div', {}, secTitle('Labels', 'Your own groups for organizing the library. An item can have any number of labels. They stay on this PC and are never sent to Booth.'),
-    h('div', { class: 'row lset-new' }, input, h('button', { type: 'button', class: 'btn primary sm', onclick: add }, icon('plus'), h('span', { text: 'Add label' }))),
+    h('div', { class: 'row lset-new' }, input, addBtn),
     LS.el,
     h('div', { class: 'lbl sec', text: 'Using labels' }),
     h('ul', { class: 'muted small lset-tips' },
@@ -3925,10 +4212,13 @@ function labelSettingsRow(l, i) {
     catch { name.value = l.name; renderLabelSettings(); }
   });
   const sw = tint(h('button', { type: 'button', class: 'lset-sw', title: 'Change color', 'aria-label': `Color of ${l.name}`, onclick: (e) => openColorPicker(e.currentTarget, l) }), l);
+  let rowBusy = false;
   const move = async (d) => {
+    if (rowBusy) return;
     const ids = L.list.map((x) => x.id);
     const j = i + d;
     if (j < 0 || j >= ids.length) return;
+    rowBusy = true;
     [ids[i], ids[j]] = [ids[j], ids[i]];
     try {
       const r = await post('/api/labels/reorder', { ids });
@@ -3937,10 +4227,14 @@ function labelSettingsRow(l, i) {
       const targetBtn = row?.querySelector(d < 0 ? '.up' : '.dn');
       (targetBtn && !targetBtn.disabled ? targetBtn : row?.querySelector(d < 0 ? '.dn' : '.up'))?.focus({ preventScroll: true });
     } catch { /* toasted */ }
+    finally { rowBusy = false; }
   };
   const del = async () => {
+    if (rowBusy) return;
     if (l.count && !await confirmDialog(`Delete the label "${l.name}"?`, `It is taken off ${plural(l.count, 'item', 'items')}. The items themselves stay as they are.`, 'Delete label', true)) return;
+    rowBusy = true;
     try { const r = await post(`/api/labels/${l.id}/delete`); setLabels(r?.labels); } catch { /* toasted */ }
+    finally { rowBusy = false; }
   };
   return h('div', { class: 'lset-row', dataset: { lid: String(l.id) } }, sw, name,
     h('button', { type: 'button', class: 'lset-cnt tnum', text: plural(l.count, 'item', 'items'), title: 'Show these items', disabled: !l.count, onclick: () => showLabel(l) }),
@@ -4043,15 +4337,34 @@ function connectEvents() {
 document.addEventListener('keydown', (e) => {
   const t = e.target;
   const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+  if (e.key === 'Tab' && layers.length) {
+    const root = layers[layers.length - 1].root;
+    if (root) {
+      const list = getFocusables(root);
+      if (list.length) {
+        const first = list[0], last = list[list.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !root.contains(document.activeElement)) { e.preventDefault(); last.focus(); }
+        } else if (document.activeElement === last || !root.contains(document.activeElement)) {
+          e.preventDefault(); first.focus();
+        }
+      } else {
+        e.preventDefault();
+        root.focus();
+      }
+    }
+    return;
+  }
   if (e.key === 'Escape') {
     // A menu opened with the mouse has no focus; Escape closes just the menu, not the modal below it.
-    if (ctxMenu) { closeMenu(); e.preventDefault(); return; }
-    if (FP.el) { closeFloat(); e.preventDefault(); return; }
-    if (openPop) { closePop(); e.preventDefault(); return; }
+    if (ctxMenu) { closeMenu(true); e.preventDefault(); return; }
+    if (FP.el) { closeFloat(true); e.preventDefault(); return; }
+    if (openPop) { closePop(true); e.preventDefault(); return; }
     const top = layers[layers.length - 1];
     if (top) { e.preventDefault(); top.close(); } else if (typing) t.blur(); else if (SEL.size) { e.preventDefault(); clearPicked(); }
     return;
   }
+  if (ctxMenu || FP.el || openPop) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'a' && !typing && !layers.length && S.items.length) {
     e.preventDefault(); pickAll(); return;
   }
