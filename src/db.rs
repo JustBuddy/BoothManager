@@ -99,6 +99,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     // Columns added after the first release.
     add_column(&conn, "items", "display_name", "TEXT")?;
     add_column(&conn, "items", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+    // 1 while the scan keeps a local/custom item hidden because its folder is missing (undone when it is back).
+    add_column(&conn, "items", "missing_hid", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_page", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_card", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(conn)

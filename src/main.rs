@@ -258,7 +258,11 @@ async fn start(args: Args) -> Result<Started> {
         tokio::spawn(async move {
             let a = app2.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = scan::scan(&a, None);
+                if let Err(e) = scan::scan(&a, None) {
+                    // Shown in the sync banner; a toast would be gone before the window connects.
+                    eprintln!("scan: {e:#}");
+                    a.sync.lock().unwrap().last_error = Some(format!("{e:#}"));
+                }
                 let lang = a.lang();
                 let _ = relations::recompute(&a.db(), &lang);
             })

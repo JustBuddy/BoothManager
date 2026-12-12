@@ -481,7 +481,8 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
             db.execute("UPDATE items SET favorite=? WHERE id=?", params![f, id])?;
         }
         if let Some(h) = b.get("hidden").and_then(Value::as_bool) {
-            db.execute("UPDATE items SET hidden=? WHERE id=?", params![h, id])?;
+            // The user decides now, so the scan won't undo it when a missing folder comes back.
+            db.execute("UPDATE items SET hidden=?, missing_hid=0 WHERE id=?", params![h, id])?;
             visibility_changed = true;
         }
         if let Some(n) = b.get("note").and_then(Value::as_str) {
@@ -642,8 +643,8 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
     let source: Option<String> = app.db().query_row("SELECT source FROM items WHERE id=?", [&id], |r| r.get(0)).optional()?;
     match source.as_deref() {
         None => return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into())),
-        Some("manual" | "custom") => {}
-        Some(_) => return Err(bad("Only custom items and items you added by link can be deleted. Purchases come back with the next sync.")),
+        Some("manual" | "custom" | "local") => {}
+        Some(_) => return Err(bad("Only custom, imported and added-by-link items can be removed. Purchases come back with the next sync.")),
     }
     let active: bool = {
         let db = app.db();

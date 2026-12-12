@@ -297,6 +297,80 @@ main { max-width: 1800px; margin: 0 auto; padding: 18px 30px 70px; }
 }
 .cell:hover .glow, .cell.sel .glow, .cell:focus-visible .glow { opacity: 0.5; }
 body.adult-blur .cell.adult .glow { display: none; }
+/* avatar banner: index 0 of a search that named an avatar */
+.cell.hero { grid-column: 1 / -1; width: auto; --hacc: var(--hero-acc, var(--primary)); }
+.cell.hero .glow { left: -10px; top: -10px; width: calc(100% + 20px); height: calc(100% + 20px); filter: blur(40px) saturate(2); }
+.hero-card {
+  position: relative; flex-direction: row; gap: 24px; padding: 18px; border-radius: 18px; background: #101013;
+  border-color: color-mix(in srgb, var(--hacc) 40%, var(--tile-b));
+  box-shadow: 0 24px 60px -30px color-mix(in srgb, var(--hacc) 55%, transparent);
+  animation: hero-in 0.45s var(--ease) both;
+}
+.hero-card::after {
+  content: ""; position: absolute; inset: 0; z-index: 2; pointer-events: none; border-radius: inherit;
+  background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.07) 48%, transparent 60%) no-repeat;
+  background-size: 250% 100%; background-position: 130% 0; animation: hero-sheen 1.4s 0.25s var(--ease) both;
+}
+@keyframes hero-in { from { opacity: 0; transform: translateY(10px) scale(0.99); } }
+@keyframes hero-sheen { to { background-position: -30% 0; } }
+.hero-bg { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; border-radius: inherit; }
+.hero-bg img { width: 100%; height: 100%; object-fit: cover; filter: blur(50px) saturate(1.7); opacity: 0.4; transform: scale(1.4); }
+.hero-bg::after {
+  content: ""; position: absolute; inset: 0;
+  background: radial-gradient(120% 140% at 0% 0%, transparent 0%, rgba(11, 11, 13, 0.55) 45%, rgba(11, 11, 13, 0.92) 80%),
+    linear-gradient(0deg, rgba(11, 11, 13, 0.5), transparent 60%);
+}
+body.adult-blur .cell.hero.adult:not(:hover):not(.sel):not(:focus-visible) .hero-bg img { opacity: 0.18; }
+.hero-art { position: relative; z-index: 1; flex: none; width: clamp(170px, 21vw, 250px); align-self: flex-start; }
+.hero-art .thumb { border-radius: 14px; box-shadow: 0 18px 44px -14px color-mix(in srgb, var(--accent, #000) 70%, #000); }
+.hero-body { position: relative; z-index: 1; flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; padding-top: 2px; }
+.hero-eyebrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hero-tag {
+  padding: 3px 9px; border-radius: 999px; font-size: 0.64rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase;
+  color: #111; background: var(--hacc);
+}
+.hero-hint { font-size: 0.74rem; color: #a0a0aa; }
+.hero-name { margin: 0; font-size: clamp(1.35rem, 2.3vw, 2rem); font-weight: 800; line-height: 1.12; color: #fff; overflow-wrap: anywhere; letter-spacing: -0.01em; }
+.hero-sub { font-size: 0.8rem; color: #9c9ca6; line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.hero-shop { display: flex; align-items: center; gap: 6px; font-size: 0.86rem; color: #cfcfd6; min-width: 0; }
+.hero-shop span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hero-shop .ic { width: 15px; height: 15px; color: #8e8e98; }
+.hero-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.hero-chip {
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; color: #dcdce2;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08); white-space: nowrap;
+}
+.hero-chip .ic { width: 13px; height: 13px; }
+.hero-chip.ok .ic { color: var(--ok); }
+.hero-chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+.hero-chip.acc { border-color: color-mix(in srgb, var(--hacc) 45%, transparent); background: color-mix(in srgb, var(--hacc) 14%, transparent); color: #fff; }
+.hero-strip { display: flex; gap: 6px; min-width: 0; overflow: hidden; margin-top: 2px; }
+.hero-tile {
+  flex: none; width: 48px; height: 48px; padding: 0; border-radius: 9px; overflow: hidden; cursor: pointer; background: #0a0a0c;
+  border: 1px solid rgba(255, 255, 255, 0.1); transition: transform 0.15s var(--ease), border-color 0.15s; animation: hero-tile-in 0.3s var(--ease) both;
+}
+.hero-tile:hover, .hero-tile:focus-visible, .hero-tile.ctx-on { transform: translateY(-2px); border-color: var(--hacc); outline: none; }
+.hero-tile-th { width: 100%; height: 100%; object-fit: cover; display: block; }
+.hero-tile-th.ph { display: grid; place-items: center; color: #555; }
+.hero-tile-th.ph .ic { width: 18px; height: 18px; }
+.hero-tile.adult .hero-tile-th { transition: filter 0.3s; }
+body.adult-blur .hero-tile.adult .hero-tile-th { filter: blur(6px); }
+body.adult-blur .hero-tile.adult:hover .hero-tile-th, body.adult-blur .hero-tile.adult:focus-visible .hero-tile-th { filter: none; }
+.hero-more { display: grid; place-items: center; font-size: 0.76rem; font-weight: 700; color: #ddd; background: rgba(255, 255, 255, 0.06); }
+.hero-empty {
+  display: flex; align-items: center; gap: 8px; align-self: flex-start; max-width: 100%; padding: 9px 12px; border-radius: 10px;
+  border: 1px dashed rgba(255, 255, 255, 0.14); color: #9a9aa4; font-size: 0.78rem;
+}
+.hero-empty .ic { width: 14px; height: 14px; flex: none; }
+@keyframes hero-tile-in { from { opacity: 0; transform: translateY(4px); } }
+.hero-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 6px; }
+.cell.hero:hover .card, .cell.hero.sel .card, .cell.hero:focus-visible .card { transform: translateY(-2px); }
+@media (max-width: 640px) {
+  .hero-card { flex-direction: column; gap: 14px; padding: 14px; }
+  .hero-art { width: min(100%, 260px); }
+}
+@media (prefers-reduced-motion: reduce) { .hero-card, .hero-card::after, .hero-tile { animation: none; } }
+body.reduce-motion .hero-card::after { display: none; }
 .thumb { position: relative; aspect-ratio: 1; background: #0a0a0c; overflow: hidden; flex: none; }
 .th { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.4s ease; }
 .th.loaded { opacity: 1; }

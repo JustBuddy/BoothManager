@@ -33,6 +33,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
             ids
         };
         let set: HashSet<String> = dirs.iter().cloned().collect();
+        guard_assets(app, &set)?;
         dirs.extend(db_ids.into_iter().filter(|i| !set.contains(i)));
     }
     let total = dirs.len();
@@ -45,6 +46,36 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
         }
     }
     Ok(total)
+}
+
+/// A full scan reads a missing item folder as "deleted by hand": downloads go back to "not downloaded"
+/// and local/custom items are hidden. When the Assets folder itself is gone or empty (unplugged drive,
+/// wrong `--root`, moved folder) that would hit the whole library at once, so the scan stops instead.
+fn guard_assets(app: &AppRef, on_disk: &HashSet<String>) -> Result<()> {
+    let expected: Vec<String> = {
+        let db = app.db();
+        let mut st = db.prepare(
+            "SELECT id FROM items i WHERE i.source IN ('local', 'custom')
+               OR EXISTS(SELECT 1 FROM downloadables d WHERE d.item_id = i.id AND d.state = 'done')",
+        )?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        v
+    };
+    let missing = expected.iter().filter(|id| !on_disk.contains(*id)).count();
+    if assets_look_gone(expected.len(), missing) {
+        anyhow::bail!(
+            "The Assets folder ({}) looks empty or unreachable: {missing} of {} item folders are missing. \
+             Nothing was changed. Check that the drive is connected and that BoothManager uses the right folder.",
+            app.paths.assets.display(),
+            expected.len()
+        );
+    }
+    Ok(())
+}
+
+/// Nearly every folder that should exist is gone: the Assets folder is missing, not a few items.
+fn assets_look_gone(expected: usize, missing: usize) -> bool {
+    expected >= 5 && missing * 10 >= expected * 9
 }
 
 fn list_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64, i64)>) {
@@ -116,22 +147,19 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
             match row {
                 None => return Ok(()),
                 Some((src, _)) if src == "local" || src == "custom" => {
-                    let tx = db.unchecked_transaction()?;
-                    tx.execute("DELETE FROM items WHERE id=?", [id])?;
-                    tx.execute("DELETE FROM local_files WHERE item_id=?", [id])?;
-                    tx.execute("DELETE FROM downloadables WHERE item_id=?", [id])?;
-                    tx.execute("DELETE FROM relations WHERE src=?1 OR dst=?1", [id])?;
-                    tx.execute("DELETE FROM relation_blocks WHERE src=?1 OR dst=?1", [id])?;
-                    tx.execute("DELETE FROM items_fts WHERE id=?", [id])?;
-                    tx.commit()?;
-                    drop(db);
-                    crate::thumbs::remove(app, id);
+                    // Hidden, not deleted: links, labels, names and notes come back with the folder.
+                    // Deleting for good is "Remove from library" / "Delete item".
+                    db.execute("UPDATE items SET hidden=1, missing_hid=1 WHERE id=? AND hidden=0", [id])?;
                     return Ok(());
                 }
                 _ => {}
             }
         }
 
+        if exists {
+            // Its folder is back: undo the scan's own hiding (never one the user chose).
+            db.execute("UPDATE items SET hidden=0, missing_hid=0 WHERE id=? AND missing_hid=1", [id])?;
+        }
         if row.is_none() {
             let source = if descriptor.is_some() || booth_id.is_none() { "custom" } else { "local" };
             db.execute(
@@ -309,4 +337,65 @@ fn apply_descriptor(db: &rusqlite::Connection, id: &str, d: &Value) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with(dir_name: &str, ids: &[&str]) -> (AppRef, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("bm-{dir_name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::config::Paths::new(dir.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        for id in ids {
+            conn.execute("INSERT INTO items(id, source, name, added_at) VALUES(?1, 'local', ?1, 1)", [id]).unwrap();
+        }
+        (crate::state::App::new(paths, conn, crate::config::Config::default()), dir)
+    }
+    fn hidden(app: &AppRef, id: &str) -> (bool, bool) {
+        app.db().query_row("SELECT hidden, missing_hid FROM items WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn guard_threshold() {
+        assert!(!assets_look_gone(4, 4), "too few items to judge");
+        assert!(assets_look_gone(5, 5));
+        assert!(assets_look_gone(100, 90));
+        assert!(!assets_look_gone(100, 89));
+        assert!(!assets_look_gone(253, 3));
+    }
+
+    #[test]
+    fn missing_folder_hides_and_comes_back() {
+        let (app, dir) = app_with("scanhide", &["1001", "1002"]);
+        std::fs::create_dir_all(app.paths.item_dir("1001")).unwrap();
+        scan(&app, None).unwrap();
+        assert_eq!(hidden(&app, "1001"), (false, false));
+        assert_eq!(hidden(&app, "1002"), (true, true), "missing folder hides, never deletes");
+
+        std::fs::create_dir_all(app.paths.item_dir("1002")).unwrap();
+        scan(&app, None).unwrap();
+        assert_eq!(hidden(&app, "1002"), (false, false), "folder back: shown again");
+
+        // An item the user hid stays hidden when its folder goes and comes back.
+        app.db().execute("UPDATE items SET hidden=1 WHERE id='1001'", []).unwrap();
+        std::fs::remove_dir_all(app.paths.item_dir("1001")).unwrap();
+        scan(&app, None).unwrap();
+        std::fs::create_dir_all(app.paths.item_dir("1001")).unwrap();
+        scan(&app, None).unwrap();
+        assert_eq!(hidden(&app, "1001"), (true, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_assets_folder_changes_nothing() {
+        let ids = ["2001", "2002", "2003", "2004", "2005", "2006"];
+        let (app, dir) = app_with("scanguard", &ids);
+        assert!(scan(&app, None).is_err(), "the scan must refuse");
+        for id in ids {
+            assert_eq!(hidden(&app, id), (false, false));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

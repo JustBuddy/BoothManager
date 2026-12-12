@@ -180,6 +180,12 @@ function listItems(p) {
   const sort = p.get('sort') || 'library', dir = p.get('order') === 'asc' ? 1 : -1;
   const key = { library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.name_en || x.name).toLowerCase(), published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0, wishes: (x) => x.wish_count || 0, id: (x) => (/^[0-9]+$/.test(x.id) ? Number(x.id) : Infinity), shop: (x) => (x.shop_name || '').toLowerCase() }[sort] || ((x) => x.library_order);
   rows.sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * dir);
+  // Like the backend: an avatar whose name contains every search word goes first and is flagged.
+  const words = terms.filter((t) => !t.key && !t.neg).map((t) => t.val);
+  if (words.join(' ').length >= 2) {
+    const hit = (x) => x.is_avatar && words.every((w) => [x.name, x.name_en, x.short_name, x.display_name].some((n) => (n || '').toLowerCase().includes(w)));
+    rows = [...rows.filter(hit).map((x) => ({ ...x, pinned: true })), ...rows.filter((x) => !hit(x))];
+  }
   return { total: rows.length, items: rows };
 }
 

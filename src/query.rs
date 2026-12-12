@@ -49,6 +49,9 @@ pub struct Summary {
     pub has_update: bool,
     pub favorite: bool,
     pub hidden: bool,
+    /// Hidden by the scan because its folder is missing from Assets.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub folder_missing: bool,
     pub delisted: bool,
     pub related_count: i64,
     /// The user's labels on the item (ids), in label order.
@@ -61,6 +64,9 @@ pub struct Summary {
     /// Avatars only: the name in its original script (for when English titles are off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_name_ja: Option<String>,
+    /// Set by a search for this avatar's name: listed first and highlighted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     #[serde(skip)]
     pub tags: Vec<String>,
     #[serde(skip)]
@@ -91,7 +97,7 @@ SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
        (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
           FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-       i.hidden
+       i.hidden, i.missing_hid
 FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -171,6 +177,7 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             library_order: r.get(18)?,
             favorite: r.get(19)?,
             hidden: r.get(35)?,
+            folder_missing: r.get(36)?,
             delisted: r.get(20)?,
             size_bytes: r.get(21)?,
             file_count: total + (lf_n - done).max(0),
@@ -184,6 +191,7 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             display_name: r.get::<_, Option<String>>(33)?.filter(|s| !s.trim().is_empty()),
             short_name: None,
             short_name_ja: None,
+            pinned: false,
             tags,
             aliases: serde_json::from_str(&r.get::<_, String>(29)?).unwrap_or_default(),
             price_value: r.get(30)?,
@@ -240,7 +248,7 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
                     i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
                     (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
                        FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-                    i.hidden
+                    i.hidden, i.missing_hid
              FROM items i
              LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
              LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -342,6 +350,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     let get = |k: &str| p.get(k).map(|s| s.as_str()).unwrap_or("");
 
     let terms = tokenize(get("q"));
+    let name_terms: Vec<String> = terms.iter().filter(|t| t.key.is_none() && !t.neg).map(|t| t.value.to_lowercase()).collect();
     let wants_hidden = terms
         .iter()
         .any(|t| !t.neg && t.key.as_deref() == Some("is") && t.value.eq_ignore_ascii_case("hidden"));
@@ -510,6 +519,51 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.library_order.is_some());
         a.extend(b);
         items = a;
+    }
+    // Searching an avatar's name puts that avatar first, whatever the sort: an exact name match, then a name
+    // that starts with the search, then any other avatar whose names contain every search word. Inside a rank
+    // the chosen sort is kept. `pinned` lets the UI highlight them.
+    let q = name_terms.join(" ");
+    if q.chars().count() >= 2 {
+        let rank = |i: &Summary| -> Option<u8> {
+            if !i.is_avatar {
+                return None;
+            }
+            let short: Vec<String> = [&i.display_name, &i.short_name, &i.short_name_ja]
+                .into_iter()
+                .flatten()
+                .chain(i.aliases.iter())
+                .map(|s| s.to_lowercase())
+                .collect();
+            let full = [Some(&i.name), i.name_en.as_ref()].into_iter().flatten().map(|s| s.to_lowercase());
+            let names: Vec<String> = short.iter().cloned().chain(full).collect();
+            if !name_terms.iter().all(|t| names.iter().any(|n| n.contains(t.as_str()))) {
+                return None;
+            }
+            Some(if short.contains(&q) {
+                0
+            } else if short.iter().any(|s| s.starts_with(&q)) {
+                1
+            } else {
+                2
+            })
+        };
+        let ranks: Vec<Option<u8>> = items.iter().map(rank).collect();
+        if ranks.iter().any(Option::is_some) {
+            let mut pinned: Vec<(u8, Summary)> = Vec::new();
+            let mut rest = Vec::with_capacity(items.len());
+            for (mut i, r) in items.into_iter().zip(ranks) {
+                match r {
+                    Some(r) => {
+                        i.pinned = true;
+                        pinned.push((r, i));
+                    }
+                    None => rest.push(i),
+                }
+            }
+            pinned.sort_by_key(|(r, _)| *r);
+            items = pinned.into_iter().map(|(_, i)| i).chain(rest).collect();
+        }
     }
     Ok(items)
 }
@@ -745,6 +799,44 @@ mod tests {
         assert_eq!(t[2], Term { neg: false, key: None, value: "hoodie".into() });
         assert_eq!(t[3], Term { neg: false, key: Some("tag".into()), value: "衣装".into() });
         assert_eq!(t[4], Term { neg: false, key: None, value: "http://x".into() });
+    }
+
+    #[test]
+    fn searched_avatar_comes_first_whatever_the_sort() {
+        let dir = std::env::temp_dir().join(format!("bm-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::config::Paths::new(dir.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        for (id, name, avatar, added) in [
+            ("av1", "Rusk", 1, 1),
+            ("as1", "Rusk Hoodie", 0, 5),
+            ("as2", "Winter coat [For Rusk]", 0, 9),
+            ("av2", "Kikyo", 1, 7),
+        ] {
+            conn.execute(
+                "INSERT INTO items(id, name, shop_name, is_avatar, added_at) VALUES(?1, ?2, 'Shop', ?3, ?4)",
+                rusqlite::params![id, name, avatar, added],
+            )
+            .unwrap();
+        }
+        crate::db::reindex_all(&conn, "en").unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        for (sort, order) in [("added", "desc"), ("added", "asc"), ("name", "desc"), ("id", "asc")] {
+            let mut p = HashMap::new();
+            p.insert("q".into(), "rusk".into());
+            p.insert("sort".into(), sort.into());
+            p.insert("order".into(), order.into());
+            let r = filter_items(&app, &p).unwrap();
+            assert_eq!(r[0].id, "av1", "sort={sort} {order}");
+            assert!(r[0].pinned);
+            assert!(r[1..].iter().all(|i| !i.pinned));
+            assert_eq!(r.len(), 3);
+        }
+        // No free-text search: nothing is pinned.
+        let mut p = HashMap::new();
+        p.insert("q".into(), "is:avatar".into());
+        assert!(filter_items(&app, &p).unwrap().iter().all(|i| !i.pinned));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

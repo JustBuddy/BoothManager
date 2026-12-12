@@ -171,6 +171,21 @@ const NOISE_PATTERNS = [
 ];
 const NOISE_RE = new RegExp(NOISE_PATTERNS.join('|'), 'giu');
 const cleanCache = new Map();
+// Machine translation sometimes drops a name the shop put in 「」 or 『』 ("「Folklore」Swimsuit" -> "Swimsuit").
+// Latin-script names that went missing are put back in front.
+const NAME_BRACKET_RE = /[「『]([^」』]{2,40})[」』]/gu;
+const LATIN_NAME_RE = /^[\p{Script=Latin}\d][\p{Script=Latin}\d\s'’.&+!:-]*$/u;
+function keepNames(orig, en) {
+  if (!orig || !en) return en;
+  const low = en.toLowerCase();
+  const lost = [];
+  for (const m of orig.matchAll(NAME_BRACKET_RE)) {
+    const n = m[1].trim();
+    if (LATIN_NAME_RE.test(n) && /\p{Script=Latin}{2}/u.test(n) && !low.includes(n.toLowerCase()) && !lost.includes(n)) lost.push(n);
+  }
+  return lost.length ? `${lost.join(' ')} ${en}` : en;
+}
+const enTitle = (orig, en) => cleanTitle(keepNames(orig, en));
 function cleanTitle(s) {
   if (!s || !prefs?.cleanTitles) return s;
   let c = cleanCache.get(s);
@@ -229,7 +244,7 @@ const S = {
 };
 
 // The full Booth title in the chosen language.
-const fullName = (it) => (prefs.english && it.name_en ? cleanTitle(it.name_en) : it.name) || it.id || '';
+const fullName = (it) => (prefs.english && it.name_en ? enTitle(it.name, it.name_en) : it.name) || it.id || '';
 // The automatic name: avatars by just their name ("Lucifer"), everything else by its title.
 const autoName = (it) => (it.is_avatar && (prefs.english ? it.short_name : it.short_name_ja)) || fullName(it);
 // What items are called in the UI: the name the user gave it (Rename), else the automatic one.
@@ -1992,7 +2007,7 @@ const io = new IntersectionObserver((entries) => {
 }, { rootMargin: '600px 0px' });
 
 function badge(cls, kids, title) { return h('span', { class: 'bdg ' + cls, title }, kids); }
-function makeCell(it, idx) {
+function cardThumb(it) {
   const thumb = h('div', { class: 'thumb' });
   const src = imgSrc(it.thumb_url);
   if (src) {
@@ -2011,8 +2026,14 @@ function makeCell(it, idx) {
   if (it.has_update) tl.append(badge('upd', 'UPDATE', 'A new file is available'));
   if (it.favorite) tr.append(badge('fav', icon('star'), 'Favorite'));
   if (it.delisted) tr.append(badge('del', 'DELISTED', 'No longer available on Booth'));
+  if (it.folder_missing) tr.append(badge('del', 'MISSING', 'Its folder is missing from Assets. Hidden until the folder is back.'));
   if (it.is_adult) tr.append(badge('adult', '18+', 'Adult content'));
   add(thumb, [tl, tr, h('span', { class: 'pick', 'aria-hidden': 'true' }, icon('check')), cardLabels(it)]);
+  return thumb;
+}
+function makeCell(it, idx) {
+  if (idx === 0 && it.pinned) return heroCell(it, idx);
+  const thumb = cardThumb(it);
 
   const files = it.dl_state === 'no_files' || !it.file_count ? 'No files'
     : (it.size_bytes > 0 ? fmtBytes(it.size_bytes) + ' · ' : '') + plural(it.file_count, 'file', 'files');
@@ -2033,6 +2054,128 @@ function makeCell(it, idx) {
   li._item = it;
   const ac = validAccent(it.accent);
   if (ac) li.style.setProperty('--accent', ac);
+  return li;
+}
+/* ---------- avatar banner (search hit) ---------- */
+// A search for an avatar's name puts it first (`pinned`); index 0 then renders as a full-row banner instead of a card.
+// It is still a grid cell, so click, selection, context menu, keyboard and live patching work unchanged.
+const heroCache = new Map(); // id -> { at, data, p }: detail for the linked-items strip
+function heroDetail(id) {
+  const c = heroCache.get(id);
+  if (c && performance.now() - c.at < 60000) return c;
+  const e = { at: performance.now(), data: null, p: null };
+  e.p = api('/api/items/' + ipath(id), { quiet: true }).then((d) => { e.data = d; return d; }, () => { heroCache.delete(id); return null; });
+  heroCache.set(id, e);
+  if (heroCache.size > 20) heroCache.delete(heroCache.keys().next().value);
+  return e;
+}
+function heroStrip(it) {
+  const none = () => h('div', { class: 'hero-empty' }, icon('link'), h('span', { text: 'No linked items yet. Open the avatar to link outfits and accessories.' }));
+  if (!(it.related_count > 0)) return none();
+  const strip = h('div', { class: 'hero-strip', 'aria-label': 'Linked items' });
+  const tile = (m) => {
+    const b = h('button', { type: 'button', class: 'hero-tile' + (m.is_adult ? ' adult' : ''), title: itemName(m), 'aria-label': itemName(m),
+      onclick: () => openItem(m.id) }, thumbImg(m.thumb_url, 'hero-tile-th'));
+    b.addEventListener('contextmenu', (e) => showMenu(e, itemMenu(m), { title: itemName(m), target: b }));
+    return b;
+  };
+  let list = null;
+  const draw = () => {
+    if (!list || !strip.isConnected) return;
+    const w = strip.clientWidth;
+    if (!w) return;
+    const fit = Math.max(1, Math.floor((w + 6) / 54));
+    const show = list.length > fit ? fit - 1 : list.length;
+    const more = list.length - show;
+    const key = show + '|' + list.length;
+    if (strip._key === key) return;
+    strip._key = key;
+    fill(strip, list.slice(0, show).map(tile),
+      more > 0 ? h('button', { type: 'button', class: 'hero-tile hero-more tnum', title: 'Show all linked items', text: '+' + more.toLocaleString(),
+        onclick: () => searchFor('rel:' + it.id) }) : null);
+  };
+  const set = (d) => {
+    if (!d) return;
+    // Newest purchases first (library_order 0 = newest), then the rest by name.
+    const ord = (m) => (m.library_order ?? Infinity);
+    list = [...(d.assets || []), ...(d.avatars || [])]
+      .sort((a, b) => ord(a) - ord(b) || itemName(a).localeCompare(itemName(b), undefined, { sensitivity: 'base', numeric: true }));
+    if (!list.length) { strip.replaceWith(none()); return; }
+    strip._key = null;
+    draw();
+  };
+  const c = heroDetail(it.id);
+  if (c.data) queueMicrotask(() => set(c.data)); else c.p.then(set);
+  new ResizeObserver(draw).observe(strip);
+  return strip;
+}
+// The banner paints text and borders in the cover's accent, so very dark (or washed-out) accents are lifted to stay readable.
+function heroAccent(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2, d = max - min;
+  let hue = 0, sat = 0;
+  if (d) {
+    sat = d / (1 - Math.abs(2 * l - 1));
+    hue = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    hue = (hue * 60 + 360) % 360;
+  }
+  return `hsl(${Math.round(hue)} ${Math.round(Math.min(sat, 0.85) * 100)}% ${Math.round(Math.min(Math.max(l, 0.66), 0.86) * 100)}%)`;
+}
+function heroCell(it, idx) {
+  const name = itemName(it), shop = shopName(it);
+  const other = prefs.english ? it.name : (it.name_en ? enTitle(it.name, it.name_en) : null);
+  const subs = [...new Set([fullName(it), other])].filter((t) => t && t !== name);
+  const chip = (ic, text, cls = '', title = '') => h('span', { class: 'hero-chip' + (cls ? ' ' + cls : ''), title }, ic ? icon(ic) : null, h('span', { text }));
+  const size = it.size_bytes > 0 ? fmtBytes(it.size_bytes) : '';
+  const chips = [];
+  if (it.related_count > 0) chips.push(chip('link', plural(it.related_count, 'linked item', 'linked items'), 'acc'));
+  if (it.dl_state === 'complete') chips.push(chip('check', ['Downloaded', size].filter(Boolean).join(' · '), 'ok'));
+  else if (it.dl_state === 'partial') chips.push(chip('download', 'Partly downloaded', 'warn'));
+  else if (it.dl_state === 'downloading') chips.push(chip('download', 'Downloading...', 'acc'));
+  else if (it.file_count > 0) chips.push(chip('download', [plural(it.file_count, 'file', 'files'), size].filter(Boolean).join(' · ')));
+  else chips.push(chip(null, 'No files'));
+  if (it.has_update) chips.push(chip('alert', 'Update available', 'warn'));
+  if (it.price) chips.push(chip(null, /^0(\D|$)/.test(it.price.trim()) ? 'Free' : it.price));
+  if (it.wish_count > 0) chips.push(chip('heart', it.wish_count.toLocaleString(), '', plural(it.wish_count, 'wish', 'wishes')));
+  const pub = fmtDate(it.published_at);
+  if (pub) chips.push(chip(null, pub, '', 'Published'));
+
+  const canDl = it.file_count > 0 && (it.dl_state === 'none' || it.dl_state === 'partial');
+  const act = (cls, ic, text, run, extra = {}) => h('button', { type: 'button', class: 'btn sm hero-act ' + cls, onclick: run, ...extra }, icon(ic), h('span', { text }));
+  const acts = [
+    act('primary', 'open', 'Open', () => openItem(it.id)),
+    it.related_count > 0 && act('', 'link', 'Show linked items', () => searchFor('rel:' + it.id)),
+    canDl ? act('', 'download', it.dl_state === 'partial' ? 'Download missing' : 'Download', () => itemDownload(it.id),
+      S.status?.logged_in === true ? {} : { disabled: true, title: 'Connect your Booth account in Settings first.' })
+      : it.dl_state === 'complete' && act('', 'folder', 'Open folder', () => post(`/api/items/${ipath(it.id)}/open`).catch(() => {})),
+    act('ghost', 'chevD', 'More', (e) => { const r = e.currentTarget.getBoundingClientRect(); showMenu({ clientX: r.left, clientY: r.bottom + 4, preventDefault() {}, stopPropagation() {} }, itemMenu(it, { open: false }), { title: name, target: li }); },
+      { 'aria-haspopup': 'menu' }),
+  ].filter(Boolean);
+
+  const src = imgSrc(it.thumb_url);
+  const card = h('article', { class: 'card hero-card', title: fullName(it) },
+    src ? h('div', { class: 'hero-bg', 'aria-hidden': 'true' }, h('img', { src, alt: '', decoding: 'async', draggable: 'false' })) : null,
+    h('div', { class: 'hero-art' }, cardThumb(it)),
+    h('div', { class: 'hero-body' },
+      h('div', { class: 'hero-eyebrow' }, h('span', { class: 'hero-tag', text: 'Avatar' }), h('span', { class: 'hero-hint', text: 'Best match for your search' })),
+      h('h2', { class: 'hero-name', text: name }),
+      subs.length ? h('div', { class: 'hero-sub', text: subs.join(' / ') }) : null,
+      shop ? h('div', { class: 'hero-shop' }, icon('shop'), h('span', { text: shop })) : null,
+      h('div', { class: 'hero-chips' }, chips),
+      heroStrip(it),
+      h('div', { class: 'hero-acts' }, acts)));
+  const a11y = ['Best match, avatar', name, shop, it.related_count > 0 ? plural(it.related_count, 'linked item', 'linked items') : ''].filter(Boolean).join(', ');
+  const li = h('li', { class: 'cell hero' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button',
+    'aria-label': a11y, dataset: { idx, id: it.id } }, card);
+  li._lkey = cardLabelsKey(it);
+  li._item = it;
+  const ac = validAccent(it.accent);
+  if (ac) li.style.setProperty('--accent', ac);
+  const hac = heroAccent(ac);
+  if (hac) li.style.setProperty('--hero-acc', hac);
   return li;
 }
 function ensureGlow(cell) {
@@ -2220,7 +2363,7 @@ function renderGrid() {
       const hit = reusable.get(it.id);
       if (hit) reusable.delete(it.id);
       let cell;
-      if (hit && itemSummaryEq(hit.item, it)) {
+      if (hit && itemSummaryEq(hit.item, it) && hit.cell.classList.contains('hero') === (i === 0 && !!it.pinned)) {
         cell = hit.cell;
         cell._item = it;
         cell.dataset.idx = String(i);
@@ -2272,7 +2415,7 @@ function renderGrid() {
   step();
 }
 const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
-  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'hidden', 'delisted', 'related_count', 'display_name', 'labels'];
+  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'hidden', 'delisted', 'related_count', 'display_name', 'labels', 'pinned', 'folder_missing'];
 // Left out of the JSON when empty, so a missing key means "none".
 const OPTIONAL_KEYS = ['short_name', 'short_name_ja', 'thumb_anim_url'];
 function patchCard(d) {
@@ -2401,6 +2544,7 @@ function renderEmpty() {
 /* ---------- grid interaction ---------- */
 let selIdx = -1;
 el.grid.addEventListener('click', (e) => {
+  if (e.target.closest('.hero-act, .hero-tile')) return;
   const pill = e.target.closest('.st-rel');
   if (pill) {
     const it = S.items[+pill.closest('.cell')?.dataset.idx];
@@ -2491,8 +2635,8 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     it.booth_id && it.source !== 'custom' && { label: 'Refresh from Booth', icon: 'sync', disabled: refreshingItems.has(id), run: () => refreshItem(id) },
     it.source === 'custom' && { label: 'Edit item', icon: 'edit', run: () => openCustomWizard(it.id) },
     ...extra,
-    (it.source === 'manual' || it.source === 'custom') && '-',
-    it.source === 'manual' && { label: 'Remove from library', icon: 'trash', danger: true, run: () => removeItem(it) },
+    (it.source === 'manual' || it.source === 'custom' || it.source === 'local') && '-',
+    (it.source === 'manual' || it.source === 'local') && { label: 'Remove from library', icon: 'trash', danger: true, run: () => removeItem(it) },
     it.source === 'custom' && { label: 'Delete item', icon: 'trash', danger: true, run: () => removeItem(it) },
   ];
 }
@@ -2624,7 +2768,9 @@ async function removeItem(it) {
   const custom = it.source === 'custom';
   const ok = custom
     ? await confirmDialog('Delete this custom item?', `"${itemName(it)}" is removed from BoothManager. Its folder in Assets, with all its images and files, goes to the Recycle Bin, so you can still restore it from there.`, 'Delete', true)
-    : await confirmDialog('Remove from library?', `"${itemName(it)}" is removed from BoothManager and its folder in Assets (downloaded files and images) goes to the Recycle Bin. You can add it again by its link.`, 'Remove', true);
+    : it.source === 'local'
+      ? await confirmDialog('Remove from library?', `"${itemName(it)}" is removed from BoothManager. ${it.folder_missing ? 'Its folder is already gone from Assets.' : 'Its folder in Assets goes to the Recycle Bin, so you can still restore it from there.'}`, 'Remove', true)
+      : await confirmDialog('Remove from library?', `"${itemName(it)}" is removed from BoothManager and its folder in Assets (downloaded files and images) goes to the Recycle Bin. You can add it again by its link.`, 'Remove', true);
   if (!ok) return;
   try {
     await post(`/api/items/${ipath(it.id)}/remove`);
@@ -2660,13 +2806,17 @@ el.grid.addEventListener('focusin', (e) => {
 });
 function gridKey(e) {
   if (!cells.length) return false;
+  // Enter/Space on a button inside a cell (the banner's actions) is that button's.
+  const ae = document.activeElement;
+  if ((e.key === 'Enter' || e.key === ' ') && ae?.closest?.('.cell') && !ae.classList.contains('cell')) return false;
+  const hero = cells[0]?.classList.contains('hero');
   const cols = Math.max(1, getComputedStyle(el.grid).gridTemplateColumns.split(' ').length);
   let n = selIdx < 0 ? 0 : selIdx;
   switch (e.key) {
     case 'ArrowRight': n = selIdx < 0 ? 0 : n + 1; break;
     case 'ArrowLeft': n = selIdx < 0 ? 0 : n - 1; break;
-    case 'ArrowDown': n = selIdx < 0 ? 0 : n + cols; break;
-    case 'ArrowUp': n = selIdx < 0 ? 0 : n - cols; break;
+    case 'ArrowDown': n = selIdx < 0 ? 0 : hero && n === 0 ? 1 : n + cols; break;
+    case 'ArrowUp': n = selIdx < 0 ? 0 : hero && n >= 1 && n <= cols ? 0 : n - cols; break;
     case 'Home': n = 0; break;
     case 'End': n = cells.length - 1; break;
     case 'Enter':
@@ -3138,7 +3288,7 @@ function renderHead() {
   const main = itemName(d);
   M.dialog?.setAttribute('aria-label', main);
   // Under a short avatar name: the full title, then the title in the other language.
-  const otherLang = prefs.english ? d.name : (d.name_en ? cleanTitle(d.name_en) : null);
+  const otherLang = prefs.english ? d.name : (d.name_en ? enTitle(d.name, d.name_en) : null);
   const subs = [...new Set([fullName(d), otherLang])].filter((t) => t && t !== main);
   const shop = shopName(d);
 
@@ -3668,7 +3818,7 @@ async function loadDownloads() {
 const loadDownloadsThrottled = throttleTrailing(loadDownloads, 1200);
 
 function dlRow(r, kind) {
-  const name = r.item_display_name || (prefs.english && r.item_name_en ? cleanTitle(r.item_name_en) : r.item_name);
+  const name = r.item_display_name || (prefs.english && r.item_name_en ? enTitle(r.item_name, r.item_name_en) : r.item_name);
   const sub = h('div', { class: 'f-sub' });
   const b = (kind === 'active' || kind === 'queued') ? bar(r.bytes_done, r.size) : null;
   const entry = { r, kind, sub, bar: b };
