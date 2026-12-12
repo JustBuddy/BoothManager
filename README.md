@@ -6,7 +6,7 @@
 
 A portable downloader and library manager for your BOOTH purchases.
 
-[![Latest release](https://img.shields.io/github/v/release/JustBuddy/BoothManager?include_prereleases&label=release)](https://github.com/JustBuddy/BoothManager/releases)
+[![Latest release](https://img.shields.io/github/v/release/JustBuddy/BoothManager?include_prereleases&sort=semver&label=release)](https://github.com/JustBuddy/BoothManager/releases)
 [![License: MIT](https://img.shields.io/github/license/JustBuddy/BoothManager)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 
