@@ -67,13 +67,31 @@ fn is_katakana(c: char) -> bool {
     matches!(c, '\u{30A1}'..='\u{30FA}' | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}')
 }
 
-/// True when `t` occurs in `hay` without more katakana right before or after it.
+fn is_hiragana(c: char) -> bool {
+    matches!(c, '\u{3041}'..='\u{309F}')
+}
+
+/// What may follow a hiragana name directly: honorifics and the particles of "はやの衣装", "はやと…".
+/// Before it, only と and の ("ルナとはや").
+const HIRA_SUFFIXES: &[&str] = &["ちゃん", "くん", "さん", "さま", "の", "と"];
+
+/// True when `t` occurs in `hay` as a word of its own: a katakana name without more katakana right before
+/// or after it, a hiragana name without more hiragana around it ("はや" is not in "もはや").
 fn kana_word_in(hay: &str, t: &str) -> bool {
+    let hira = t.chars().all(is_hiragana);
+    let same = |c: char| if hira { is_hiragana(c) } else { is_katakana(c) };
     hay.match_indices(t).any(|(i, _)| {
         let before = hay[..i].chars().next_back();
-        let after = hay[i + t.len()..].chars().next();
-        !before.is_some_and(is_katakana) && !after.is_some_and(is_katakana)
+        let rest = &hay[i + t.len()..];
+        let after_ok = !rest.chars().next().is_some_and(same) || (hira && HIRA_SUFFIXES.iter().any(|s| rest.starts_with(s)));
+        let before_ok = !before.is_some_and(same) || (hira && matches!(before, Some('と' | 'の')));
+        before_ok && after_ok
     })
+}
+
+/// Hiragana-only names are often everyday words too ("はや", "もも"), so they only match as words.
+fn is_hiragana_word(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(is_hiragana)
 }
 
 /// A name the user typed (alias, Rename): used as is, without the noise filter.
@@ -82,7 +100,9 @@ fn add_user_term(av: &mut Avatar, raw: &str) {
     if a.chars().count() < 2 {
         return;
     }
-    if CJK.is_match(a) {
+    if is_hiragana_word(a) {
+        av.kana_words.insert(a.to_string());
+    } else if CJK.is_match(a) {
         av.cjk.insert(a.to_string());
     } else {
         let n = norm(a);
@@ -98,7 +118,9 @@ fn add_term(av: &mut Avatar, raw: &str) {
     if !usable(t) {
         return;
     }
-    if CJK.is_match(t) {
+    if is_hiragana_word(t) {
+        av.kana_words.insert(t.to_string());
+    } else if CJK.is_match(t) {
         av.cjk.insert(t.to_string());
     } else {
         av.latin.insert(norm(t));
@@ -311,6 +333,13 @@ mod tests {
         assert!(kana_word_in("\"ルナ\"", "ルナ"));
         assert!(!kana_word_in("ルナール -Renard-", "ルナ"));
         assert!(!kana_word_in("ミルナ", "ルナ"));
+        // Hiragana names: "もはや" (no longer) is not the avatar はや.
+        assert!(!kana_word_in("もはや布ですらない", "はや"));
+        assert!(kana_word_in("はや用 衣装", "はや"));
+        assert!(kana_word_in("「はや」対応", "はや"));
+        assert!(kana_word_in("はやちゃん向け", "はや"));
+        assert!(kana_word_in("ルナとはやの衣装", "はや"), "particles around the name");
+        assert!(!kana_word_in("はやく着たい", "はや"));
     }
 
     #[test]
