@@ -159,8 +159,9 @@ input[type="radio"], input[type="checkbox"] { accent-color: var(--primary); }
 }
 #q::placeholder { color: #84848e; }
 #q:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 14%, transparent); }
-#qClear { position: absolute; right: 42px; }
-#qHelpBtn { position: absolute; right: 8px; }
+.q-tail { position: absolute; top: 0; bottom: 0; right: 8px; display: flex; align-items: center; gap: 4px; }
+.q-count { padding: 0 6px; color: var(--muted); font-size: 0.78rem; font-weight: 600; white-space: nowrap; pointer-events: none; user-select: none; }
+.q-count:empty { display: none; }
 .actions { --act-gap: 8px; flex: none; display: flex; align-items: center; gap: var(--act-gap); position: relative; }
 .actions .btn { min-height: 40px; }
 .filt-slot {
@@ -276,7 +277,6 @@ main { max-width: 1800px; margin: 0 auto; padding: 18px 30px 70px; }
 .seg-b.hot:not(.on) .cnt { color: var(--primary); opacity: 1; }
 .filters input[type="range"] { width: 130px; }
 .count-wrap { margin-left: auto; align-self: flex-end; display: flex; align-items: center; gap: 10px; min-height: 36px; }
-.count { color: var(--muted); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
 .btn.ghost.filt-reset { padding: 5px 10px; font-size: 0.76rem; color: var(--primary); border-color: color-mix(in srgb, var(--primary) 35%, transparent); }
 .btn.ghost.filt-reset:hover:not(:disabled) { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); }
 .icon-btn.bordered .ic { transition: transform 0.2s var(--ease); }
@@ -836,10 +836,9 @@ body.picking #toasts { bottom: 76px; }
 }
 .toast.out { opacity: 0; transform: translateX(20px); }
 @keyframes toast-in { from { opacity: 0; transform: translateX(24px); } }
-.toast .t-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #6aa7ff; }
-.toast.success { border-left-color: var(--ok); } .toast.success .t-dot { background: var(--ok); }
-.toast.warn { border-left-color: var(--warn); } .toast.warn .t-dot { background: var(--warn); }
-.toast.error { border-left-color: var(--danger); } .toast.error .t-dot { background: var(--danger); }
+.toast.success { border-left-color: var(--ok); }
+.toast.warn { border-left-color: var(--warn); }
+.toast.error { border-left-color: var(--danger); }
 .toast.info { border-left-color: #6aa7ff; }
 .t-msg { overflow-wrap: anywhere; }
 .toast-act {

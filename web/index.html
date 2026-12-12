@@ -20,8 +20,11 @@
       <div class="search" role="search">
         <span class="search-ic" id="searchIc"></span>
         <input id="q" type="text" placeholder="Search your library  ( / )" autocomplete="off" spellcheck="false" aria-label="Search your library">
-        <button id="qClear" class="icon-btn sm" type="button" aria-label="Clear search" hidden></button>
-        <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false" aria-controls="qHelp"></button>
+        <span class="q-tail" id="qTail">
+          <span id="qCount" class="q-count tnum" aria-live="polite"></span>
+          <button id="qClear" class="icon-btn sm" type="button" aria-label="Clear search" hidden></button>
+          <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false" aria-controls="qHelp"></button>
+        </span>
         <div id="qHelp" class="pop help-pop" hidden></div>
       </div>
       <div class="actions">

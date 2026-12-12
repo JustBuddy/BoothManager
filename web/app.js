@@ -192,7 +192,7 @@ const PREF_KEY = 'bm.prefs.v1';
 const GRID_GAPS = { compact: '16px', normal: '28px', spacious: '38px' };
 const DEFAULT_PREFS = {
   type: 'all', status: 'all', adult: 'show', adultBlur: true, sort: 'library', order: 'desc',
-  size: 220, gridGap: 'normal', english: false, cleanTitles: true, tab: 'files', descEn: false,
+  size: 220, gridGap: 'normal', english: true, cleanTitles: true, tab: 'files', descEn: false,
   labels: [], labelMode: 'any',
   cardTint: true, cardGlow: true, animGifs: true, cardLabels: true, cardStats: true, cardRels: true, reduceMotion: false,
 };
@@ -277,7 +277,7 @@ function toast(level, message, action = null) {
     e.stopPropagation(); kill(); action.run();
   } }) : null;
   const el = h('div', { class: 'toast ' + level, role: level === 'error' ? 'alert' : 'status', dataset: { msg: message } },
-    h('span', { class: 't-dot' }), h('span', { class: 't-msg', text: message }), actBtn);
+    h('span', { class: 't-msg', text: message }), actBtn);
   el.addEventListener('click', kill);
   toastBox.append(el);
   while (toastBox.children.length > 5) toastBox.firstChild.remove();
@@ -1881,12 +1881,14 @@ applySize(prefs.size, false);
 function setEnglish(v) {
   prefs.english = !!v;
   savePrefs();
-  tglEn.setAttribute('aria-checked', String(prefs.english));
   refreshNames();
 }
-const tglEn = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(prefs.english), onclick: () => setEnglish(!prefs.english) },
-  h('span', { class: 'knob' }), h('span', { class: 'sw-l', text: 'English titles' }));
-const countEl = h('div', { class: 'count', 'aria-live': 'polite' });
+// Result count lives inside the search box; the input's right padding follows its width.
+const countEl = $('#qCount');
+{
+  const tail = $('#qTail');
+  new ResizeObserver(() => { el.q.style.paddingRight = (tail.offsetWidth + 14) + 'px'; }).observe(tail);
+}
 function resetFilters(clearSearch = false) {
   Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] });
   savePrefs(); renderLabelFilter();
@@ -1896,11 +1898,11 @@ function resetFilters(clearSearch = false) {
   else loadItems();
 }
 const filtResetBtn = h('button', { type: 'button', class: 'btn sm ghost filt-reset', text: 'Reset filters', hidden: true, onclick: () => resetFilters(false) });
-const countWrap = h('div', { class: 'count-wrap' }, filtResetBtn, countEl);
+const countWrap = h('div', { class: 'count-wrap' }, filtResetBtn);
 const fgroup = (label, ...kids) => h('div', { class: 'fg' }, h('span', { class: 'lbl', text: label }), h('div', { class: 'fg-c' }, kids));
 el.filters.append(
   fgroup('Type', segType), fgroup('Status', segStatus), fgroup('Labels', btnLabels), fgroup('Adult', segAdult),
-  fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), fgroup('Titles', tglEn), countWrap);
+  fgroup('Sort', selSort, btnOrder), fgroup('Size', sizeRange, sizeOut), countWrap);
 renderLabelFilter();
 
 // Filters stay reachable after scrolling: once they leave the screen, a header button shows
@@ -4128,6 +4130,16 @@ function secTranslation() {
     field('Provider', 'Only new texts use a newly chosen provider; existing translations are kept.', prov),
     field('Target language', 'A language code such as EN, DE or FR.', lang),
     keyBox,
+    h('div', { class: 'lbl sec', text: 'Display' }),
+    field('English titles', 'Show translated item and shop names instead of the originals when available.', switchEl(prefs.english, (v) => {
+      setEnglish(v); flashSaved();
+    }, 'English titles')),
+    field('Clean up translated titles', 'Strip storefront noise like [SALE] or [PhysBones compatible] from translated titles.', switchEl(prefs.cleanTitles, (v) => {
+      prefs.cleanTitles = v; savePrefs(); refreshNames(); if (DP.open) renderDownloads(); flashSaved();
+    }, 'Clean up translated titles')),
+    field('Translated descriptions by default', 'Open item descriptions in their translated version when available.', switchEl(prefs.descEn, (v) => {
+      prefs.descEn = v; savePrefs(); if (S.detail && !M.pDesc.hidden) renderDesc(); flashSaved();
+    }, 'Translated descriptions by default')),
   ]);
   // Render initial card synchronously (using cached info or "Checking...") so fields below don't jump when /api/translate returns.
   queueMicrotask(() => { renderTrStatus(); loadTrInfo(); });
@@ -4164,33 +4176,18 @@ function secInterface() {
     uiToggle('Show label pills on cards', 'Overlay assigned label pills at the bottom of card thumbnails.', 'cardLabels'),
     uiToggle('Show file info on cards', 'Display file count and total size beneath each card.', 'cardStats'),
     uiToggle('Show linked item count on cards', 'Display how many related items (avatars or assets) each item is linked to.', 'cardRels'),
-    h('div', { class: 'lbl sec', text: 'Text & language' }),
-    field('English titles', 'Show translated English item and shop names when available.', switchEl(prefs.english, (v) => {
-      setEnglish(v); flashSaved();
-    }, 'English titles')),
-    uiToggle('Clean up translated titles', 'Strip storefront noise like [SALE] or [PhysBones compatible] from English titles.', 'cleanTitles', () => {
-      refreshNames();
-      if (DP.open) renderDownloads();
-    }),
-    uiToggle('Translated descriptions by default', 'Open item descriptions in their translated version when available.', 'descEn', () => {
-      if (S.detail && !M.pDesc.hidden) renderDesc();
-    }),
     h('div', { class: 'lbl sec', text: 'Motion' }),
     uiToggle('Reduce motion', 'Disable UI animations and transitions inside BoothManager.', 'reduceMotion'),
     h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn sm ghost', text: 'Reset interface defaults', onclick: () => {
       Object.assign(prefs, {
-        size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap, english: DEFAULT_PREFS.english,
-        cleanTitles: DEFAULT_PREFS.cleanTitles, descEn: DEFAULT_PREFS.descEn,
+        size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap,
         cardTint: DEFAULT_PREFS.cardTint, cardGlow: DEFAULT_PREFS.cardGlow, animGifs: DEFAULT_PREFS.animGifs,
         cardLabels: DEFAULT_PREFS.cardLabels, cardStats: DEFAULT_PREFS.cardStats, cardRels: DEFAULT_PREFS.cardRels,
         reduceMotion: DEFAULT_PREFS.reduceMotion,
       });
       savePrefs();
       applySize(prefs.size, false);
-      tglEn.setAttribute('aria-checked', String(prefs.english));
       applyUiPrefs();
-      refreshNames();
-      if (S.detail && !M.pDesc.hidden) renderDesc();
       flashSaved();
       showSection('interface', { keepScroll: true });
     } })));
