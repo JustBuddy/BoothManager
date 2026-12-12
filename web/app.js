@@ -1540,9 +1540,15 @@ const io = new IntersectionObserver((entries) => {
     const img = e.target;
     io.unobserve(img);
     img.addEventListener('load', () => img.classList.add('loaded'), { once: true });
-    img.addEventListener('error', () => img.replaceWith(placeholder()), { once: true });
+    img.addEventListener('error', () => { img.parentElement?.querySelector('.blur-veil')?.remove(); img.replaceWith(placeholder()); }, { once: true });
     img.src = img.dataset.src;
     if (img.complete && img.naturalWidth > 0) img.classList.add('loaded', 'instant');
+    const veilImg = img.parentElement?.querySelector('.th-blur');
+    if (veilImg) {
+      veilImg.addEventListener('load', () => veilImg.classList.add('loaded'), { once: true });
+      veilImg.src = img.dataset.src;
+      if (veilImg.complete && veilImg.naturalWidth > 0) veilImg.classList.add('loaded', 'instant');
+    }
   }
 }, { rootMargin: '600px 0px' });
 
@@ -1553,6 +1559,10 @@ function makeCell(it, idx) {
   if (src) {
     const img = h('img', { class: 'th', alt: '', decoding: 'async', draggable: 'false', dataset: { src } });
     thumb.append(img); io.observe(img);
+    if (it.is_adult) {
+      thumb.append(h('div', { class: 'blur-veil', 'aria-hidden': 'true' },
+        h('img', { class: 'th-blur', alt: '', decoding: 'async', draggable: 'false', dataset: { src } })));
+    }
   } else thumb.append(placeholder());
   const tl = h('div', { class: 'bdgs tl' });
   const tr = h('div', { class: 'bdgs tr' });
@@ -1607,7 +1617,7 @@ function startGif(cell) {
   img.onload = show;
   img.onerror = () => { if (cell._anim === img) { clearTimeout(cell._animTimer); cell._animTimer = null; img.remove(); cell._anim = null; } };
   cell._anim = img;
-  thumb.insertBefore(img, thumb.querySelector('.bdgs'));
+  thumb.insertBefore(img, thumb.querySelector('.blur-veil, .bdgs'));
   img.src = anim;
   if (img.complete && img.naturalWidth > 0) show();
 }
@@ -1619,6 +1629,11 @@ function stopGif(cell) {
     cell._animTimer = null;
     if (cell._anim === img) { img.remove(); cell._anim = null; }
   }, 240);
+}
+function syncGif(cell) {
+  if (!cell) return;
+  if (cell.classList.contains('sel') || cell.matches(':hover')) startGif(cell);
+  else stopGif(cell);
 }
 function replaceCell(idx) {
   const n = makeCell(S.items[idx], idx);
@@ -1634,6 +1649,18 @@ function replaceCell(idx) {
       io.unobserve(newImg);
       oldImg.classList.add('instant');
       newImg.replaceWith(oldImg);
+      const oldVeil = old.querySelector('.blur-veil');
+      const newVeil = n.querySelector('.blur-veil');
+      if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === newImg.dataset.src) {
+        newVeil.replaceWith(oldVeil);
+      } else if (newVeil) {
+        const vi = newVeil.querySelector('.th-blur');
+        if (vi) {
+          vi.addEventListener('load', () => vi.classList.add('loaded'), { once: true });
+          vi.src = oldImg.dataset.src;
+          if (vi.complete && vi.naturalWidth > 0) vi.classList.add('loaded', 'instant');
+        }
+      }
     }
     const oldGlow = old.querySelector('.glow');
     if (oldGlow && oldImg && oldImg.dataset.src === imgSrc(S.items[idx]?.thumb_url)) {
@@ -1647,9 +1674,9 @@ function replaceCell(idx) {
       const nThumb = n.querySelector('.thumb');
       if (nThumb) {
         n._anim = oldAnim;
-        nThumb.insertBefore(oldAnim, nThumb.querySelector('.bdgs'));
+        nThumb.insertBefore(oldAnim, nThumb.querySelector('.blur-veil, .bdgs'));
       }
-    } else if (old.matches(':hover') && newAnimSrc) {
+    } else if ((old.matches(':hover') || n.classList.contains('sel')) && newAnimSrc) {
       startGif(n);
     }
     old.replaceWith(n);
@@ -1863,7 +1890,7 @@ el.grid.addEventListener('mouseover', (e) => {
 el.grid.addEventListener('mouseout', (e) => {
   const c = e.target.closest('.cell');
   if (!c || (e.relatedTarget && c.contains(e.relatedTarget))) return;
-  stopGif(c);
+  syncGif(c);
 });
 el.grid.addEventListener('contextmenu', (e) => {
   const c = e.target.closest('.cell');
@@ -2009,16 +2036,23 @@ async function removeItem(it) {
     toast('success', custom ? 'Deleted. The folder is in the Recycle Bin.' : 'Removed.');
   } catch { /* toasted */ }
 }
-el.grid.addEventListener('mousemove', () => { if (selIdx >= 0) cells[selIdx]?.classList.remove('sel'); });
+el.grid.addEventListener('mousemove', () => {
+  if (selIdx >= 0) {
+    const prev = cells[selIdx];
+    if (prev?.classList.contains('sel')) { prev.classList.remove('sel'); syncGif(prev); }
+  }
+});
 function selectCell(i, scroll = true, mark = true) {
   i = Math.max(0, Math.min(cells.length - 1, i));
   if (!cells[i]) return;
-  cells[selIdx]?.classList.remove('sel');
+  const prev = cells[selIdx];
+  if (prev && prev !== cells[i]) { prev.classList.remove('sel'); syncGif(prev); }
   selIdx = i;
   const c = cells[i];
-  if (!mark) { c.focus({ preventScroll: true }); return; }
+  if (!mark) { c.classList.remove('sel'); syncGif(c); c.focus({ preventScroll: true }); return; }
   c.classList.add('sel');
   ensureGlow(c);
+  startGif(c);
   if (scroll) c.scrollIntoView({ block: 'nearest', behavior: 'auto' });
   c.focus({ preventScroll: true });
 }
@@ -2064,8 +2098,10 @@ function openViewer(images, start, onClose) {
   show(); pushLayer(layer); showOv(ov);
 }
 
+const CAR_STRIP_MAX = 24;
 function makeCarousel() {
   const root = h('div', { class: 'car' });
+  const stage = h('div', { class: 'car-stage' });
   const bgA = h('canvas', { class: 'car-bg', width: 128, height: 128, 'aria-hidden': 'true' });
   const bgB = h('canvas', { class: 'car-bg', width: 128, height: 128, 'aria-hidden': 'true' });
   const bgs = h('div', { class: 'car-bgs', 'aria-hidden': 'true' }, bgA, bgB);
@@ -2074,7 +2110,10 @@ function makeCarousel() {
   const next = h('button', { class: 'car-btn next', type: 'button', 'aria-label': 'Next image', onclick: () => go(1) }, icon('chevR'));
   const dots = h('div', { class: 'car-dots' });
   const empty = h('div', { class: 'car-empty' }, icon('image'), h('span', { text: 'No images' }));
-  root.append(bgs, track, prev, next, dots, empty);
+  stage.append(bgs, track, prev, next, dots, empty);
+  const strip = h('div', { class: 'car-strip', role: 'tablist', 'aria-label': 'Images' });
+  const stripWrap = h('div', { class: 'car-strip-wrap' }, strip);
+  root.append(stage, stripWrap);
   let imgs = [], idx = 0, drag = null, lastWheel = 0, bgCur = 0, bgToken = 0, bgSrc = null, bgFadeTimer = 0;
 
   // Bake the blur once onto a small 128x128 canvas and crossfade two layers via pure GPU opacity.
@@ -2083,7 +2122,7 @@ function makeCarousel() {
     if (!ctx || !im.naturalWidth || !im.naturalHeight) return;
     const w = canvas.width, h = canvas.height, pad = 18;
     const dw = w + pad * 2, dh = h + pad * 2;
-    const boxRatio = (root.clientWidth || 1) / (root.clientHeight || 1);
+    const boxRatio = (stage.clientWidth || 1) / (stage.clientHeight || 1);
     const imgRatio = im.naturalWidth / im.naturalHeight;
     let sx = 0, sy = 0, sw = im.naturalWidth, sh = im.naturalHeight;
     if (imgRatio > boxRatio) { sw = sh * boxRatio; sx = (im.naturalWidth - sw) / 2; }
@@ -2127,6 +2166,22 @@ function makeCarousel() {
     else im.addEventListener('load', ready, { once: true });
   }
 
+  function updateStripEdges() {
+    const max = strip.scrollWidth - strip.clientWidth;
+    stripWrap.classList.toggle('fade-l', max > 2 && strip.scrollLeft > 2);
+    stripWrap.classList.toggle('fade-r', max > 2 && strip.scrollLeft < max - 2);
+  }
+  function centerThumb(smooth) {
+    const btn = strip.children[idx];
+    if (!btn || !strip.clientWidth) return;
+    const target = btn.offsetLeft - (strip.clientWidth - btn.offsetWidth) / 2;
+    const clamped = Math.max(0, Math.min(strip.scrollWidth - strip.clientWidth, target));
+    strip.scrollTo({ left: clamped, behavior: smooth ? 'smooth' : 'auto' });
+    requestAnimationFrame(updateStripEdges);
+  }
+  strip.addEventListener('scroll', updateStripEdges, { passive: true });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { centerThumb(false); updateStripEdges(); }).observe(strip);
+
   function set(list) {
     // Keep showing the previous first image (e.g. the thumbnail) until the new one has loaded.
     const prevSrc = track.children[idx]?.firstChild?.getAttribute('src');
@@ -2138,7 +2193,20 @@ function makeCarousel() {
       sl.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
       sl.firstChild?.addEventListener('load', () => { sl.style.backgroundImage = ''; }, { once: true });
     }
-    render();
+    const useStrip = imgs.length >= 2 && imgs.length <= CAR_STRIP_MAX;
+    root.classList.toggle('crowded', imgs.length > CAR_STRIP_MAX);
+    if (useStrip) {
+      fill(strip, ...imgs.map((src, i) => h('button', {
+        type: 'button', class: 'car-th' + (i === 0 ? ' on' : ''), role: 'tab',
+        'aria-selected': String(i === 0), 'aria-label': `Image ${i + 1} of ${imgs.length}`,
+        onclick: () => goto(i),
+      }, h('img', { src, alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' }))));
+      strip.scrollLeft = 0;
+    } else {
+      fill(strip);
+    }
+    render(false);
+    if (useStrip) requestAnimationFrame(() => { centerThumb(false); updateStripEdges(); });
   }
   // Neighbouring slides are only visible while the track moves; at rest a sliver of the next
   // image could show at the edge (e.g. while the dialog scales in).
@@ -2148,7 +2216,7 @@ function makeCarousel() {
     clearTimeout(moveTimer);
     moveTimer = setTimeout(() => track.classList.remove('moving'), 450);
   }
-  function render() {
+  function render(smoothStrip = true) {
     root.classList.toggle('none', !imgs.length);
     root.classList.toggle('single', imgs.length < 2);
     track.style.transition = '';
@@ -2159,21 +2227,29 @@ function makeCarousel() {
       if (!im.getAttribute('src')) im.src = imgs[i];
     }
     setBg(imgs[idx] || null, track.children[idx]?.firstChild || null);
+    if (strip.children.length === imgs.length && imgs.length >= 2) {
+      [...strip.children].forEach((b, i) => {
+        b.classList.toggle('on', i === idx);
+        b.setAttribute('aria-selected', String(i === idx));
+      });
+      centerThumb(smoothStrip);
+    }
+    // Dots/counter remain populated for crowded (>24 images) and compact responsive layouts.
     if (imgs.length <= 14) {
       fill(dots, ...imgs.map((_, i) => h('button', { type: 'button', class: 'dot' + (i === idx ? ' on' : ''), 'aria-label': 'Image ' + (i + 1), onclick: () => goto(i) })));
     } else fill(dots, h('span', { class: 'dot-n', text: `${idx + 1} / ${imgs.length}` }));
   }
-  function goto(i) { if (!imgs.length) return; const n = ((i % imgs.length) + imgs.length) % imgs.length; if (n !== idx) moving(); idx = n; render(); }
+  function goto(i) { if (!imgs.length) return; const n = ((i % imgs.length) + imgs.length) % imgs.length; if (n !== idx) moving(); idx = n; render(true); }
   function go(d) { goto(idx + d); }
 
-  root.addEventListener('pointerdown', (e) => {
+  stage.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 || !imgs.length || e.target.closest('button')) return;
     drag = { x: e.clientX, y: e.clientY, t: performance.now(), dx: 0, cap: false };
   });
-  root.addEventListener('pointermove', (e) => {
+  stage.addEventListener('pointermove', (e) => {
     if (!drag) return;
     drag.dx = e.clientX - drag.x;
-    if (!drag.cap && Math.abs(drag.dx) > 6 && imgs.length > 1) { drag.cap = true; root.setPointerCapture(e.pointerId); moving(); }
+    if (!drag.cap && Math.abs(drag.dx) > 6 && imgs.length > 1) { drag.cap = true; stage.setPointerCapture(e.pointerId); moving(); }
     if (drag.cap) moving();
     if (drag.cap) {
       track.style.transition = 'none';
@@ -2184,18 +2260,18 @@ function makeCarousel() {
     if (!drag) return;
     const d = drag; drag = null;
     if (d.cap) {
-      try { root.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+      try { stage.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
       const v = d.dx / Math.max(1, performance.now() - d.t);
       moving();
-      if (!cancel && (Math.abs(d.dx) > root.clientWidth * 0.18 || Math.abs(v) > 0.5)) go(d.dx < 0 ? 1 : -1);
-      else render();
+      if (!cancel && (Math.abs(d.dx) > stage.clientWidth * 0.18 || Math.abs(v) > 0.5)) go(d.dx < 0 ? 1 : -1);
+      else render(true);
     } else if (!cancel && Math.abs(e.clientX - d.x) < 6 && Math.abs(e.clientY - d.y) < 6) {
       openViewer(imgs, idx, (i) => goto(i));
     }
   };
-  root.addEventListener('pointerup', (e) => end(e, false));
-  root.addEventListener('pointercancel', (e) => end(e, true));
-  root.addEventListener('wheel', (e) => {
+  stage.addEventListener('pointerup', (e) => end(e, false));
+  stage.addEventListener('pointercancel', (e) => end(e, true));
+  stage.addEventListener('wheel', (e) => {
     if (imgs.length < 2) return;
     e.preventDefault();
     const now = performance.now();
@@ -2205,8 +2281,22 @@ function makeCarousel() {
     lastWheel = now;
     go(d > 0 ? 1 : -1);
   }, { passive: false });
+  strip.addEventListener('wheel', (e) => {
+    if (imgs.length < 2) return;
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (strip.scrollWidth > strip.clientWidth + 2) {
+      e.preventDefault();
+      strip.scrollLeft += delta;
+    } else if (Math.abs(delta) >= 4) {
+      e.preventDefault();
+      const now = performance.now();
+      if (now - lastWheel < 320) return;
+      lastWheel = now;
+      go(delta > 0 ? 1 : -1);
+    }
+  }, { passive: false });
 
-  root.addEventListener('contextmenu', (e) => {
+  stage.addEventListener('contextmenu', (e) => {
     if (!imgs.length) return;
     showMenu(e, [
       { label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i)) },

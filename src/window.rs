@@ -15,6 +15,7 @@ use tao::window::{Icon, Theme, Window, WindowBuilder};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 enum UserEvent {
+    Ready,
     Focus,
     Title(String),
     FetchPage {
@@ -160,6 +161,31 @@ fn app_icon() -> Option<Icon> {
     Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
+const READY_INIT_JS: &str = r#"(function(){
+  if (window.__bmReadySent) return;
+  window.__bmReadySent = true;
+  // Don't use requestAnimationFrame here: WebView2 throttles rAF while the host window is hidden.
+  const fire = () => setTimeout(() => {
+    try { window.ipc.postMessage('bm:ready'); } catch (_) {}
+  }, 40);
+  if (document.readyState === 'complete') fire();
+  else window.addEventListener('load', fire, { once: true });
+})();"#;
+
+/// Replaces the Win32 window class's default white background brush with `#0b0b0d` so the client
+/// area never flashes white before WebView2 paints, during resize, or during teardown.
+fn set_dark_window_brush(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Gdi::CreateSolidBrush;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetClassLongPtrW, GCLP_HBRBACKGROUND};
+    // COLORREF is 0x00BBGGRR: #0b0b0d -> R=0x0b, G=0x0b, B=0x0d.
+    unsafe {
+        let brush = CreateSolidBrush(0x000d0b0b);
+        if !brush.is_null() {
+            SetClassLongPtrW(hwnd as _, GCLP_HBRBACKGROUND, brush as _);
+        }
+    }
+}
+
 /// Runs the window on the main thread until it is closed, then exits the process.
 /// `rt` is the runtime the server runs on; it is kept alive for the lifetime of the window.
 pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
@@ -169,11 +195,13 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
     let geo_path = app.paths.data.join("window.json");
     let geo: Option<Geometry> = std::fs::read(&geo_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let (w, h) = geo.as_ref().map(|g| (g.width.max(720.0), g.height.max(500.0))).unwrap_or((1360.0, 880.0));
+    let start_maximized = geo.as_ref().is_some_and(|g| g.maximized);
+    // Start hidden until WebView2 has painted its first dark frame, avoiding a white startup flash.
     let window = match WindowBuilder::new()
         .with_title("BoothManager")
         .with_inner_size(LogicalSize::new(w, h))
         .with_min_inner_size(LogicalSize::new(720.0, 500.0))
-        .with_maximized(geo.as_ref().is_some_and(|g| g.maximized))
+        .with_visible(false)
         .with_window_icon(app_icon())
         .with_theme(Some(Theme::Dark))
         .build(&event_loop)
@@ -181,6 +209,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
         Ok(w) => w,
         Err(e) => fallback_to_browser(&url, &format!("Could not open a window: {e}")),
     };
+    set_dark_window_brush(window.hwnd());
     HWND.store(window.hwnd(), Ordering::SeqCst);
 
     // Keep WebView2's profile inside the portable folder instead of next to the exe.
@@ -189,10 +218,17 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
     let assets = app.paths.assets.clone();
     let nav_origin = origin.clone();
     let title_proxy = event_loop.create_proxy();
+    let ready_proxy = event_loop.create_proxy();
     let webview = WebViewBuilder::new_with_web_context(&mut ctx)
         .with_url(&url)
         .with_background_color((0x0b, 0x0b, 0x0d, 255))
         .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(READY_INIT_JS)
+        .with_ipc_handler(move |req| {
+            if req.body() == "bm:ready" {
+                let _ = ready_proxy.send_event(UserEvent::Ready);
+            }
+        })
         .with_navigation_handler(move |u| {
             if is_local(&u, &nav_origin) {
                 return true;
@@ -223,7 +259,17 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
         }
     };
 
+    // Safety fallback: reveal the window even if the initial ready signal is delayed.
+    {
+        let fallback_proxy = event_loop.create_proxy();
+        rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            let _ = fallback_proxy.send_event(UserEvent::Ready);
+        });
+    }
+
     let main_id = window.id();
+    let mut shown = false;
     let mut active_fetch: Option<ActiveFetch> = None;
 
     event_loop.run(move |event, target, control_flow| {
@@ -233,6 +279,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if active_fetch.as_ref().is_some_and(|f| f.window.id() == window_id) {
                     if let Some(mut f) = active_fetch.take() {
+                        f.window.set_visible(false);
                         if let Some(tx) = f.tx.take() {
                             let _ = tx.send(Err("Cancelled.".to_string()));
                         }
@@ -246,6 +293,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                     return;
                 }
                 if let Some(mut f) = active_fetch.take() {
+                    f.window.set_visible(false);
                     if let Some(tx) = f.tx.take() {
                         let _ = tx.send(Err("Cancelled.".to_string()));
                     }
@@ -255,9 +303,24 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                 if let Ok(b) = serde_json::to_vec(&geo) {
                     let _ = std::fs::write(&geo_path, b);
                 }
+                // Hide before WebView2 tears down so the empty parent HWND never flashes during exit.
+                window.set_visible(false);
                 *control_flow = ControlFlow::Exit;
             }
+            Event::UserEvent(UserEvent::Ready) => {
+                if !shown {
+                    shown = true;
+                    if start_maximized {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWMAXIMIZED};
+                        unsafe { ShowWindow(window.hwnd() as _, SW_SHOWMAXIMIZED); }
+                    } else {
+                        window.set_visible(true);
+                    }
+                    window.set_focus();
+                }
+            }
             Event::UserEvent(UserEvent::Focus) => {
+                shown = true;
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
@@ -312,6 +375,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             Event::UserEvent(UserEvent::FetchResult { id, result }) => {
                 if active_fetch.as_ref().is_some_and(|f| f.id == id) {
                     if let Some(mut f) = active_fetch.take() {
+                        f.window.set_visible(false);
                         if let Some(tx) = f.tx.take() {
                             let _ = tx.send(result);
                         }
@@ -322,6 +386,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             Event::UserEvent(UserEvent::CloseFetch(id)) => {
                 if active_fetch.as_ref().is_some_and(|f| f.id == id) {
                     if let Some(mut f) = active_fetch.take() {
+                        f.window.set_visible(false);
                         if let Some(tx) = f.tx.take() {
                             let _ = tx.send(Err("Cancelled.".to_string()));
                         }
