@@ -194,7 +194,7 @@ const DEFAULT_PREFS = {
   type: 'all', status: 'all', adult: 'show', adultBlur: true, sort: 'library', order: 'desc',
   size: 220, gridGap: 'normal', english: false, cleanTitles: true, tab: 'files', descEn: false,
   labels: [], labelMode: 'any',
-  cardTint: true, cardGlow: true, animGifs: true, cardLabels: true, cardStats: true, reduceMotion: false,
+  cardTint: true, cardGlow: true, animGifs: true, cardLabels: true, cardStats: true, cardRels: true, reduceMotion: false,
 };
 function loadPrefs() {
   try {
@@ -208,7 +208,7 @@ function loadPrefs() {
       const sz = Number(merged.size);
       merged.size = Number.isFinite(sz) ? Math.max(160, Math.min(400, Math.round(sz / 10) * 10)) : DEFAULT_PREFS.size;
       merged.labels = Array.isArray(merged.labels) ? merged.labels.filter((x) => x === 'none' || Number.isInteger(x)) : [];
-      for (const k of ['adultBlur', 'english', 'cleanTitles', 'descEn', 'cardTint', 'cardGlow', 'animGifs', 'cardLabels', 'cardStats', 'reduceMotion']) {
+      for (const k of ['adultBlur', 'english', 'cleanTitles', 'descEn', 'cardTint', 'cardGlow', 'animGifs', 'cardLabels', 'cardStats', 'cardRels', 'reduceMotion']) {
         merged[k] = !!merged[k];
       }
       return merged;
@@ -636,6 +636,7 @@ function applyUiPrefs() {
   b.toggle('no-card-glow', !prefs.cardGlow);
   b.toggle('no-card-labels', !prefs.cardLabels);
   b.toggle('no-card-stats', !prefs.cardStats);
+  b.toggle('no-card-rels', !prefs.cardRels);
   b.toggle('reduce-motion', !!prefs.reduceMotion);
   if (!prefs.animGifs) for (const c of el.grid.children) stopGif(c);
 }
@@ -1424,27 +1425,28 @@ function showLabel(l) {
 /* ---------- floating panel ---------- */
 // Anchored to an element or a point. Unlike .pop it can open from inside the filter popover or a dialog.
 // `key` names the opener, so a button that was re-rendered while its panel was open still closes it.
-const FP = { el: null, anchor: null, refresh: null, key: null };
+const FP = { el: null, anchor: null, refresh: null, key: null, restore: undefined };
 let floatDismissedAt = 0;
 let ctxPoint = { x: 0, y: 0 };
 function closeFloat(restoreFocus = false) {
   if (!FP.el) return;
   const { el: p, anchor } = FP;
-  FP.el = null; FP.anchor = null; FP.refresh = null; FP.key = null;
+  const back = FP.restore === undefined ? anchor : FP.restore;
+  FP.el = null; FP.anchor = null; FP.refresh = null; FP.key = null; FP.restore = undefined;
   anchor?.setAttribute?.('aria-expanded', 'false');
   p.classList.add('closing');
   setTimeout(() => p.remove(), 130);
-  if (restoreFocus && anchor?.isConnected && !anchor.closest?.('[inert]')) anchor.focus?.({ preventScroll: true });
+  if (restoreFocus && back?.isConnected && !back.closest?.('[inert]')) back.focus?.({ preventScroll: true });
 }
 // Returns false when the click on the anchor closed its own panel instead.
-function openFloat(anchor, panel, { refresh, key = null } = {}) {
+function openFloat(anchor, panel, { refresh, key = null, restore } = {}) {
   closeMenu();
   const same = FP.el && (FP.anchor === anchor || (key && FP.key === key));
   closeFloat();
   if (same) return false;
   panel.classList.add('fpanel');
   document.body.append(panel);
-  Object.assign(FP, { el: panel, anchor, refresh, key });
+  Object.assign(FP, { el: panel, anchor, refresh, key, restore });
   placeFloat(true);
   anchor.setAttribute?.('aria-expanded', 'true');
   return true;
@@ -1472,6 +1474,117 @@ document.addEventListener('scroll', (e) => {
   if (FP.anchor?.isConnected) placeFloat(false); else closeFloat();
 }, true);
 window.addEventListener('resize', closeFloat);
+
+/* ---------- linked items popover (card pill) ---------- */
+// Lists an item's linked avatars/assets. Built for items with hundreds of links: rows render in chunks
+// (more on scroll), a filter box appears for longer lists, and a late or failed fetch never touches a newer panel.
+const RP_CHUNK = 60;
+const RP_FILTER_MIN = 8;
+function relPill(it) {
+  const n = it.related_count;
+  const label = plural(n, 'linked item', 'linked items');
+  return h('button', { type: 'button', class: 'st-rel tnum', tabindex: '-1', title: label + ' (click to list)', 'aria-label': label, 'aria-haspopup': 'dialog',
+    'aria-expanded': 'false', dataset: { fkey: 'rel:' + it.id } }, icon('link'), h('span', { text: String(n) }));
+}
+function openRelPop(anchor, it, { keyboard = false, restore = null } = {}) {
+  const key = 'rel:' + it.id;
+  const count = h('span', { class: 'count-pill tnum', text: String(it.related_count || 0) });
+  const search = h('input', { type: 'text', class: 'in sm', placeholder: 'Filter linked items', 'aria-label': 'Filter linked items',
+    autocomplete: 'off', spellcheck: 'false', maxlength: 80, hidden: true });
+  const list = h('div', { class: 'rp-list' }, h('div', { class: 'rp-msg', role: 'status' }, h('span', { class: 'spin' }), h('span', { text: 'Loading...' })));
+  const gridBtn = h('button', { type: 'button', class: 'btn ghost sm', hidden: true, onclick: () => { closeFloat(); searchFor('rel:' + it.id); } },
+    icon('filter'), h('span', { text: 'Show in grid' }));
+  const panel = h('div', { class: 'relpop', role: 'dialog', tabindex: '-1', 'aria-label': `Items linked to ${itemName(it)}` },
+    h('div', { class: 'rp-head' }, h('span', { class: 'rp-title', text: 'Linked items' }), count), search, list, h('div', { class: 'lp-foot' }, gridBtn));
+  if (!openFloat(anchor, panel, { key, restore: keyboard ? (restore || anchor) : null })) return;
+  const live = () => FP.el === panel;
+  const msg = (text) => h('div', { class: 'rp-msg', text });
+  const row = (m) => {
+    const b = h('button', { type: 'button', class: 'rp-row' + (m.is_adult ? ' adult' : ''), title: fullName(m),
+      onclick: () => { closeFloat(); openItem(m.id); } },
+      thumbImg(m.thumb_url, 'rp-th'),
+      h('span', { class: 'rp-t' }, h('span', { class: 'rp-name', text: itemName(m) }), shopName(m) ? h('span', { class: 'rp-shop', text: shopName(m) }) : null));
+    b.addEventListener('contextmenu', (e) => showMenu(e, itemMenu(m), { title: itemName(m), target: b }));
+    return b;
+  };
+  let groups = [], entries = [], shown = 0, moreBtn = null;
+  const rowCount = () => entries.filter((e) => e.m).length;
+  function more() {
+    moreBtn?.remove(); moreBtn = null;
+    const frag = document.createDocumentFragment();
+    let rows = 0;
+    while (shown < entries.length && rows < RP_CHUNK) {
+      const e = entries[shown++];
+      if (e.m) { frag.append(row(e.m)); rows++; } else frag.append(h('div', { class: 'rp-sub', text: e.sub }));
+    }
+    list.append(frag);
+    const left = entries.slice(shown).filter((e) => e.m).length;
+    if (left) {
+      moreBtn = h('button', { type: 'button', class: 'rp-more', text: `Show ${Math.min(RP_CHUNK, left)} more (${left.toLocaleString()} left)`,
+        onclick: () => { const at = list.querySelectorAll('.rp-row').length; more(); list.querySelectorAll('.rp-row')[at]?.focus({ preventScroll: true }); } });
+      list.append(moreBtn);
+    }
+  }
+  function draw() {
+    const q = search.value.trim().toLowerCase();
+    const hit = (m) => !q || [itemName(m), fullName(m), shopName(m) || '', String(m.id)].some((s) => s.toLowerCase().includes(q));
+    const both = groups.filter((g) => g.list.length).length > 1;
+    entries = [];
+    for (const g of groups) {
+      const ms = g.list.filter(hit);
+      if (!ms.length) continue;
+      if (both) entries.push({ sub: `${g.label} · ${ms.length.toLocaleString()}` });
+      for (const m of ms) entries.push({ m });
+    }
+    shown = 0; moreBtn = null;
+    list.replaceChildren();
+    list.scrollTop = 0;
+    if (!rowCount()) { list.append(msg(q ? 'No linked item matches.' : 'No linked items.')); return; }
+    more();
+  }
+  list.addEventListener('scroll', () => {
+    if (moreBtn && list.scrollTop + list.clientHeight > list.scrollHeight - 160) more();
+  }, { passive: true });
+  search.addEventListener('input', debounce(() => { if (live()) draw(); }, 120));
+  panel.addEventListener('keydown', (e) => {
+    const nav = [search, ...list.querySelectorAll('.rp-row, .rp-more')].filter((x) => !x.hidden);
+    const i = nav.indexOf(document.activeElement);
+    let n = -1;
+    if (e.key === 'ArrowDown') n = Math.min(nav.length - 1, i + 1);
+    else if (e.key === 'ArrowUp') n = i <= 0 ? 0 : i - 1;
+    else if ((e.key === 'Home' || e.key === 'End') && document.activeElement !== search) n = e.key === 'Home' ? 0 : nav.length - 1;
+    else if (e.key === 'Enter' && document.activeElement === search) { e.preventDefault(); list.querySelector('.rp-row')?.click(); return; }
+    else return;
+    e.preventDefault();
+    nav[n]?.focus({ preventScroll: false });
+  });
+  const ctl = new AbortController();
+  const stop = new MutationObserver(() => { if (!panel.isConnected) { ctl.abort(); stop.disconnect(); } });
+  stop.observe(document.body, { childList: true });
+  api('/api/items/' + ipath(it.id), { quiet: true, signal: ctl.signal }).then((d) => {
+    if (!live()) return;
+    const byName = (a, b) => itemName(a).localeCompare(itemName(b), undefined, { sensitivity: 'base', numeric: true });
+    groups = [{ label: 'Avatars', list: [...(d?.avatars || [])].sort(byName) }, { label: 'Assets', list: [...(d?.assets || [])].sort(byName) }];
+    const total = groups[0].list.length + groups[1].list.length;
+    count.textContent = total.toLocaleString();
+    // The card's count can lag behind (linked elsewhere, item hidden since): correct it in place.
+    if (total !== it.related_count) {
+      it.related_count = total;
+      const pill = anchor.classList?.contains('st-rel') ? anchor : null;
+      if (pill && total) { pill.lastChild.textContent = String(total); pill.setAttribute('aria-label', plural(total, 'linked item', 'linked items')); }
+    }
+    search.hidden = total < RP_FILTER_MIN;
+    gridBtn.hidden = !total;
+    draw();
+    placeFloat(false);
+    if (!search.hidden && !keyboard) search.focus({ preventScroll: true });
+    else if (keyboard) (search.hidden ? list.querySelector('.rp-row') : search)?.focus({ preventScroll: true });
+  }, (err) => {
+    if (!live() || err?.name === 'AbortError') return;
+    list.replaceChildren(msg('Could not load linked items.'));
+  });
+  if (keyboard) panel.focus({ preventScroll: true });
+}
 
 /* ---------- label picker ---------- */
 // Checkbox list of labels for one or more items. Every click applies at once.
@@ -1903,13 +2016,16 @@ function makeCell(it, idx) {
     : (it.size_bytes > 0 ? fmtBytes(it.size_bytes) + ' · ' : '') + plural(it.file_count, 'file', 'files');
   const name = itemName(it);
   const shop = shopName(it);
-  const a11y = [name, shop, files, it.favorite ? 'Favorite' : '', it.has_update ? 'Update available' : '', it.is_adult ? '18+' : ''].filter(Boolean).join(', ');
+  const rels = it.related_count > 0 ? plural(it.related_count, 'linked item', 'linked items') : '';
+  const a11y = [name, shop, files, rels, it.favorite ? 'Favorite' : '', it.has_update ? 'Update available' : '', it.is_adult ? '18+' : ''].filter(Boolean).join(', ');
   const card = h('article', { class: 'card', title: fullName(it) },
     thumb,
     h('div', { class: 'meta' },
       h('div', { class: 'name', text: name }),
       h('div', { class: 'shop', text: shop || '\u00a0' }),
-      h('div', { class: 'stat', text: files })));
+      h('div', { class: 'stat' },
+        h('span', { class: 'st-files', text: files }),
+        rels ? relPill(it) : null)));
   const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button', 'aria-label': a11y, dataset: { idx, id: it.id } }, card);
   li._lkey = cardLabelsKey(it);
   li._item = it;
@@ -2283,6 +2399,12 @@ function renderEmpty() {
 /* ---------- grid interaction ---------- */
 let selIdx = -1;
 el.grid.addEventListener('click', (e) => {
+  const pill = e.target.closest('.st-rel');
+  if (pill) {
+    const it = S.items[+pill.closest('.cell')?.dataset.idx];
+    if (it) openRelPop(pill, it, { keyboard: e.detail === 0, restore: pill.closest('.cell') });
+    return;
+  }
   const now = performance.now();
   if (now - popDismissedAt < 350 || now - ctxDismissedAt < 350 || now - floatDismissedAt < 350) return;
   const c = e.target.closest('.cell');
@@ -2323,7 +2445,11 @@ el.grid.addEventListener('contextmenu', (e) => {
   if (!it) return;
   if (SEL.size > 1 && SEL.has(it.id)) { showMenu(e, selMenu(), { title: `${SEL.size} selected`, target: c }); return; }
   const idx = +c.dataset.idx;
-  showMenu(e, itemMenu(it, { extra: [{ label: SEL.has(it.id) ? 'Deselect' : 'Select', icon: 'check', hint: 'Ctrl+click or Shift+click cards to select several.',
+  const peek = it.related_count > 0 && { label: 'List linked items', icon: 'link', run: () => {
+    const pill = c.querySelector('.st-rel');
+    openRelPop(pill && pill.offsetParent ? pill : c, it, { keyboard: !e.clientX && !e.clientY, restore: c });
+  } };
+  showMenu(e, itemMenu(it, { extra: [peek, { label: SEL.has(it.id) ? 'Deselect' : 'Select', icon: 'check', hint: 'Ctrl+click or Shift+click cards to select several.',
     run: () => { setPicked(idx, !SEL.has(it.id)); selAnchor = idx; renderSelBar(); } }] }), { title: itemName(it), target: c });
 });
 
@@ -2968,6 +3094,14 @@ const refreshOpen = debounce(async () => {
   } catch { /* ignore transient */ }
 }, 250);
 
+// Linking/unlinking changes the other item's count too; hidden items aren't counted.
+function bumpRelCount(id, by, from) {
+  if (from?.hidden) return;
+  const i = S.items.findIndex((x) => x.id === id);
+  if (i < 0) return;
+  S.items[i].related_count = Math.max(0, (S.items[i].related_count || 0) + by);
+  if (cells[i]) replaceCell(i);
+}
 function setDetail(d, rerender = true) {
   S.detail = d;
   if (rerender) renderModal(false);
@@ -3317,7 +3451,7 @@ function linkPicker(d) {
     if (!m || linked.has(m.id)) return;
     try {
       const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'add', target: m.id });
-      setDetail(r); toast('success', `Linked "${itemName(m)}".`);
+      setDetail(r); bumpRelCount(m.id, 1, r); toast('success', `Linked "${itemName(m)}".`);
     } catch { /* toasted */ }
   }
   const lookup = debounce(async () => {
@@ -3376,7 +3510,7 @@ function renderDetails() {
   // Linked items (relations), with the picker to add more.
   const unlinkItem = (m) => ['-', { label: 'Unlink from this item', icon: 'unlink', danger: true, run: async () => {
     if (!await confirmDialog('Unlink item?', `Remove the link between "${itemName(d)}" and "${itemName(m)}"?`, 'Unlink', true)) return;
-    try { const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'remove', target: m.id }); setDetail(r); toast('success', 'Unlinked.'); } catch { /* toasted */ }
+    try { const r = await post(`/api/items/${ipath(d.id)}/relations`, { action: 'remove', target: m.id }); setDetail(r); bumpRelCount(m.id, -1, r); toast('success', 'Unlinked.'); } catch { /* toasted */ }
   } }];
   const av = d.avatars || [], as = d.assets || [];
   const group = (label, list) => (list.length ? h('div', { class: 'rel-group' }, label ? h('div', { class: 'sublbl', text: label }) : null,
@@ -4029,6 +4163,7 @@ function secInterface() {
     uiToggle('Animate GIF thumbnails', 'Play animated thumbnails when hovering or selecting cards.', 'animGifs'),
     uiToggle('Show label pills on cards', 'Overlay assigned label pills at the bottom of card thumbnails.', 'cardLabels'),
     uiToggle('Show file info on cards', 'Display file count and total size beneath each card.', 'cardStats'),
+    uiToggle('Show linked item count on cards', 'Display how many related items (avatars or assets) each item is linked to.', 'cardRels'),
     h('div', { class: 'lbl sec', text: 'Text & language' }),
     field('English titles', 'Show translated English item and shop names when available.', switchEl(prefs.english, (v) => {
       setEnglish(v); flashSaved();
@@ -4047,7 +4182,8 @@ function secInterface() {
         size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap, english: DEFAULT_PREFS.english,
         cleanTitles: DEFAULT_PREFS.cleanTitles, descEn: DEFAULT_PREFS.descEn,
         cardTint: DEFAULT_PREFS.cardTint, cardGlow: DEFAULT_PREFS.cardGlow, animGifs: DEFAULT_PREFS.animGifs,
-        cardLabels: DEFAULT_PREFS.cardLabels, cardStats: DEFAULT_PREFS.cardStats, reduceMotion: DEFAULT_PREFS.reduceMotion,
+        cardLabels: DEFAULT_PREFS.cardLabels, cardStats: DEFAULT_PREFS.cardStats, cardRels: DEFAULT_PREFS.cardRels,
+        reduceMotion: DEFAULT_PREFS.reduceMotion,
       });
       savePrefs();
       applySize(prefs.size, false);
