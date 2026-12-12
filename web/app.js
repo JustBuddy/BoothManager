@@ -46,6 +46,7 @@ function h(tag, props, ...kids) {
 
 const ICONS = {
   search: 'M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z M20 20l-4-4',
+  history: 'M3 12a9 9 0 1 0 2.6-6.4L3 8 M3 3v5h5 M12 7v5l3 2',
   sync: 'M21 12a9 9 0 0 1-15.5 6.2L3 16 M3 12a9 9 0 0 1 15.5-6.2L21 8 M21 3v5h-5 M3 21v-5h5',
   download: 'M12 3v12 M7 10l5 5 5-5 M5 21h14',
   settings: 'M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 4v6 M9 14v6',
@@ -592,6 +593,14 @@ function setBar(b, done, total) {
   else { b.classList.remove('indet'); b.firstChild.style.width = pct(done, total) + '%'; }
 }
 function placeholder() { return h('div', { class: 'ph' }, icon('image')); }
+// A shop's round icon, or the shop glyph when there is none (or it fails to load).
+function shopIcon(url, cls) {
+  const src = imgSrc(url);
+  if (!src) return icon('shop', cls + ' ph');
+  const img = h('img', { class: cls, src, alt: '', decoding: 'async', draggable: 'false' });
+  img.addEventListener('error', () => img.replaceWith(icon('shop', cls + ' ph')), { once: true });
+  return img;
+}
 function thumbImg(url, cls = 'mini-th') {
   const src = imgSrc(url);
   if (!src) return h('div', { class: cls + ' ph' }, icon('image'));
@@ -632,7 +641,7 @@ function chipEditor({ values, onChange, placeholder, tagMode }) {
 /* ============================================================ top bar */
 const el = {
   top: $('#top'), q: $('#q'), qClear: $('#qClear'), qHelpBtn: $('#qHelpBtn'), qHelp: $('#qHelp'),
-  searchIc: $('#searchIc'), conn: $('#conn'),
+  searchIc: $('#searchIc'), qRecent: $('#qRecent'), conn: $('#conn'),
   syncBtn: $('#syncBtn'), syncMenuBtn: $('#syncMenuBtn'), syncMenu: $('#syncMenu'),
   syncStrip: $('#syncStrip'), syncStripInner: $('#syncStrip .ss-inner'),
   dlBtn: $('#dlBtn'), setBtn: $('#setBtn'),
@@ -682,9 +691,10 @@ function runSearch() {
   loadItems();
 }
 const runSearchDebounced = debounce(runSearch, 250);
-el.q.addEventListener('input', () => { el.qClear.hidden = !el.q.value; runSearchDebounced(); });
+el.q.addEventListener('input', () => { el.qClear.hidden = !el.q.value; runSearchDebounced(); noteTypedSearch(); });
 el.q.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { runSearch(); el.q.blur(); }
+  if (e.key === 'Enter') { runSearch(); noteSearch(S.q); el.q.blur(); }
+  else if (e.key === 'ArrowDown' && !el.q.value && openPop?.pop !== el.qRecent) { e.preventDefault(); openRecent(true); }
   else if (e.key === 'Escape') {
     if (openPop?.pop === el.qHelp) { closePop(); e.stopPropagation(); return; }
     if (el.q.value) { setQuery(''); } else el.q.blur();
@@ -692,6 +702,114 @@ el.q.addEventListener('keydown', (e) => {
   }
 });
 el.qClear.addEventListener('click', () => { setQuery(''); el.q.focus(); });
+el.q.addEventListener('blur', () => { if (el.q.value.trim() === S.q) noteSearch(S.q, { needHits: true }); });
+
+// Recent searches: the magnifier opens the last few finished searches to run again.
+// A search counts once it is finished: Enter, leaving the box, opening a result, 2.5 s without typing,
+// or one started by a click (tag, shop, linked items). Stays on this device only.
+const RECENT_KEY = 'bm.recentSearches';
+const RECENT_MAX = 8;
+let recent = [];
+try { recent = (JSON.parse(localStorage.getItem(RECENT_KEY) || '[]') || []).filter((x) => typeof x === 'string' && x.trim()).slice(0, RECENT_MAX); } catch { /* ignore */ }
+let recentAt = 0;
+function saveRecent() { try { localStorage.setItem(RECENT_KEY, JSON.stringify(recent)); } catch { /* ignore */ } }
+function noteSearch(q, { needHits = false } = {}) {
+  q = (q || '').trim();
+  if (!q || (needHits && !(S.loaded && S.total > 0))) return;
+  clearTimeout(typedTimer);
+  const low = q.toLowerCase();
+  const head = recent[0]?.toLowerCase();
+  if (head === low) { recentAt = Date.now(); return; }
+  // Still refining the last search ("manu" -> "manuka"): replace it rather than keep both.
+  const refining = head && Date.now() - recentAt < 60000 && (low.startsWith(head) || head.startsWith(low));
+  recent = [q, ...recent.slice(refining ? 1 : 0).filter((x) => x.toLowerCase() !== low)].slice(0, RECENT_MAX);
+  recentAt = Date.now();
+  saveRecent();
+  if (openPop?.pop === el.qRecent) renderRecent();
+}
+let typedTimer = 0;
+function noteTypedSearch() {
+  clearTimeout(typedTimer);
+  typedTimer = setTimeout(() => { if (el.q.value.trim() === S.q) noteSearch(S.q, { needHits: true }); }, 2500);
+}
+// "rel:123", "id:123" and "shop:..." read poorly as text: those rows show what they point at as a mini card
+// (the item, or the shop with its icon).
+const RECENT_REF_RE = /(?:^|\s)(rel|id|shop|author):(?:"([^"]+)"|(\S+))/i;
+const recentRefs = new Map(); // 'item:<id>' / 'shop:<name>' -> data, null when unknown, undefined while loading
+function recentRef(key, load) {
+  if (recentRefs.has(key)) return recentRefs.get(key);
+  recentRefs.set(key, undefined);
+  load().then((x) => x || null, () => null).then((x) => {
+    recentRefs.set(key, x);
+    if (recentRefs.size > 80) recentRefs.delete(recentRefs.keys().next().value);
+    if (openPop?.pop === el.qRecent) renderRecent();
+  });
+  return undefined;
+}
+const recentItem = (id) => S.items.find((x) => x.id === id) || recentRef('item:' + id, () =>
+  api('/api/items?' + new URLSearchParams({ q: 'id:' + quoteVal(id), adult: 'show' }), { quiet: true }).then((r) => r?.items?.find((x) => x.id === id)));
+const recentShop = (name) => recentRef('shop:' + name.toLowerCase(), () =>
+  api('/api/shops/lookup?' + new URLSearchParams({ name }), { quiet: true }));
+function recentLabel(q) {
+  const m = RECENT_REF_RE.exec(q);
+  const plain = () => [icon('history'), h('span', { class: 'rc-q', text: q })];
+  if (!m) return plain();
+  const op = m[1].toLowerCase(), val = m[2] ?? m[3];
+  const rest = (q.slice(0, m.index) + ' ' + q.slice(m.index + m[0].length)).trim();
+  const card = (th, name, kind) => [th, h('span', { class: 'rc-t' }, h('span', { class: 'rc-name', text: name }),
+    h('span', { class: 'rc-sub', text: rest ? `${kind} · ${rest}` : kind }))];
+  if (op === 'shop' || op === 'author') {
+    const s = recentShop(val);
+    if (!s) return plain();
+    const src = imgSrc(s.icon);
+    const th = src ? h('img', { class: 'rc-th rc-shop', src, alt: '', decoding: 'async', draggable: 'false' })
+      : h('div', { class: 'rc-th rc-shop ph' }, icon('shop'));
+    const name = (prefs.english && s.name_en) || s.name;
+    return card(th, name, s.items ? `Shop · ${plural(s.items, 'item', 'items')}` : 'Shop');
+  }
+  const it = recentItem(val);
+  if (!it) return plain();
+  return card(thumbImg(it.thumb_url, 'rc-th' + (it.is_adult ? ' adult' : '')), itemName(it), op === 'rel' ? 'Linked items' : 'Item');
+}
+function renderRecent() {
+  const pop = el.qRecent;
+  // Keep keyboard focus on the same row (or the one that took its place) when the list changes.
+  const focusIdx = [...pop.querySelectorAll('.rc-row')].indexOf(document.activeElement?.closest?.('.rc-row'));
+  const rows = recent.map((q) => h('div', { class: 'rc-row' },
+    h('button', { type: 'button', class: 'rc-go', title: q, onclick: () => { closePop(); noteSearch(q); searchFor(q); } },
+      ...recentLabel(q)),
+    h('button', { type: 'button', class: 'icon-btn sm', title: 'Remove from recent searches', 'aria-label': 'Remove "' + q + '" from recent searches',
+      onclick: () => { recent = recent.filter((x) => x !== q); saveRecent(); renderRecent(); } }, icon('x'))));
+  pop.replaceChildren(
+    h('div', { class: 'lbl', text: 'Recent searches' }),
+    ...(rows.length ? [
+      h('div', { class: 'rc-list' }, rows),
+      h('div', { class: 'rc-foot' }, h('button', { type: 'button', class: 'btn sm ghost',
+        onclick: () => { recent = []; saveRecent(); renderRecent(); el.searchIc.focus(); } }, 'Clear')),
+    ] : [h('p', { class: 'muted small rc-empty', text: 'Searches you run show up here.' })]));
+  if (focusIdx >= 0) {
+    const gos = pop.querySelectorAll('.rc-go');
+    (gos[Math.min(focusIdx, gos.length - 1)] || el.searchIc).focus();
+  }
+}
+function openRecent(keyboard) {
+  renderRecent();
+  if (openPop?.pop !== el.qRecent) togglePop(el.qRecent, el.searchIc);
+  if (keyboard) el.qRecent.querySelector('.rc-go')?.focus();
+}
+el.searchIc.addEventListener('click', (e) => {
+  if (openPop?.pop === el.qRecent) { closePop(); return; }
+  openRecent(e.detail === 0);
+});
+el.qRecent.addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+  const gos = [...el.qRecent.querySelectorAll('.rc-go')];
+  if (!gos.length) return;
+  e.preventDefault();
+  const i = gos.indexOf(document.activeElement.closest('.rc-row')?.querySelector('.rc-go'));
+  if (e.key === 'ArrowUp' && i <= 0) { closePop(); el.q.focus(); return; }
+  gos[Math.min(gos.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1))].focus();
+});
 function setQuery(v) {
   el.q.value = v; el.qClear.hidden = !v;
   S.q = v.trim();
@@ -2163,7 +2281,7 @@ function heroCell(it, idx) {
       h('div', { class: 'hero-eyebrow' }, h('span', { class: 'hero-tag', text: 'Avatar' }), h('span', { class: 'hero-hint', text: 'Best match for your search' })),
       h('h2', { class: 'hero-name', text: name }),
       subs.length ? h('div', { class: 'hero-sub', text: subs.join(' / ') }) : null,
-      shop ? h('div', { class: 'hero-shop' }, icon('shop'), h('span', { text: shop })) : null,
+      shop ? h('div', { class: 'hero-shop' }, shopIcon(it.shop_icon, 'hero-shop-ic'), h('span', { text: shop })) : null,
       h('div', { class: 'hero-chips' }, chips),
       heroStrip(it),
       h('div', { class: 'hero-acts' }, acts)));
@@ -2415,7 +2533,7 @@ function renderGrid() {
   step();
 }
 const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url', 'accent', 'is_avatar', 'is_adult', 'price',
-  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'hidden', 'delisted', 'related_count', 'display_name', 'labels', 'pinned', 'folder_missing'];
+  'wish_count', 'published_at', 'size_bytes', 'file_count', 'dl_state', 'has_update', 'favorite', 'hidden', 'delisted', 'related_count', 'display_name', 'labels', 'pinned', 'folder_missing', 'shop_icon'];
 // Left out of the JSON when empty, so a missing key means "none".
 const OPTIONAL_KEYS = ['short_name', 'short_name_ja', 'thumb_anim_url'];
 function patchCard(d) {
@@ -2601,6 +2719,7 @@ el.grid.addEventListener('contextmenu', (e) => {
 
 /* ---------- item actions (grid cards, linked tiles, item header) ---------- */
 function searchFor(q) {
+  noteSearch(q);
   if (S.openId !== null) { searchFromModal(q); return; }
   setQuery(q); window.scrollTo({ top: 0 });
 }
@@ -3189,6 +3308,7 @@ function stubDetail(id) {
 let openStubTimer = 0;
 async function openItem(id, { fromUrl = false } = {}) {
   id = String(id);
+  if (!fromUrl && S.q) noteSearch(S.q);
   buildItemModal();
   clearTimeout(openStubTimer);
   const wasOpen = S.openId !== null;
@@ -3352,7 +3472,7 @@ function renderHead() {
   const byParts = [];
   if (shop) {
     byParts.push(h('span', { class: 'by-shop' },
-      h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), h('b', { text: shop })),
+      h('button', { type: 'button', class: 'shop-link', title: 'Search this shop', onclick: () => searchFromModal('shop:' + quoteVal(d.shop_name || shop)) }, h('span', { class: 'by', text: 'by ' }), d.shop_icon ? shopIcon(d.shop_icon, 'by-shop-ic') : null, h('b', { text: shop })),
       d.shop_url ? extLink(d.shop_url, icon('external'), 'ext-mini', { title: `Open ${shop} on Booth`, 'aria-label': `Open ${shop} on Booth` }) : null));
   }
   for (const m of byMeta) { if (byParts.length) byParts.push(sep()); byParts.push(m); }
@@ -3386,6 +3506,7 @@ function renderHead() {
 }
 
 function searchFromModal(q) {
+  noteSearch(q);
   if (DP.open) closeDownloads();
   hideItem();
   S.q = q; el.q.value = q; el.qClear.hidden = !q;

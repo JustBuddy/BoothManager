@@ -52,6 +52,9 @@ pub struct Summary {
     /// Hidden by the scan because its folder is missing from Assets.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub folder_missing: bool,
+    /// The shop's cached icon (`/shops/icon/<subdomain>?v=...`), once downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shop_icon: Option<String>,
     pub delisted: bool,
     pub related_count: i64,
     /// The user's labels on the item (ids), in label order.
@@ -97,10 +100,11 @@ SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
        (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
           FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-       i.hidden, i.missing_hid
+       i.hidden, i.missing_hid, CASE WHEN sh.icon IS NOT NULL THEN sh.subdomain END, sh.icon_src
 FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
+LEFT JOIN shops sh ON sh.url = i.shop_url
 LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files GROUP BY item_id) lf ON lf.item_id = i.id
 LEFT JOIN (SELECT item_id,
               SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,
@@ -178,6 +182,10 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             favorite: r.get(19)?,
             hidden: r.get(35)?,
             folder_missing: r.get(36)?,
+            shop_icon: match (r.get::<_, Option<String>>(37)?, r.get::<_, Option<String>>(38)?) {
+                (Some(d), Some(src)) => Some(crate::shops::icon_path(&d, &src)),
+                _ => None,
+            },
             delisted: r.get(20)?,
             size_bytes: r.get(21)?,
             file_count: total + (lf_n - done).max(0),
@@ -248,10 +256,11 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
                     i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
                     (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
                        FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-                    i.hidden, i.missing_hid
+                    i.hidden, i.missing_hid, CASE WHEN sh.icon IS NOT NULL THEN sh.subdomain END, sh.icon_src
              FROM items i
              LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
              LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
+LEFT JOIN shops sh ON sh.url = i.shop_url
              LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files WHERE item_id IN ({ph}) GROUP BY item_id) lf ON lf.item_id = i.id
              LEFT JOIN (SELECT item_id,
                            SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,

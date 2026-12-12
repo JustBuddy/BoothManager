@@ -94,6 +94,7 @@ pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
         ],
     )?;
 
+    crate::shops::upsert_from_json(conn, &v)?;
     // Free items (and free variations on paid/gifted items) list their files in the JSON.
     sync_page_downloadables(conn, id, &v, true)?;
     Ok(())

@@ -17,6 +17,7 @@ mod names;
 mod query;
 mod relations;
 mod scan;
+mod shops;
 mod server;
 mod state;
 mod sync;
@@ -270,6 +271,7 @@ async fn start(args: Args) -> Result<Started> {
             app2.clear_idle_progress();
             app2.emit("item", serde_json::json!({ "id": "*" }));
             thumbs::generate_missing(app2.clone()).await;
+            tokio::spawn(shops::fetch_icons(app2.clone()));
             if app2.cfg().sync_on_start && app2.booth.has_cookie() {
                 sync::start(&app2, false);
             }

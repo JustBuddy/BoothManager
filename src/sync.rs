@@ -60,6 +60,7 @@ pub fn start(app: &AppRef, full: bool) -> bool {
         app.emit("item", serde_json::json!({ "id": "*" }));
         app.mark_status();
         tokio::spawn(crate::thumbs::generate_missing(app.clone()));
+        tokio::spawn(crate::shops::fetch_icons(app.clone()));
         crate::translate::spawn(&app);
     });
     true

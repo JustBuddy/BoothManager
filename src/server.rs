@@ -83,6 +83,8 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/labels/{id}", post(label_update))
         .route("/api/labels/{id}/delete", post(label_delete))
         .route("/api/facets", get(facets))
+        .route("/api/shops/lookup", get(shop_lookup))
+        .route("/shops/icon/{subdomain}", get(shop_icon))
         .route("/api/stats", get(stats))
         .route("/api/downloads", get(download_list))
         .route("/api/downloads/{action}", post(downloads_action))
@@ -177,7 +179,7 @@ async fn guard(req: Request, next: Next) -> Response {
         return (StatusCode::FORBIDDEN, "forbidden host").into_response();
     }
     let path = req.uri().path();
-    if path.starts_with("/api/") || path.starts_with("/thumbs/") || path.starts_with("/media/") {
+    if path.starts_with("/api/") || path.starts_with("/thumbs/") || path.starts_with("/media/") || path.starts_with("/shops/") {
         if let Some(sfs) = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
             if !matches!(sfs, "same-origin" | "none") {
                 return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
@@ -951,6 +953,35 @@ pub fn reveal(path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             let _ = open::that_detached(parent);
         }
+    }
+}
+
+async fn shop_lookup(State(app): State<AppRef>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let name = q.get("name").cloned().unwrap_or_default();
+    let found = tokio::task::spawn_blocking(move || {
+        let lang = app.lang();
+        crate::shops::lookup(&app.db(), &lang, &name)
+    })
+    .await
+    .map_err(|e| bad(&e.to_string()))??;
+    Ok(Json(found.unwrap_or(Value::Null)))
+}
+
+async fn shop_icon(State(app): State<AppRef>, Path(subdomain): Path<String>) -> Response {
+    if !crate::shops::valid_subdomain(&subdomain) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match crate::shops::icon(&app.db(), &subdomain) {
+        Ok(Some((bytes, mime))) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("image/jpeg"))),
+                // The URL carries ?v=<icon hash>, so a new icon gets a new URL.
+                (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

@@ -18,7 +18,7 @@
         <span>BoothManager</span>
       </a>
       <div class="search" role="search">
-        <span class="search-ic" id="searchIc"></span>
+        <button class="search-ic" id="searchIc" type="button" title="Recent searches" aria-label="Recent searches" aria-haspopup="true" aria-expanded="false" aria-controls="qRecent"></button>
         <input id="q" type="text" placeholder="Search your library  ( / )" autocomplete="off" spellcheck="false" aria-label="Search your library">
         <span class="q-tail" id="qTail">
           <span id="qCount" class="q-count tnum" aria-live="polite"></span>
@@ -26,6 +26,7 @@
           <button id="qHelpBtn" class="icon-btn sm" type="button" aria-label="Search help" aria-expanded="false" aria-controls="qHelp"></button>
         </span>
         <div id="qHelp" class="pop help-pop" hidden></div>
+        <div id="qRecent" class="pop recent-pop" hidden></div>
       </div>
       <div class="actions">
         <span id="conn" class="conn" hidden></span>

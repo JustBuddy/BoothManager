@@ -168,6 +168,12 @@ pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
             )?;
         }
         let meta_missing = row.as_ref().is_none_or(|(_, m)| m.is_none());
+        if !meta_missing {
+            // Shop profiles come from the saved page (applying it below records them too).
+            if let Some(raw) = &page_json {
+                let _ = crate::shops::upsert_from_raw(&db, raw);
+            }
+        }
 
         if let Some(d) = &descriptor {
             apply_descriptor(&db, id, d)?;

@@ -81,6 +81,12 @@ pub fn open(path: &Path) -> Result<Connection> {
             PRIMARY KEY(src, lang)
         );
         CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE IF NOT EXISTS shops(
+            url TEXT PRIMARY KEY, subdomain TEXT, name TEXT NOT NULL, icon_url TEXT, verified INTEGER NOT NULL DEFAULT 0,
+            icon BLOB, icon_mime TEXT, icon_src TEXT, icon_tried_at INTEGER, seen_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS shops_name ON shops(name COLLATE NOCASE);
+        CREATE INDEX IF NOT EXISTS shops_subdomain ON shops(subdomain);
         CREATE TABLE IF NOT EXISTS labels(
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL UNIQUE COLLATE NOCASE,

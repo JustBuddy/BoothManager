@@ -342,6 +342,15 @@ async function route(method, path, p, body) {
     startNext(); emit('item', { id: it.id }); pushStatus();
     return json(dlOut(d));
   }
+  if (method === 'GET' && path === '/api/shops/lookup') {
+    // Exact shop name (or translation) first, else the only shop containing the text. No icons in the mock.
+    const q = (p.get('name') || '').trim().toLowerCase();
+    const names = [...new Set(items.map((x) => x.shop_name))];
+    const en = (n) => items.find((x) => x.shop_name === n)?.shop_name_en;
+    let hit = q && names.find((n) => n.toLowerCase() === q || en(n)?.toLowerCase() === q);
+    if (!hit && q) { const some = names.filter((n) => (n + ' ' + (en(n) || '')).toLowerCase().includes(q)); if (some.length === 1) hit = some[0]; }
+    return json(hit ? { name: hit, name_en: en(hit) || null, icon: null, items: items.filter((x) => x.shop_name === hit).length } : null);
+  }
   if (method === 'GET' && path === '/api/facets') {
     const c = (list) => Object.entries(list.reduce((o, k) => ((o[k] = (o[k] || 0) + 1), o), {})).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count);
     return json({ shops: c(items.map((x) => x.shop_name)), tags: c(items.flatMap((x) => x.tags)) });
