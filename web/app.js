@@ -3669,7 +3669,10 @@ function renderDetails() {
     h('div', { class: 'rel-grid' }, list.map((m) => relTile(m, unlinkItem(m))))) : null);
   const both = av.length && as.length;
   const relTitle = both ? 'Linked items' : av.length ? 'Designed for' : as.length ? 'Compatible assets' : (d.is_avatar ? 'Compatible assets' : 'Designed for');
-  const linkedSec = dsec(relTitle, { count: av.length + as.length },
+  const linkedSec = dsec(relTitle, {
+    count: av.length + as.length,
+    action: av.length || as.length ? h('button', { type: 'button', class: 'btn sm ghost', onclick: () => searchFromModal('rel:' + d.id) }, 'Show all') : null,
+  },
     both ? [group('Designed for', av), group('Compatible assets', as)] : [group(null, av), group(null, as)],
     !av.length && !as.length ? h('p', { class: 'muted small', text: d.is_avatar ? 'No assets are linked to this avatar yet.' : 'Not linked to an avatar yet.' }) : null,
     d._stub ? null : linkPicker(d),
