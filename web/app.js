@@ -1724,7 +1724,7 @@ const segStatus = segmented('Status', [['all', 'All'], ['downloaded', 'Downloade
   ['updates', 'Updates'], ['favorites', 'Favorites'], ['delisted', 'Delisted'], ['custom', 'Custom'], ['hidden', 'Hidden']], 'status', () => loadItems());
 const segAdult = segmented('Adult content', [['show', 'Show'], ['hide', 'Hide'], ['only', 'Only']], 'adult', () => loadItems());
 const SORTS = [['library', 'Purchase order'], ['added', 'Date added'], ['name', 'Name'], ['published', 'Published'],
-  ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['shop', 'Shop'], ['label', 'Label']];
+  ['size', 'Size'], ['price', 'Price'], ['wishes', 'Wishes'], ['id', 'ID'], ['shop', 'Shop'], ['label', 'Label']];
 const selSort = h('select', { class: 'sel', 'aria-label': 'Sort by', onchange: () => { prefs.sort = selSort.value; savePrefs(); loadItems(); } },
   SORTS.map(([v, l]) => h('option', { value: v, text: l })));
 selSort.value = prefs.sort;
@@ -1801,19 +1801,40 @@ function setFiltBtn(show) {
   el.filtSlot.classList.toggle('show', show);
   el.filtSlot.inert = !show;
 }
+let draggingSize = false;
+sizeRange.addEventListener('pointerdown', () => { draggingSize = true; });
+const endSizeDrag = () => {
+  if (!draggingSize) return;
+  draggingSize = false;
+  if (filtersOut() && !filtersAbove) {
+    if (FP.el && el.filters.contains(FP.anchor)) closeFloat();
+    closePop();
+  }
+};
+window.addEventListener('pointerup', endSizeDrag);
+window.addEventListener('pointercancel', endSizeDrag);
 el.filtBtn.addEventListener('click', () => {
   if (filtersOut()) { closePop(); return; }
   filtersHome.style.height = filtersHome.getBoundingClientRect().height + 'px';
   el.filtPop.append(el.filters);
   togglePop(el.filtPop, el.filtBtn, () => {
+    const active = el.filters.contains(document.activeElement) ? document.activeElement : null;
     filtersHome.append(el.filters);
     filtersHome.style.height = '';
+    if (active?.isConnected) active.focus({ preventScroll: true });
     setFiltBtn(filtersAbove && !filtersHome.hidden);
   });
 });
 new IntersectionObserver(([e]) => {
   filtersAbove = !filtersHome.hidden && !e.isIntersecting && e.boundingClientRect.top < 100;
-  if (!filtersOut()) setFiltBtn(filtersAbove);
+  if (filtersOut()) {
+    if (!filtersAbove && !draggingSize) {
+      if (FP.el && el.filters.contains(FP.anchor)) closeFloat();
+      closePop();
+    }
+  } else {
+    setFiltBtn(filtersAbove);
+  }
 }, { rootMargin: '-90px 0px 0px 0px' }).observe(filtersHome);
 function updateFiltBadge() {
   const n = (prefs.type !== 'all') + (prefs.status !== 'all') + (prefs.adult !== 'show') + (prefs.labels?.length > 0);

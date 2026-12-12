@@ -470,6 +470,13 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         "size" => items.sort_by_key(|i| i.size_bytes),
         "price" => items.sort_by(|a, b| a.price_value.unwrap_or(-1.0).total_cmp(&b.price_value.unwrap_or(-1.0))),
         "wishes" => items.sort_by_key(|i| i.wish_count.unwrap_or(-1)),
+        // Booth items by numeric id; custom/local ids (non-numeric) by text, kept last below.
+        "id" => items.sort_by(|a, b| match (a.id.parse::<u64>(), b.id.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            _ => a.id.cmp(&b.id),
+        }),
         "shop" => items.sort_by_cached_key(|i| i.shop_name.clone().unwrap_or_default().to_lowercase()),
         "label" => {
             // Grouped by first label in label order, by name inside a group. "desc" is the default order,
@@ -489,6 +496,12 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     }
     if get("sort") == "label" {
         let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| !i.labels.is_empty());
+        a.extend(b);
+        items = a;
+    }
+    if get("sort") == "id" {
+        // keep non-Booth (custom/local) ids at the end in both directions
+        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.id.parse::<u64>().is_ok());
         a.extend(b);
         items = a;
     }

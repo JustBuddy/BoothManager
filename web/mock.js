@@ -178,7 +178,7 @@ function listItems(p) {
     return terms.every((t) => matches(it, t));
   }).map(summary);
   const sort = p.get('sort') || 'library', dir = p.get('order') === 'asc' ? 1 : -1;
-  const key = { library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.name_en || x.name).toLowerCase(), published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0, wishes: (x) => x.wish_count || 0, shop: (x) => (x.shop_name || '').toLowerCase() }[sort] || ((x) => x.library_order);
+  const key = { library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.name_en || x.name).toLowerCase(), published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0, wishes: (x) => x.wish_count || 0, id: (x) => (/^[0-9]+$/.test(x.id) ? Number(x.id) : Infinity), shop: (x) => (x.shop_name || '').toLowerCase() }[sort] || ((x) => x.library_order);
   rows.sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * dir);
   return { total: rows.length, items: rows };
 }
