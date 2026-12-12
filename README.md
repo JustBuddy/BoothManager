@@ -6,11 +6,11 @@
 
 A portable downloader and library manager for your BOOTH purchases.
 
-[![Latest release](https://img.shields.io/github/v/release/JustBuddy/BoothManager?include_prereleases&sort=semver&label=release)](https://github.com/JustBuddy/BoothManager/releases)
+[![Latest release](https://img.shields.io/github/v/release/JustBuddy/BoothManager?include_prereleases&sort=semver&label=release)](https://github.com/JustBuddy/BoothManager/releases/tag/v0.1.0-alpha.11)
 [![License: MIT](https://img.shields.io/github/license/JustBuddy/BoothManager)](LICENSE)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4)
 
-[Download](https://github.com/JustBuddy/BoothManager/releases) · [Features](#features) · [Getting started](#getting-started) · [FAQ](#faq) · [Building](#building-from-source)
+[Download](https://github.com/JustBuddy/BoothManager/releases/tag/v0.1.0-alpha.11) · [Features](#features) · [Getting started](#getting-started) · [FAQ](#faq) · [Building](#building-from-source)
 
 </div>
 
@@ -91,7 +91,7 @@ BoothManager brings two ideas together in one package: downloading your library,
 
 ## Getting started
 
-1. Download `BoothManager.exe` from the [Releases page](https://github.com/JustBuddy/BoothManager/releases).
+1. Download `BoothManager.exe` from the [Releases page](https://github.com/JustBuddy/BoothManager/releases/tag/v0.1.0-alpha.11).
 2. Put it in an empty folder and run it. The app isn't code-signed yet, so Windows may show a warning the first time; choose **More info → Run anyway**.
 3. In **Settings → Account**, paste your BOOTH session cookie:
    1. Log in at [booth.pm](https://booth.pm) in your browser.
