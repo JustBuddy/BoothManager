@@ -244,3 +244,4 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
 ### Static
 - `/` → UI. `/media/<item_id>/<path>` → files under `Assets/<item_id>/` (Range supported).
   `/thumbs/<item_id>.jpg` → generated square thumbnail (404 if none).
+  `/thumbs/img/<item_id>/<file>?s=mini|view` → cached 128×128 square JPEG (`mini`, default) or <=1600px JPEG (`view`, passes through GIFs and files <= 2 MB as-is) for carousel strips and large images.

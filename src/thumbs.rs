@@ -6,8 +6,23 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use rusqlite::{params, OptionalExtension};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SIZE: u32 = 400;
+const MINI_SIZE: u32 = 128;
+const VIEW_MAX: u32 = 1600;
+/// Only downscale carousel view images larger than this (keeps normal images & PNG transparency untouched).
+pub const VIEW_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Variant {
+    /// 128×128 square JPEG for the carousel thumbnail strip and blurred backdrop.
+    Mini,
+    /// Up to 1600px JPEG for huge (>2 MB) static images in the main carousel viewport.
+    View,
+}
 
 pub fn thumb_path(app: &AppRef, id: &str) -> PathBuf {
     app.paths.thumbs.join(format!("{}.jpg", safe(id)))
@@ -17,10 +32,110 @@ pub fn stamp_path(app: &AppRef, id: &str) -> PathBuf {
     app.paths.thumbs.join(format!("{}.v", safe(id)))
 }
 
-/// Deletes an item's thumbnail and its version stamp.
+/// Deletes an item's thumbnail, its version stamp, and any cached mini/view variants.
 pub fn remove(app: &AppRef, id: &str) {
+    let prefix = format!("{}__", safe(id));
     let _ = std::fs::remove_file(thumb_path(app, id));
     let _ = std::fs::remove_file(app.paths.thumbs.join(format!("{}.v", safe(id))));
+    if let Ok(rd) = std::fs::read_dir(&app.paths.thumbs) {
+        for e in rd.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn fnv1a(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for p in parts {
+        for &b in *p {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn variant_cache_path(app: &AppRef, id: &str, file: &str, variant: Variant, len: u64, mtime: u64) -> PathBuf {
+    let tag = match variant {
+        Variant::Mini => "m",
+        Variant::View => "v",
+    };
+    let h = fnv1a(&[file.as_bytes(), &len.to_le_bytes(), &mtime.to_le_bytes()]);
+    app.paths.thumbs.join(format!("{}__img_{tag}_{h:016x}.jpg", safe(id)))
+}
+
+fn to_rgb_on_dark(img: DynamicImage) -> image::RgbImage {
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        return rgb;
+    }
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    for (p, dst) in rgba.pixels().zip(out.pixels_mut()) {
+        let [r, g, b, a] = p.0;
+        if a == 255 {
+            *dst = image::Rgb([r, g, b]);
+        } else {
+            let af = a as u16;
+            let inv = 255 - af;
+            *dst = image::Rgb([
+                ((r as u16 * af + 0x0b * inv) / 255) as u8,
+                ((g as u16 * af + 0x0b * inv) / 255) as u8,
+                ((b as u16 * af + 0x0d * inv) / 255) as u8,
+            ]);
+        }
+    }
+    out
+}
+
+/// Generates a cached `Mini` (128×128 square) or `View` (<=1600px contain) JPEG for a local item image.
+pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant: Variant) -> Result<PathBuf> {
+    if out.exists() {
+        return Ok(out.to_path_buf());
+    }
+    let img = image::open(src_path).map_err(|e| anyhow!("{}: {e}", src_path.display()))?;
+    let (resized, quality) = match variant {
+        Variant::Mini => {
+            let (w, h) = img.dimensions();
+            let s = w.min(h);
+            let cropped = img.crop_imm((w - s) / 2, (h - s) / 2, s, s);
+            let r = if s > MINI_SIZE {
+                cropped.resize_exact(MINI_SIZE, MINI_SIZE, FilterType::Triangle)
+            } else {
+                cropped
+            };
+            (r, 82)
+        }
+        Variant::View => {
+            let (w, h) = img.dimensions();
+            let r = if w > VIEW_MAX || h > VIEW_MAX {
+                img.resize(VIEW_MAX, VIEW_MAX, FilterType::Triangle)
+            } else {
+                img
+            };
+            (r, 88)
+        }
+    };
+    let rgb = to_rgb_on_dark(resized);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
+    {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::new(f);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
+        rgb.write_with_encoder(enc)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        if !out.exists() {
+            return Err(e.into());
+        }
+    }
+    Ok(out.to_path_buf())
 }
 
 fn safe(id: &str) -> String {
@@ -133,4 +248,34 @@ pub async fn generate_missing(app: AppRef) {
     }
     while set.join_next().await.is_some() {}
     app.emit("item", serde_json::json!({ "id": "*" }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_mini_and_view_variants() {
+        let dir = std::env::temp_dir().join(format!("bm_thumbs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tall.png");
+        let img = image::RgbaImage::from_pixel(2000, 3000, image::Rgba([255, 255, 255, 0]));
+        img.save(&src).unwrap();
+
+        let mini = dir.join("mini.jpg");
+        ensure_variant(&src, &mini, Variant::Mini).unwrap();
+        let m = image::open(&mini).unwrap();
+        assert_eq!(m.dimensions(), (MINI_SIZE, MINI_SIZE));
+        let px = m.to_rgb8().get_pixel(0, 0).0;
+        assert!(px[0] < 25 && px[1] < 25 && px[2] < 25, "transparent pixels should composite onto dark bg, got {px:?}");
+
+        let view = dir.join("view.jpg");
+        ensure_variant(&src, &view, Variant::View).unwrap();
+        let v = image::open(&view).unwrap();
+        assert_eq!(v.dimensions().1, VIEW_MAX);
+        assert!(v.dimensions().0 < v.dimensions().1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

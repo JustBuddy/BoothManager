@@ -90,6 +90,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/import/inspect", get(import_inspect))
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
+        .route("/thumbs/img/{id}/{file}", get(thumb_img))
         .route("/thumbs/{file}", get(thumb))
         .nest_service("/media", assets)
         .route("/", get(|h: axum::http::HeaderMap| web_file("index.html", h)))
@@ -167,6 +168,91 @@ async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
             }
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// Serves a cached 128×128 mini thumbnail (`?s=mini`) or display-sized carousel preview (`?s=view`)
+/// for any local item image. For `view`, GIFs and files <= 2 MB are served as-is.
+async fn thumb_img(
+    State(app): State<AppRef>,
+    Path((id, file)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if id.is_empty()
+        || file.is_empty()
+        || id.contains(['/', '\\'])
+        || file.contains(['/', '\\'])
+        || id == "."
+        || id == ".."
+        || file == "."
+        || file == ".."
+        || !crate::items::is_image(&file)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let src_path = app.paths.item_dir(&id).join(&file);
+    let Ok(md) = tokio::fs::metadata(&src_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !md.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let variant = match q.get("s").map(String::as_str) {
+        Some("view") => crate::thumbs::Variant::View,
+        _ => crate::thumbs::Variant::Mini,
+    };
+    let len = md.len();
+    let is_gif = file.to_ascii_lowercase().ends_with(".gif");
+    if variant == crate::thumbs::Variant::View && (is_gif || len <= crate::thumbs::VIEW_THRESHOLD_BYTES) {
+        let ct = match file.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            _ => "image/jpeg",
+        };
+        return match tokio::fs::read(&src_path).await {
+            Ok(bytes) => ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        };
+    }
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let out = crate::thumbs::variant_cache_path(&app, &id, &file, variant, len, mtime);
+    // Lock-free cache hit.
+    if let Ok(bytes) = tokio::fs::read(&out).await {
+        return (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    let _permit = app.thumb_sem.acquire().await;
+    let out2 = out.clone();
+    let res = tokio::task::spawn_blocking(move || crate::thumbs::ensure_variant(&src_path, &out2, variant)).await;
+    match res {
+        Ok(Ok(path)) => match tokio::fs::read(&path).await {
+            Ok(bytes) => (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg"),
+                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        Ok(Err(e)) => {
+            eprintln!("thumb_img {id}/{file}: {e:#}");
+            StatusCode::NOT_FOUND.into_response()
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

@@ -2240,6 +2240,12 @@ function openViewer(images, start, onClose) {
 }
 
 const CAR_STRIP_MAX = 24;
+// Local item images (/media/<id>/<file>) use cached downscaled variants in the carousel strip,
+// backdrop, and main slides (for huge >2 MB images), while fullscreen/open-image keep originals.
+function carImgUrl(src, kind) {
+  const m = /^\/media\/([^/?#]+)\/([^/?#]+)$/.exec(src);
+  return m ? `/thumbs/img/${m[1]}/${m[2]}?s=${kind}` : src;
+}
 function makeCarousel() {
   const root = h('div', { class: 'car' });
   const stage = h('div', { class: 'car-stage' });
@@ -2256,6 +2262,8 @@ function makeCarousel() {
   const stripWrap = h('div', { class: 'car-strip-wrap' }, strip);
   root.append(stage, stripWrap);
   let imgs = [], idx = 0, drag = null, lastWheel = 0, bgCur = 0, bgToken = 0, bgSrc = null, bgFadeTimer = 0;
+  let cachedThumb = null, preloadTimer = 0;
+  const miniUrl = (i) => (i === 0 && cachedThumb && /^\/media\/[^/?#]+\/[^/?#]+$/.test(imgs[0]) ? cachedThumb : carImgUrl(imgs[i], 'mini'));
 
   // Bake the blur once onto a small 128x128 canvas and crossfade two layers via pure GPU opacity.
   function paintBg(canvas, im) {
@@ -2323,25 +2331,33 @@ function makeCarousel() {
   strip.addEventListener('scroll', updateStripEdges, { passive: true });
   if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => { centerThumb(false); updateStripEdges(); }).observe(strip);
 
-  function set(list) {
-    // Keep showing the previous first image (e.g. the thumbnail) until the new one has loaded.
+  function set(list, thumbUrl) {
+    clearTimeout(preloadTimer);
+    // Keep showing the item's stub thumbnail until the first full slide has loaded.
     const prevSrc = track.children[idx]?.firstChild?.getAttribute('src');
+    cachedThumb = thumbUrl ? imgSrc(thumbUrl) : null;
     imgs = (list || []).map(imgSrc).filter(Boolean);
     idx = 0;
     fill(track, ...imgs.map(() => h('div', { class: 'slide' }, h('img', { alt: '', draggable: 'false', decoding: 'async' }))));
-    if (prevSrc && track.firstChild) {
+    if (prevSrc && prevSrc === cachedThumb && track.firstChild) {
       const sl = track.firstChild;
       sl.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
       sl.firstChild?.addEventListener('load', () => { sl.style.backgroundImage = ''; }, { once: true });
     }
+    // Kick off the active slide before building the strip so it gets first network/server priority.
+    if (imgs.length && track.firstChild) {
+      const im0 = track.firstChild.firstChild;
+      im0.fetchPriority = 'high';
+      im0.src = carImgUrl(imgs[0], 'view');
+    }
     const useStrip = imgs.length >= 2 && imgs.length <= CAR_STRIP_MAX;
     root.classList.toggle('crowded', imgs.length > CAR_STRIP_MAX);
     if (useStrip) {
-      fill(strip, ...imgs.map((src, i) => h('button', {
+      fill(strip, ...imgs.map((_, i) => h('button', {
         type: 'button', class: 'car-th' + (i === 0 ? ' on' : ''), role: 'tab',
         'aria-selected': String(i === 0), 'aria-label': `Image ${i + 1} of ${imgs.length}`,
         onclick: () => goto(i),
-      }, h('img', { src, alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' }))));
+      }, h('img', { src: miniUrl(i), fetchpriority: 'low', alt: '', loading: 'lazy', decoding: 'async', draggable: 'false' }))));
       strip.scrollLeft = 0;
     } else {
       fill(strip);
@@ -2358,16 +2374,26 @@ function makeCarousel() {
     moveTimer = setTimeout(() => track.classList.remove('moving'), 450);
   }
   function render(smoothStrip = true) {
+    clearTimeout(preloadTimer);
     root.classList.toggle('none', !imgs.length);
     root.classList.toggle('single', imgs.length < 2);
     track.style.transition = '';
     track.style.transform = `translate3d(${-idx * 100}%,0,0)`;
     [...track.children].forEach((sl, i) => sl.classList.toggle('cur', i === idx));
-    for (let i = Math.max(0, idx - 1); i <= Math.min(imgs.length - 1, idx + 1); i++) {
-      const im = track.children[i].firstChild;
-      if (!im.getAttribute('src')) im.src = imgs[i];
+    if (imgs.length) {
+      const curIm = track.children[idx].firstChild;
+      if (!curIm.getAttribute('src')) curIm.src = carImgUrl(imgs[idx], 'view');
+      // Defer neighbor preloads until after the modal open/slide transition settles.
+      const curIdx = idx;
+      preloadTimer = setTimeout(() => {
+        for (const i of [curIdx - 1, curIdx + 1]) {
+          if (i < 0 || i >= imgs.length) continue;
+          const im = track.children[i]?.firstChild;
+          if (im && !im.getAttribute('src')) im.src = carImgUrl(imgs[i], 'view');
+        }
+      }, 220);
     }
-    setBg(imgs[idx] || null, track.children[idx]?.firstChild || null);
+    setBg(imgs.length ? miniUrl(idx) : null, strip.children[idx]?.firstChild || null);
     if (strip.children.length === imgs.length && imgs.length >= 2) {
       [...strip.children].forEach((b, i) => {
         b.classList.toggle('on', i === idx);
@@ -2447,7 +2473,7 @@ function makeCarousel() {
       imgs.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
     ]);
   });
-  return { el: root, set, go, goto, setAdult: (b) => root.classList.toggle('adult', !!b) };
+  return { el: root, set, go, goto, stop: () => clearTimeout(preloadTimer), setAdult: (b) => root.classList.toggle('adult', !!b) };
 }
 
 /* ============================================================ item modal */
@@ -2548,6 +2574,7 @@ function closeItem() {
 }
 function hideItem() {
   clearTimeout(openStubTimer);
+  M.car?.stop?.();
   if (S.openId === null) return;
   S.openId = null; S.detail = null;
   if (FP.key === 'item-labels') closeFloat();
@@ -2578,7 +2605,7 @@ function renderModal(full) {
   const renaming = M.head?.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
   if (full || !renaming) renderHead();
   const key = d.id + '|' + (d.images || []).join('|');
-  if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images); }
+  if (key !== M.imgKey) { M.imgKey = key; M.car.set(d.images, d.thumb_url); }
   M.car.setAdult(d.is_adult);
   M.dirtyFiles = true;
   const editing = M.pDetails.contains(document.activeElement) && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
