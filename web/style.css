@@ -378,7 +378,7 @@ body.adult-blur .cell.hero.adult:not(:hover):not(.sel):not(:focus-visible) .hero
 .hero-chip.ok .ic { color: var(--ok); }
 .hero-chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
 .hero-chip.acc { border-color: color-mix(in srgb, var(--hacc) 45%, transparent); background: color-mix(in srgb, var(--hacc) 14%, transparent); color: #fff; }
-.hero-strip { display: flex; gap: 6px; min-width: 0; overflow: hidden; margin-top: 2px; }
+.hero-strip { display: flex; gap: 6px; min-width: 0; overflow: hidden; padding-top: 2px; }
 .hero-tile {
   flex: none; width: 48px; height: 48px; padding: 0; border-radius: 9px; overflow: hidden; cursor: pointer; background: #0a0a0c;
   border: 1px solid rgba(255, 255, 255, 0.1); transition: transform 0.15s var(--ease), border-color 0.15s; animation: hero-tile-in 0.3s var(--ease) both;
