@@ -12,8 +12,28 @@ pub fn now() -> i64 {
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
+    let network = crate::config::is_network_path(path);
+    open_with(path, network).map_err(|e| {
+        if network {
+            e.context("the library is on a network drive, where only one BoothManager can use it at a time; close the other one first")
+        } else {
+            e
+        }
+    })
+}
+
+fn open_with(path: &Path, network: bool) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    if network {
+        // WAL's shared-memory index is a memory-mapped `-shm` file, which SMB can't serve
+        // (it stalls the whole system), and every transaction would also round-trip file locks.
+        // In exclusive locking mode SQLite keeps the WAL index in heap memory and holds its lock
+        // until the connection closes; the app uses one connection, so nothing is lost.
+        // Must run before the first access in WAL mode. The larger cache stays valid across
+        // transactions in this mode, so most reads never reach the network.
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA cache_size=-32768;")?;
+    }
     conn.execute_batch(
         r#"
         PRAGMA journal_mode=WAL;

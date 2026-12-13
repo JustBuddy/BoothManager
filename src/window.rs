@@ -216,10 +216,11 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
     };
     set_dark_window_brush(window.hwnd());
 
-    // Keep WebView2's profile inside the portable folder instead of next to the exe.
+    // Keep WebView2's profile inside the portable folder instead of next to the exe
+    // (or in %LOCALAPPDATA% when that folder is on a network drive, see `Paths::webview`).
     // External verification popups use a separate context so third-party cookies/storage stay isolated.
-    let mut ctx = WebContext::new(Some(app.paths.data.join("webview")));
-    let mut fetch_ctx = WebContext::new(Some(app.paths.data.join("webview-fetch")));
+    let mut ctx = WebContext::new(Some(app.paths.webview.join("webview")));
+    let mut fetch_ctx = WebContext::new(Some(app.paths.webview.join("webview-fetch")));
     let origin = url.trim_end_matches('/').to_string();
     let assets = app.paths.assets.clone();
     let nav_origin = origin.clone();

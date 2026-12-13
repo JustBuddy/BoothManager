@@ -65,6 +65,41 @@ pub fn is_unc_path(path: &Path) -> bool {
     )
 }
 
+/// True if `path` is on a network share, including a drive letter mapped to one.
+/// SQLite's WAL shared memory and WebView2 profiles both stall badly over SMB.
+pub fn is_network_path(path: &Path) -> bool {
+    if is_unc_path(path) {
+        return true;
+    }
+    // Canonicalizing resolves a mapped drive to `\\?\UNC\server\share\...`. Use the closest
+    // existing ancestor so this also works for a file or folder that isn't created yet.
+    // (Not `is_unc_path`: local canonical paths start with `\\?\C:\`, which its string check counts.)
+    path.ancestors().find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|c| {
+        matches!(
+            c.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    })
+}
+
+/// A per-library folder under `%LOCALAPPDATA%\BoothManager` for state that must stay on a local disk.
+fn local_profile_dir(root: &Path) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(PathBuf::from(base).join("BoothManager").join(root_instance_id(root)))
+}
+
+/// A stable id for a library folder, telling running instances (and their local profiles) apart.
+pub fn root_instance_id(root: &Path) -> String {
+    let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let s = canon.to_string_lossy().to_ascii_lowercase();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Everything BoothManager writes lives next to the executable:
 ///
 /// ```text
@@ -86,16 +121,25 @@ pub struct Paths {
     pub db: PathBuf,
     pub config: PathBuf,
     pub thumbs: PathBuf,
+    /// Parent of the WebView2 profiles: `database/`, or a local folder when the library is
+    /// on a network drive, since WebView2 stalls (and may corrupt its profile) on a share.
+    pub webview: PathBuf,
 }
 
 impl Paths {
     pub fn new(root: PathBuf) -> Result<Self> {
         let assets = root.join("Assets");
         let data = root.join("database");
+        let webview = if is_network_path(&root) {
+            local_profile_dir(&root).unwrap_or_else(|| data.clone())
+        } else {
+            data.clone()
+        };
         let p = Paths {
             db: data.join("library.db"),
             config: data.join("config.json"),
             thumbs: data.join("thumbs"),
+            webview,
             root,
             assets,
             data,
@@ -287,6 +331,16 @@ mod tests {
         assert!(is_unc_path(Path::new("//attacker/share")));
         assert!(!is_unc_path(Path::new(r"D:\BoothDownloader")));
         assert!(!is_unc_path(Path::new("/home/user/BoothDownloader")));
+    }
+
+    #[test]
+    fn detects_network_paths() {
+        assert!(is_network_path(Path::new(r"\\server\share\BoothManager")));
+        let local = std::env::temp_dir().join("bm-not-created-yet").join("database");
+        assert!(!is_network_path(&local));
+        let p = Paths::new(std::env::temp_dir().join(format!("bm-paths-{}", std::process::id()))).unwrap();
+        assert_eq!(p.webview, p.data);
+        let _ = std::fs::remove_dir_all(&p.root);
     }
 
     #[test]

@@ -205,6 +205,11 @@ async fn start(args: Args) -> Result<Started> {
     if let Some(p) = args.port.filter(|&p| p > 0) {
         cfg.port = p;
     }
+    // Hand over to a running instance of this library before touching its database, which that
+    // instance holds exclusively when the library is on a network drive.
+    if !args.is_command() && already_running(cfg.port, &config::root_instance_id(&paths.root)).await {
+        return Ok(Started::Existing(format!("http://127.0.0.1:{}/", cfg.port)));
+    }
     let conn = db::open(&paths.db).context("opening database/library.db")?;
     let app = App::new(paths, conn, cfg.clone());
     let _ = db::compact_fts(&app.db(), &app.lang());
