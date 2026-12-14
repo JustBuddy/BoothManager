@@ -21,7 +21,7 @@ static VERSION: LazyLock<Regex> = LazyLock::new(|| {
 static EMOJI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Extended_Pictographic}\u{FE0F}\u{200D}]").unwrap());
 static NOISE_JA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)オリジナル\s*3\s*D\s*(?:モデル|アバター)|オリジナル\s*モデル|オリジナル|3\s*D\s*(?:モデル|アバター)|VRChat\s*(?:向け|想定)|\S*対応|無料配布|無料|(?:男性|女性)?アバター|モデル|素体追加|素体|期間限定|セール|改変用?|フェイストラッキング",
+        r"(?i)オリジナル\s*3\s*D\s*(?:モデル|アバター)|オリジナル\s*モデル|オリジナル|3\s*D\s*(?:モデル|アバター)|VRChat\s*(?:向け|想定)|[^\s【】\[\]〈〉<>()（）/|:：「」『』\x22“”]*対応|無料配布|無料|(?:男性|女性)?アバター|モデル|素体追加|素体|期間限定|セール|改変用?|フェイストラッキング",
     )
     .unwrap()
 });
@@ -228,6 +228,10 @@ mod tests {
             ("Very Scary Ghost [とても怖い幽霊] v4!", None, "Very Scary Ghost"),
             ("+Head素体追加【オリジナル3Dモデル】Nakiya〈泣夜〉", None, "Nakiya"),
             ("GodBreaker", None, "GodBreaker"),
+            // "…対応" right after a bracket must not take the bracketed name with it.
+            ("【オリジナル3Dモデル】Rindo【Quest対応】", None, "Rindo"),
+            ("オリジナル3Dモデル「Manuka」Quest対応", None, "Manuka"),
+            ("Luna(PC/Quest対応)", None, "Luna"),
         ];
         for (name, en, want) in cases {
             assert_eq!(latin(name, *en), *want, "{name}");
@@ -243,5 +247,8 @@ mod tests {
         assert_eq!(native("森羅 オリジナル3Dモデル #Shinra3D"), "森羅");
         assert_eq!(native("+Head素体追加【オリジナル3Dモデル】Nakiya〈泣夜〉"), "泣夜");
         assert_eq!(native("GodBreaker"), "");
+        assert_eq!(native("オリジナル3Dモデル「マヌカ」Quest対応"), "マヌカ");
+        assert_eq!(native("VRChat向けオリジナル3Dモデル「ミュオン」Resonite対応"), "ミュオン");
+        assert_eq!(native("ルナ(PC/Quest対応)"), "ルナ");
     }
 }

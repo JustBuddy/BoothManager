@@ -243,8 +243,7 @@ async fn start(args: Args) -> Result<Started> {
         return Ok(Started::Done);
     }
     if let Some((folder, mode)) = &args.import {
-        let out = std::path::Path::new(folder);
-        let out = if out.join("BoothDownloaderOut").is_dir() { out.join("BoothDownloaderOut") } else { out.to_path_buf() };
+        let out = import::prepare(&app, folder)?;
         println!("Importing {} ({:?})…", out.display(), mode);
         let (app2, mode) = (app.clone(), *mode);
         let msg = tokio::task::spawn_blocking(move || import::run(&app2, &out, mode)).await??;

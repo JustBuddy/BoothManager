@@ -45,6 +45,20 @@ fn not_assets(app: &AppRef, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolves and validates the folder to import from. Every entry point (UI and command line) goes through this.
+pub fn prepare(app: &AppRef, path: &str) -> Result<PathBuf> {
+    let out = resolve(Path::new(path.trim().trim_matches('"')))?;
+    not_assets(app, &out)?;
+    Ok(out)
+}
+
+/// Refuses a transfer whose source and target overlap: moving a folder onto itself deletes every file in it.
+fn overlapping(src: &Path, dst: &Path) -> bool {
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (s, d) = (canon(src), canon(dst));
+    s.starts_with(&d) || d.starts_with(&s)
+}
+
 fn entries(out: &Path) -> Result<Vec<Entry>> {
     let zip_re = Regex::new(r"^(\d+)\.zip$").unwrap();
     let mut v = Vec::new();
@@ -82,8 +96,7 @@ fn drive_of(p: &Path) -> Option<String> {
 /// Describes what an import from `path` would do (shown before the user confirms).
 pub fn inspect(app: &AppRef, path: &str) -> Value {
     let res = (|| -> Result<Value> {
-        let out = resolve(Path::new(path.trim().trim_matches('"')))?;
-        not_assets(app, &out)?;
+        let out = prepare(app, path)?;
         let es = entries(&out)?;
         let folders = es.iter().filter(|e| matches!(e, Entry::Dir(..))).count();
         let zips = es.len() - folders;
@@ -113,8 +126,7 @@ pub fn inspect(app: &AppRef, path: &str) -> Value {
 
 /// Starts the import in the background (shares the sync slot so both never run at once).
 pub fn start(app: &AppRef, path: &str, mode: Mode) -> Result<bool> {
-    let out = resolve(Path::new(path.trim().trim_matches('"')))?;
-    not_assets(app, &out)?;
+    let out = prepare(app, path)?;
     {
         let mut s = app.sync.lock().unwrap();
         if s.running {
@@ -322,6 +334,9 @@ fn import_web_data(app: &AppRef, web: &Path) -> Result<usize> {
 
 /// Moves (rename when possible) or copies an item folder, merging into an existing one without overwriting.
 fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<()> {
+    if overlapping(src, dst) {
+        bail!("{} and {} overlap; refusing to import a folder onto itself", src.display(), dst.display());
+    }
     if mode == Mode::Move && !dst.exists() {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
@@ -481,4 +496,34 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
 
 pub fn parse_mode(s: &str) -> Mode {
     if s.eq_ignore_ascii_case("copy") { Mode::Copy } else { Mode::Move }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_moving_a_folder_onto_itself() {
+        let root = std::env::temp_dir().join(format!("bm-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let item = root.join("Assets").join("123");
+        fs::create_dir_all(item.join("Binary")).unwrap();
+        fs::write(item.join("Binary").join("Model.zip"), b"data").unwrap();
+
+        // `import <root>/Assets` used to reach here with src == dst and delete every file.
+        assert!(transfer_dir(&item, &item, Mode::Move).is_err());
+        assert!(transfer_dir(&root.join("Assets"), &item, Mode::Move).is_err());
+        assert!(transfer_dir(&item.join("Binary"), &item, Mode::Copy).is_err());
+        assert_eq!(fs::read(item.join("Binary").join("Model.zip")).unwrap(), b"data");
+
+        // A real import still works.
+        let src = root.join("BoothDownloaderOut").join("456");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"x").unwrap();
+        let dst = root.join("Assets").join("456");
+        transfer_dir(&src, &dst, Mode::Move).unwrap();
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"x");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

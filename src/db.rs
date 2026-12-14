@@ -91,7 +91,6 @@ fn open_with(path: &Path, network: bool) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS items_shop ON items(shop_name);
         CREATE INDEX IF NOT EXISTS items_shop_nocase ON items(shop_name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS items_shop_url ON items(shop_url);
-        CREATE INDEX IF NOT EXISTS items_hidden ON items(hidden);
         CREATE TABLE IF NOT EXISTS local_files(
             item_id TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
             PRIMARY KEY(item_id, name)
@@ -135,6 +134,9 @@ fn open_with(path: &Path, network: bool) -> Result<Connection> {
     add_column(&conn, "items", "missing_hid", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_page", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_card", "INTEGER NOT NULL DEFAULT 0")?;
+    // Indexes on added columns go after the migrations: a database from before the column was added would
+    // otherwise fail to open with "no such column".
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS items_hidden ON items(hidden);")?;
     Ok(conn)
 }
 
@@ -370,6 +372,40 @@ mod tests {
         assert_eq!(parse_price("€14"), (Some(14.0), Some("EUR".into())));
         assert_eq!(parse_price("£9.99"), (Some(9.99), Some("GBP".into())));
         assert_eq!(parse_price("USD 25"), (Some(25.0), Some("USD".into())));
+    }
+
+    #[test]
+    fn opens_a_database_from_the_first_release() {
+        let p = std::env::temp_dir().join(format!("bm-upgrade-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        {
+            // The 0.1.0-alpha.1 tables, before `hidden`, `display_name`, `missing_hid`, `in_page` and `in_card` existed.
+            let old = Connection::open(&p).unwrap();
+            old.execute_batch(
+                "CREATE TABLE items(
+                    id TEXT PRIMARY KEY, booth_id INTEGER, source TEXT NOT NULL DEFAULT 'local', name TEXT NOT NULL DEFAULT '',
+                    shop_name TEXT, shop_url TEXT, description TEXT, url TEXT, price TEXT, price_value REAL, price_currency TEXT,
+                    category_id INTEGER, category TEXT, is_adult INTEGER NOT NULL DEFAULT 0, is_avatar INTEGER NOT NULL DEFAULT 0,
+                    tags TEXT NOT NULL DEFAULT '[]', images TEXT NOT NULL DEFAULT '[]', variations TEXT NOT NULL DEFAULT '[]',
+                    wish_count INTEGER, published_at TEXT, library_order INTEGER, in_library INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL, meta_at INTEGER, delisted INTEGER NOT NULL DEFAULT 0, card_thumb TEXT, accent TEXT,
+                    thumb_src TEXT, thumb_v INTEGER NOT NULL DEFAULT 0, favorite INTEGER NOT NULL DEFAULT 0,
+                    note TEXT NOT NULL DEFAULT '', aliases TEXT NOT NULL DEFAULT '[]', image_bytes INTEGER NOT NULL DEFAULT 0,
+                    first_download_at INTEGER);
+                CREATE TABLE downloadables(
+                    id INTEGER PRIMARY KEY, item_id TEXT NOT NULL, label TEXT, filename TEXT, size INTEGER,
+                    bytes_done INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'available', error TEXT,
+                    removed INTEGER NOT NULL DEFAULT 0, is_new INTEGER NOT NULL DEFAULT 0, first_seen INTEGER NOT NULL,
+                    downloaded_at INTEGER, position INTEGER NOT NULL DEFAULT 0);
+                INSERT INTO items(id, name, added_at) VALUES('1', 'Old item', 1);",
+            )
+            .unwrap();
+        }
+        let conn = open(&p).expect("an old library must still open");
+        let hidden: i64 = conn.query_row("SELECT hidden FROM items WHERE id='1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(hidden, 0);
+        drop(conn);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

@@ -393,9 +393,44 @@ fn unique_name(dir: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
     unreachable!()
 }
 
+/// True if `name` is `preferred` or one of the `stem (n).ext` names `unique_name` derives from it.
+fn is_name_variant(name: &str, preferred: &str) -> bool {
+    if names_equal(name, preferred) {
+        return true;
+    }
+    let p = Path::new(preferred);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(preferred);
+    let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix(" (")) else { return false };
+    let Some(num) = rest.strip_suffix(ext.as_str()).and_then(|r| r.strip_suffix(')')) else { return false };
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Chooses the file name for a download into `dir`. `resume_from` is the name this download used before.
+fn pick_name(dir: &Path, preferred: &str, allow_untracked: bool, resume_from: Option<&str>, is_taken: &dyn Fn(&str) -> bool) -> String {
+    // This download's own `.part` from an earlier run (pause, retry, restart): keep its name so it resumes.
+    if let Some(prev) = resume_from {
+        if is_name_variant(prev, preferred) && !is_taken(prev) && !dir.join(prev).exists() && dir.join(format!("{prev}.part")).is_file() {
+            return prev.to_string();
+        }
+    }
+    if allow_untracked && dir.join(preferred).exists() && !dir.join(format!("{preferred}.part")).exists() && !is_taken(preferred) {
+        return preferred.to_string();
+    }
+    unique_name(dir, preferred, is_taken)
+}
+
 /// Atomically picks and reserves a unique filename for `id` in `downloadables` under the DB lock,
 /// preventing concurrent downloads for the same item from colliding on the same `.part` file.
-fn reserve_target_name(app: &AppRef, id: i64, item_id: &str, dir: &Path, preferred: &str, allow_untracked: bool) -> Result<(String, PathBuf)> {
+fn reserve_target_name(
+    app: &AppRef,
+    id: i64,
+    item_id: &str,
+    dir: &Path,
+    preferred: &str,
+    allow_untracked: bool,
+    resume_from: Option<&str>,
+) -> Result<(String, PathBuf)> {
     let db = app.db();
     let taken: Vec<String> = {
         let mut st = db.prepare(
@@ -405,11 +440,7 @@ fn reserve_target_name(app: &AppRef, id: i64, item_id: &str, dir: &Path, preferr
         v
     };
     let is_taken = |n: &str| taken.iter().any(|t| names_equal(t, n));
-    let final_name = if allow_untracked && dir.join(preferred).exists() && !dir.join(format!("{preferred}.part")).exists() && !is_taken(preferred) {
-        preferred.to_string()
-    } else {
-        unique_name(dir, preferred, &is_taken)
-    };
+    let final_name = pick_name(dir, preferred, allow_untracked, resume_from, &is_taken);
     db.execute("UPDATE downloadables SET filename=?2 WHERE id=?1", params![id, final_name])?;
     Ok((final_name.clone(), dir.join(&final_name)))
 }
@@ -443,9 +474,11 @@ fn update_live(app: &AppRef, id: i64, bytes: u64, size: Option<u64>, speed: f64)
 }
 
 async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
-    let (item_id, label): (String, Option<String>) = app
-        .db()
-        .query_row("SELECT item_id, label FROM downloadables WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (item_id, label, prev_name, mut prev_size):(String, Option<String>, Option<String>, Option<i64>) = app.db().query_row(
+        "SELECT item_id, label, filename, size FROM downloadables WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
     let dir = app.paths.item_dir(&item_id).join("Binary");
     tokio::fs::create_dir_all(&dir).await?;
     {
@@ -475,7 +508,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         if target.is_none() {
             let raw = file_name_from_url(&signed).or(label.clone()).unwrap_or_else(|| format!("download_{id}"));
             let name = sanitize_filename(&raw, &format!("download_{id}"));
-            target = Some(reserve_target_name(app, id, &item_id, &dir, &name, true)?);
+            target = Some(reserve_target_name(app, id, &item_id, &dir, &name, true, prev_name.as_deref())?);
         }
         let (name, path) = target.clone().unwrap();
         let part = dir.join(format!("{name}.part"));
@@ -519,6 +552,18 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         } else {
             resp.content_length()
         };
+        // A `.part` left by an earlier run belongs to a file of the size recorded then. If the server's file has a
+        // different size now (the creator replaced it), appending would corrupt it: start over.
+        if resumed {
+            if let (Some(prev), Some(now_total)) = (prev_size, total) {
+                if prev as u64 != now_total {
+                    drop(resp);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    last_err = anyhow!("file changed on the server, restarting");
+                    continue;
+                }
+            }
+        }
 
         // Same name already on disk and untracked: adopt it if the size matches.
         let (name, path, part) = if path.exists() {
@@ -528,7 +573,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
                 let _ = tokio::fs::remove_file(&part).await;
                 return finish(app, id, &item_id, &name, len);
             }
-            let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false)?;
+            let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false, None)?;
             target = Some((new_name.clone(), new_path.clone()));
             let new_part = dir.join(format!("{new_name}.part"));
             (new_name, new_path, new_part)
@@ -540,6 +585,8 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             let db = app.db();
             db.execute("UPDATE downloadables SET filename=?2, size=?3 WHERE id=?1", params![id, name, total.map(|t| t as i64)])?;
         }
+        // The `.part` now belongs to this size, so later retries in this call resume it.
+        prev_size = total.map(|t| t as i64);
 
         let mut file = if resumed {
             tokio::fs::OpenOptions::new().append(true).open(&part).await?
@@ -684,5 +731,43 @@ mod tests {
         let long_ext = format!("a.{}", "x".repeat(250));
         let clean = sanitize_filename(&long_ext, "dl");
         assert!(clean.len() <= 240 && clean.chars().count() <= 180);
+    }
+
+    #[test]
+    fn name_variants() {
+        assert!(is_name_variant("Model.zip", "Model.zip"));
+        assert!(is_name_variant("Model (2).zip", "Model.zip"));
+        assert!(is_name_variant("Model (12)", "Model"));
+        assert!(!is_name_variant("Model (x).zip", "Model.zip"));
+        assert!(!is_name_variant("Model ().zip", "Model.zip"));
+        assert!(!is_name_variant("Other.zip", "Model.zip"));
+        assert!(!is_name_variant("Model (1).rar", "Model.zip"));
+    }
+
+    #[test]
+    fn resumes_own_part_file() {
+        let dir = std::env::temp_dir().join(format!("bm-resume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let free = |_: &str| false;
+
+        // A paused or interrupted download left Model.zip.part: the next run continues it, not "Model (1).zip".
+        std::fs::write(dir.join("Model.zip.part"), b"half").unwrap();
+        assert_eq!(pick_name(&dir, "Model.zip", true, Some("Model.zip"), &free), "Model.zip");
+        // Without a record of owning it, the .part belongs to someone else.
+        assert_eq!(pick_name(&dir, "Model.zip", true, None, &free), "Model (1).zip");
+        // Another download of the same item holds that name.
+        assert_eq!(pick_name(&dir, "Model.zip", true, Some("Model.zip"), &|n: &str| n == "Model.zip"), "Model (1).zip");
+
+        // The same for a name that was already deduplicated.
+        std::fs::write(dir.join("Model (1).zip.part"), b"half").unwrap();
+        assert_eq!(pick_name(&dir, "Model.zip", true, Some("Model (1).zip"), &free), "Model (1).zip");
+        // A stored name for a different file (the server renamed it) is not resumed.
+        assert_eq!(pick_name(&dir, "New.zip", true, Some("Model.zip"), &free), "New.zip");
+        // The final file already exists next to the .part: never append to it.
+        std::fs::write(dir.join("Model.zip"), b"done").unwrap();
+        assert_eq!(pick_name(&dir, "Model.zip", false, Some("Model.zip"), &free), "Model (2).zip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
