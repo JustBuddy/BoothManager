@@ -205,16 +205,36 @@ async fn start(args: Args) -> Result<Started> {
     if let Some(p) = args.port.filter(|&p| p > 0) {
         cfg.port = p;
     }
-    // Hand over to a running instance of this library before touching its database, which that
-    // instance holds exclusively when the library is on a network drive.
-    if !args.is_command() && already_running(cfg.port, &config::root_instance_id(&paths.root)).await {
-        return Ok(Started::Existing(format!("http://127.0.0.1:{}/", cfg.port)));
-    }
+    // Bind the UI port (or hand over to an already running instance serving this same folder)
+    // BEFORE touching the database, which a running instance holds exclusively on a network drive.
+    // Trying `bind` first avoids a 2-second Windows loopback TCP connect refusal stall on every normal start.
+    let listener_and_port = if args.is_command() {
+        None
+    } else {
+        let mut found = None;
+        let mut inst_id: Option<String> = None;
+        for port in cfg.port..=cfg.port.saturating_add(19) {
+            match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(l) => {
+                    found = Some((l, port));
+                    break;
+                }
+                Err(_) => {
+                    let id = inst_id.get_or_insert_with(|| config::root_instance_id(&paths.root));
+                    if already_running(port, id).await {
+                        return Ok(Started::Existing(format!("http://127.0.0.1:{port}/")));
+                    }
+                }
+            }
+        }
+        Some(found.context("no free port to listen on")?)
+    };
+
     let conn = db::open(&paths.db).context("opening database/library.db")?;
     let app = App::new(paths, conn, cfg.clone());
-    let _ = db::compact_fts(&app.db(), &app.lang());
 
     if args.headless_sync {
+        let _ = db::compact_fts(&app.db(), &app.lang());
         headless_sync(app).await?;
         return Ok(Started::Done);
     }
@@ -232,21 +252,7 @@ async fn start(args: Args) -> Result<Started> {
         return Ok(Started::Done);
     }
 
-    // Bind the UI port (or hand over to an already running instance serving this same folder).
-    let mut listener = None;
-    for port in cfg.port..=cfg.port.saturating_add(19) {
-        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-            Ok(l) => {
-                listener = Some((l, port));
-                break;
-            }
-            Err(_) if port == cfg.port && already_running(port, &app.instance_id).await => {
-                return Ok(Started::Existing(format!("http://127.0.0.1:{port}/")));
-            }
-            Err(_) => continue,
-        }
-    }
-    let (listener, port) = listener.context("no free port to listen on")?;
+    let (listener, port) = listener_and_port.expect("listener bound for UI mode");
     let url = format!("http://127.0.0.1:{port}/");
 
     println!("BoothManager {}", env!("CARGO_PKG_VERSION"));
@@ -258,24 +264,32 @@ async fn start(args: Args) -> Result<Started> {
     spawn_status_pusher(&app);
     spawn_scheduler(&app);
 
-    // Initial local scan so the UI reflects the disk immediately.
+    // Initial local scan (and any one-time FTS compaction) in the background so the window opens immediately.
     {
         let app2 = app.clone();
         tokio::spawn(async move {
             let a = app2.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _ = db::compact_fts(&a.db(), &a.lang());
+                let before = a.db().total_changes();
                 if let Err(e) = scan::scan(&a, None) {
                     // Shown in the sync banner; a toast would be gone before the window connects.
                     eprintln!("scan: {e:#}");
                     a.sync.lock().unwrap().last_error = Some(format!("{e:#}"));
                 }
+                let changed = a.db().total_changes() != before;
                 let lang = a.lang();
-                let _ = relations::recompute(&a.db(), &lang);
+                let db = a.db();
+                if changed || db::kv_get(&db, "relations_at").is_none() {
+                    if relations::recompute(&db, &lang).is_ok() {
+                        let _ = db::kv_set(&db, "relations_at", &db::now().to_string());
+                    }
+                }
             })
             .await;
             app2.clear_idle_progress();
             app2.emit("item", serde_json::json!({ "id": "*" }));
-            thumbs::generate_missing(app2.clone()).await;
+            tokio::spawn(thumbs::generate_missing(app2.clone()));
             tokio::spawn(shops::fetch_icons(app2.clone()));
             if app2.cfg().sync_on_start && app2.booth.has_cookie() {
                 sync::start(&app2, false);

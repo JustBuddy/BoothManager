@@ -141,16 +141,13 @@ async fn media_guard(State(app): State<AppRef>, req: Request, next: Next) -> Res
         if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
             return StatusCode::FORBIDDEN.into_response();
         }
-        let assets = app.paths.assets.clone();
-        let full = assets.join(rel);
-        let contained = tokio::task::spawn_blocking(move || {
-            let Ok(canon_assets) = std::fs::canonicalize(&assets) else { return false };
-            match std::fs::canonicalize(&full) {
-                Ok(canon_full) => canon_full.starts_with(&canon_assets),
-                // Missing file -> let ServeDir return 404.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-                Err(_) => false,
-            }
+        let canon_assets = app.canon_assets.clone();
+        let full = app.paths.assets.join(rel);
+        let contained = tokio::task::spawn_blocking(move || match std::fs::canonicalize(&full) {
+            Ok(canon_full) => canon_full.starts_with(&canon_assets),
+            // Missing file -> let ServeDir return 404.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
         })
         .await
         .unwrap_or(false);

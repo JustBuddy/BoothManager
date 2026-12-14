@@ -68,28 +68,39 @@ pub fn variant_cache_path(app: &AppRef, id: &str, file: &str, variant: Variant, 
     app.paths.thumbs.join(format!("{}__img_{tag}_{h:016x}.jpg", safe(id)))
 }
 
+fn composite_rgba_on_dark(rgba: &image::RgbaImage) -> image::RgbImage {
+    let (w, h) = rgba.dimensions();
+    let mut out = image::RgbImage::new(w, h);
+    let src = rgba.as_raw();
+    let dst = out.as_mut();
+    for (p, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+        let a = p[3];
+        if a == 255 {
+            o[0] = p[0];
+            o[1] = p[1];
+            o[2] = p[2];
+        } else if a == 0 {
+            o[0] = 0x0b;
+            o[1] = 0x0b;
+            o[2] = 0x0d;
+        } else {
+            let af = a as u32;
+            let inv = 255 - af;
+            let div255 = |v: u32| -> u8 { ((v + 128 + ((v + 128) >> 8)) >> 8) as u8 };
+            o[0] = div255(p[0] as u32 * af + 0x0b * inv);
+            o[1] = div255(p[1] as u32 * af + 0x0b * inv);
+            o[2] = div255(p[2] as u32 * af + 0x0d * inv);
+        }
+    }
+    out
+}
+
 fn to_rgb_on_dark(img: DynamicImage) -> image::RgbImage {
     if let DynamicImage::ImageRgb8(rgb) = img {
         return rgb;
     }
     let rgba = img.into_rgba8();
-    let (w, h) = rgba.dimensions();
-    let mut out = image::RgbImage::new(w, h);
-    for (p, dst) in rgba.pixels().zip(out.pixels_mut()) {
-        let [r, g, b, a] = p.0;
-        if a == 255 {
-            *dst = image::Rgb([r, g, b]);
-        } else {
-            let af = a as u16;
-            let inv = 255 - af;
-            *dst = image::Rgb([
-                ((r as u16 * af + 0x0b * inv) / 255) as u8,
-                ((g as u16 * af + 0x0b * inv) / 255) as u8,
-                ((b as u16 * af + 0x0d * inv) / 255) as u8,
-            ]);
-        }
-    }
-    out
+    composite_rgba_on_dark(&rgba)
 }
 
 fn open_image_bounded(path: &std::path::Path) -> Result<DynamicImage> {
@@ -127,18 +138,8 @@ pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant
         return Ok(out.to_path_buf());
     }
     let img = open_image_bounded(src_path)?;
-    let (resized, quality) = match variant {
-        Variant::Mini => {
-            let (w, h) = img.dimensions();
-            let s = w.min(h);
-            let cropped = img.crop_imm((w - s) / 2, (h - s) / 2, s, s);
-            let r = if s > MINI_SIZE {
-                cropped.resize_exact(MINI_SIZE, MINI_SIZE, FilterType::Triangle)
-            } else {
-                cropped
-            };
-            (r, 82)
-        }
+    let (rgb, quality) = match variant {
+        Variant::Mini => (square_rgb(&img, MINI_SIZE), 82),
         Variant::View => {
             let (w, h) = img.dimensions();
             let r = if w > VIEW_MAX || h > VIEW_MAX {
@@ -146,10 +147,9 @@ pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant
             } else {
                 img
             };
-            (r, 88)
+            (to_rgb_on_dark(r), 88)
         }
     };
-    let rgb = to_rgb_on_dark(resized);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
     let write_res: Result<()> = (|| {
@@ -190,8 +190,14 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         return Ok(Some(out));
     }
     let src_path = app.paths.item_dir(id).join(&src);
-    let img = open_image_bounded(&src_path)?;
-    let thumb = to_rgb_on_dark(square(&img));
+    let accent = build_thumb_file(&src_path, &out, &stamp, v)?;
+    app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;
+    Ok(Some(out))
+}
+
+fn build_thumb_file(src_path: &std::path::Path, out: &std::path::Path, stamp: &std::path::Path, v: i64) -> Result<String> {
+    let img = open_image_bounded(src_path)?;
+    let thumb = square_rgb(&img, SIZE);
     let accent = accent_color(&thumb);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
@@ -206,23 +212,32 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = rename_with_retry(&tmp, &out) {
+    if let Err(e) = rename_with_retry(&tmp, out) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
-    std::fs::write(&stamp, v.to_string())?;
-    app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;
-    Ok(Some(out))
+    std::fs::write(stamp, v.to_string())?;
+    Ok(accent)
 }
 
-fn square(img: &DynamicImage) -> DynamicImage {
+fn square_rgb(img: &DynamicImage, target: u32) -> image::RgbImage {
     let (w, h) = img.dimensions();
     let s = w.min(h);
-    let cropped = img.crop_imm((w - s) / 2, (h - s) / 2, s, s);
-    if s > SIZE {
-        cropped.resize_exact(SIZE, SIZE, FilterType::CatmullRom)
+    let (x, y) = ((w - s) / 2, (h - s) / 2);
+    if let DynamicImage::ImageRgb8(rgb) = img {
+        let view = rgb.view(x, y, s, s);
+        if s > target {
+            return image::imageops::resize(&*view, target, target, FilterType::Triangle);
+        }
+        return view.to_image();
+    }
+    let view = img.view(x, y, s, s);
+    if s > target {
+        let resized = image::imageops::resize(&*view, target, target, FilterType::Triangle);
+        composite_rgba_on_dark(&resized)
     } else {
-        cropped
+        let cropped = view.to_image();
+        composite_rgba_on_dark(&cropped)
     }
 }
 
@@ -262,34 +277,66 @@ fn accent_color(img: &image::RgbImage) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// Generates missing thumbnails in the background (a few at a time).
+/// Generates missing thumbnails in the background (a few at a time) and batches accent DB updates.
 pub async fn generate_missing(app: AppRef) {
-    let ids: Vec<String> = {
+    let todo: Vec<(String, String, i64)> = {
         let db = app.db();
-        let mut st = match db.prepare("SELECT id FROM items WHERE thumb_src IS NOT NULL AND accent IS NULL") {
+        let mut st = match db.prepare("SELECT id, thumb_src, thumb_v FROM items WHERE thumb_src IS NOT NULL AND accent IS NULL") {
             Ok(s) => s,
             Err(_) => return,
         };
-        let v = st.query_map([], |r| r.get(0)).map(|m| m.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+        let v = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map(|m| m.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default();
         v
     };
-    if ids.is_empty() {
+    if todo.is_empty() {
         return;
     }
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let mut set = tokio::task::JoinSet::new();
-    for id in ids {
+    let mut updates: Vec<(String, String)> = Vec::with_capacity(todo.len());
+    for (id, src, v) in todo {
         let app2 = app.clone();
         set.spawn_blocking(move || {
-            if let Err(e) = ensure(&app2, &id) {
-                eprintln!("thumbnail {id}: {e}");
+            let out = thumb_path(&app2, &id);
+            let stamp = stamp_path(&app2, &id);
+            let src_path = app2.paths.item_dir(&id).join(&src);
+            match build_thumb_file(&src_path, &out, &stamp, v) {
+                Ok(accent) => Some((id, accent)),
+                Err(e) => {
+                    eprintln!("thumbnail {id}: {e}");
+                    None
+                }
             }
         });
         while set.len() >= workers {
-            set.join_next().await;
+            if let Some(Ok(Some(u))) = set.join_next().await {
+                updates.push(u);
+            }
         }
     }
-    while set.join_next().await.is_some() {}
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(u)) = res {
+            updates.push(u);
+        }
+    }
+    if !updates.is_empty() {
+        let app2 = app.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let db = app2.db();
+            if let Ok(tx) = db.unchecked_transaction() {
+                if let Ok(mut st) = tx.prepare("UPDATE items SET accent=?1 WHERE id=?2") {
+                    for (id, accent) in updates {
+                        let _ = st.execute(params![accent, id]);
+                    }
+                }
+                let _ = tx.commit();
+            };
+        })
+        .await;
+    }
     app.emit("item", serde_json::json!({ "id": "*" }));
 }
 

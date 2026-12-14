@@ -165,16 +165,22 @@ impl Booth {
     }
 
     /// Be polite to BOOTH: at most ~3 page/JSON requests per second across the whole app.
+    /// Reserves a slot under the lock and sleeps outside it so concurrent tasks aren't head-of-line blocked.
     async fn throttle(&self) {
-        let mut last = self.last_request.lock().await;
         let min = Duration::from_millis(350);
-        if let Some(prev) = *last {
-            let elapsed = prev.elapsed();
-            if elapsed < min {
-                tokio::time::sleep(min - elapsed).await;
-            }
+        let wait = {
+            let mut last = self.last_request.lock().await;
+            let now = Instant::now();
+            let slot = match *last {
+                Some(prev) if prev + min > now => prev + min,
+                _ => now,
+            };
+            *last = Some(slot);
+            slot.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
         }
-        *last = Some(Instant::now());
     }
 
     /// GET with retries on 429/5xx/network errors. `auth` sends the session cookie and disables redirects.

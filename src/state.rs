@@ -50,6 +50,7 @@ pub struct TranslateStatus {
 
 pub struct App {
     pub paths: Paths,
+    pub canon_assets: std::path::PathBuf,
     pub instance_id: String,
     db: Mutex<Connection>,
     pub config: RwLock<Config>,
@@ -60,6 +61,10 @@ pub struct App {
     pub logged_in: Mutex<Option<bool>>,
     pub downloads: Downloads,
     status_dirty: AtomicBool,
+    counts_dirty: AtomicBool,
+    counts_cache: Mutex<(i64, i64, i64, i64, i64)>,
+    adult_re_cache: RwLock<(Vec<String>, Option<regex::Regex>)>,
+    summary_cache: Mutex<Option<(u64, String, Vec<String>, Arc<Vec<crate::query::Summary>>)>>,
     pub translating: AtomicBool,
     /// Set when translation was requested while a run was busy: the run starts over afterwards.
     pub translate_again: AtomicBool,
@@ -77,8 +82,12 @@ impl App {
         let last_finished = crate::db::kv_get(&conn, "last_sync").and_then(|v| v.parse().ok());
         let update = crate::update::load_cached(&conn);
         let instance_id = crate::config::root_instance_id(&paths.root);
+        let canon_assets = std::fs::canonicalize(&paths.assets).unwrap_or_else(|_| paths.assets.clone());
+        let adult_re = crate::query::adult_regex(&config.adult_keywords);
+        let adult_kw = config.adult_keywords.clone();
         Arc::new(App {
             paths,
+            canon_assets,
             instance_id,
             db: Mutex::new(conn),
             config: RwLock::new(config),
@@ -89,6 +98,10 @@ impl App {
             logged_in: Mutex::new(None),
             downloads: Downloads::default(),
             status_dirty: AtomicBool::new(true),
+            counts_dirty: AtomicBool::new(true),
+            counts_cache: Mutex::new((0, 0, 0, 0, 0)),
+            adult_re_cache: RwLock::new((adult_kw, adult_re)),
+            summary_cache: Mutex::new(None),
             translating: AtomicBool::new(false),
             translate_again: AtomicBool::new(false),
             translate: Mutex::new(TranslateStatus::default()),
@@ -117,7 +130,44 @@ impl App {
         }
     }
 
+    pub fn adult_regex(&self) -> Option<regex::Regex> {
+        let kw = &self.config.read().unwrap().adult_keywords;
+        {
+            let guard = self.adult_re_cache.read().unwrap();
+            if guard.0 == *kw {
+                return guard.1.clone();
+            }
+        }
+        let re = crate::query::adult_regex(kw);
+        let mut guard = self.adult_re_cache.write().unwrap();
+        guard.0 = kw.clone();
+        guard.1 = re.clone();
+        re
+    }
+
+    /// Returns all item summaries, cached across unchanged DB states (keyed by SQLite's exact
+    /// `total_changes()` counter, target language, and adult keyword list).
+    pub fn cached_summaries(&self, db: &Connection, lang: &str) -> anyhow::Result<Arc<Vec<crate::query::Summary>>> {
+        let changes = db.total_changes();
+        let kw = self.config.read().unwrap().adult_keywords.clone();
+        {
+            let guard = self.summary_cache.lock().unwrap();
+            if let Some((c, l, k, items)) = guard.as_ref() {
+                if *c == changes && l == lang && *k == kw {
+                    return Ok(Arc::clone(items));
+                }
+            }
+        }
+        let adult = self.adult_regex();
+        let list = Arc::new(crate::query::summaries(db, lang, &adult, "", &[])?);
+        *self.summary_cache.lock().unwrap() = Some((changes, lang.to_string(), kw, Arc::clone(&list)));
+        Ok(list)
+    }
+
     pub fn emit(&self, name: &'static str, data: Value) {
+        if name == "item" {
+            self.counts_dirty.store(true, Ordering::Relaxed);
+        }
         let _ = self.events.send(Event { name, data });
     }
 
@@ -128,8 +178,13 @@ impl App {
     }
 
     pub fn item_changed(&self, id: &str) {
+        self.counts_dirty.store(true, Ordering::Relaxed);
         self.emit("item", json!({ "id": id }));
         self.mark_status();
+    }
+
+    pub fn mark_counts_dirty(&self) {
+        self.counts_dirty.store(true, Ordering::Relaxed);
     }
 
     pub fn mark_status(&self) {
@@ -186,30 +241,43 @@ impl App {
     }
 
     pub fn status(&self) -> Value {
-        let (items, updates, not_downloaded, failed, hidden) = {
-            let db = self.db();
-            let items: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE hidden=0", [], |r| r.get(0)).unwrap_or(0);
-            let hidden: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE hidden=1", [], |r| r.get(0)).unwrap_or(0);
-            let updates: i64 = db
-                .query_row(
-                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
-                     WHERE i.hidden=0 AND d.is_new=1 AND d.state NOT IN ('done','ignored') AND d.removed=0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let nd: i64 = db
-                .query_row(
-                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
-                     WHERE i.hidden=0 AND d.state IN ('available','failed') AND d.removed=0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let failed: i64 = db
-                .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0", [], |r| r.get(0))
-                .unwrap_or(0);
-            (items, updates, nd, failed, hidden)
+        let (items, updates, not_downloaded, failed, hidden) = if self.counts_dirty.swap(false, Ordering::AcqRel) {
+            let fresh = {
+                let db = self.db();
+                let (items, hidden): (i64, i64) = db
+                    .query_row(
+                        "SELECT COALESCE(SUM(CASE WHEN hidden=0 THEN 1 ELSE 0 END), 0),
+                                COALESCE(SUM(CASE WHEN hidden=1 THEN 1 ELSE 0 END), 0)
+                         FROM items",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((0, 0));
+                let updates: i64 = db
+                    .query_row(
+                        "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                         WHERE i.hidden=0 AND d.is_new=1 AND d.state NOT IN ('done','ignored') AND d.removed=0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let nd: i64 = db
+                    .query_row(
+                        "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                         WHERE i.hidden=0 AND d.state IN ('available','failed') AND d.removed=0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let failed: i64 = db
+                    .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0", [], |r| r.get(0))
+                    .unwrap_or(0);
+                (items, updates, nd, failed, hidden)
+            };
+            *self.counts_cache.lock().unwrap() = fresh;
+            fresh
+        } else {
+            *self.counts_cache.lock().unwrap()
         };
         let sync = self.sync.lock().unwrap().clone();
         let mut dl = self.downloads.summary();

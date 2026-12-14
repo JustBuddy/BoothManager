@@ -23,11 +23,11 @@ pub fn upsert_from_raw(conn: &Connection, raw: &str) -> Result<()> {
     upsert_from_json(conn, &serde_json::from_str(raw)?)
 }
 
-/// Adds the shop of a saved item page unless it is already known. Saved pages can be years apart,
-/// so letting each overwrite the profile would flip it between old names and icons on every scan
+/// Adds the shop of an already-parsed item JSON unless it is already known. Saved pages can be years
+/// apart, so letting each overwrite the profile would flip it between old names and icons on every scan
 /// (and refetch the icon); fresh pages go through `upsert_from_json`.
-pub fn insert_from_raw(conn: &Connection, raw: &str) -> Result<()> {
-    record(conn, &serde_json::from_str(raw)?, false)
+pub fn insert_from_json(conn: &Connection, v: &Value) -> Result<()> {
+    record(conn, v, false)
 }
 
 fn record(conn: &Connection, v: &Value, update: bool) -> Result<()> {
@@ -138,15 +138,19 @@ pub async fn fetch_icons(app: AppRef) {
         .collect::<Vec<_>>()
         .await;
     let db = app.db();
-    for (shop, icon_url, got) in fetched {
-        let _ = match got {
-            Some((bytes, mime)) => db.execute(
-                "UPDATE shops SET icon=?2, icon_mime=?3, icon_src=?4, icon_tried_at=?5 WHERE url=?1",
-                params![shop, bytes, mime, icon_url, now()],
-            ),
-            None => db.execute("UPDATE shops SET icon_tried_at=?2 WHERE url=?1", params![shop, now()]),
-        };
-    }
+    if let Ok(tx) = db.unchecked_transaction() {
+        let t = now();
+        for (shop, icon_url, got) in fetched {
+            let _ = match got {
+                Some((bytes, mime)) => tx.execute(
+                    "UPDATE shops SET icon=?2, icon_mime=?3, icon_src=?4, icon_tried_at=?5 WHERE url=?1",
+                    params![shop, bytes, mime, icon_url, t],
+                ),
+                None => tx.execute("UPDATE shops SET icon_tried_at=?2 WHERE url=?1", params![shop, t]),
+            };
+        }
+        let _ = tx.commit();
+    };
 }
 
 /// The cached icon of a shop by its Booth subdomain.

@@ -3,17 +3,27 @@
 use crate::db::now;
 use crate::state::AppRef;
 use anyhow::{anyhow, bail, Result};
-use regex::Regex;
 use rusqlite::params;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
-use std::sync::LazyLock;
 use std::time::Duration;
 
-static JA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Hiragana}\p{Katakana}\p{Han}]").unwrap());
+fn is_ja_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{309F}'
+            | '\u{30A0}'..='\u{30FF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{FF66}'..='\u{FF9F}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
 
 pub fn needs_translation(s: &str) -> bool {
-    JA.is_match(s)
+    s.chars().any(is_ja_char)
 }
 
 /// Translates everything that is missing for the configured target language. Safe to call any time:
@@ -185,44 +195,127 @@ async fn run(app: &AppRef) -> Result<u64> {
         .await;
     }
 
-    // Descriptions one by one (split into paragraph-sized pieces). One that fails is skipped and
-    // retried next run; several failures in a row mean the provider is down, so stop.
+    // Descriptions: batch multi-text requests for DeepL/Langbly (up to 10 descriptions / ~12k chars),
+    // or one-by-one for Google's free endpoint.
     let mut in_a_row = 0;
+    let mut desc_stored = 0u64;
     progress(app, "descriptions", done, total, failed);
-    for (src, id) in &long {
-        if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
-            break;
-        }
-        match translate_text(app, src, &lang).await {
-            Ok(out) if !out.trim().is_empty() => {
-                {
-                    let db = app.db();
-                    db.execute(
-                        "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
-                        params![src, lang, out, cfg.translate_provider, now()],
-                    )?;
-                    let _ = crate::db::reindex(&db, id, &lang);
-                }
-                stored += 1;
-                in_a_row = 0;
-                app.item_changed(id);
+    if matches!(cfg.translate_provider.as_str(), "deepl" | "langbly") {
+        let mut idx = 0usize;
+        while idx < long.len() {
+            if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
+                break;
             }
-            Ok(_) => failed += 1,
-            Err(e) => {
-                eprintln!("translate description of {id}: {e:#}");
-                failed += 1;
-                in_a_row += 1;
-                if in_a_row >= 3 {
-                    return Err(e);
+            // Group up to 10 descriptions whose total chunks stay within ~25 texts / 12k chars.
+            let mut batch_items: Vec<(&str, &str, usize)> = Vec::new();
+            let mut batch_chunks: Vec<String> = Vec::new();
+            let mut batch_chars = 0usize;
+            while idx < long.len() && batch_items.len() < 10 {
+                let (src, id) = &long[idx];
+                let pieces = split_text(src, 1500);
+                let chars: usize = pieces.iter().map(|p| p.chars().count()).sum();
+                if !batch_items.is_empty() && (batch_chunks.len() + pieces.len() > 25 || batch_chars + chars > 12_000) {
+                    break;
+                }
+                batch_items.push((src.as_str(), id.as_str(), pieces.len()));
+                batch_chunks.extend(pieces);
+                batch_chars += chars;
+                idx += 1;
+            }
+            let res = match cfg.translate_provider.as_str() {
+                "deepl" => deepl(app, &batch_chunks, &lang).await,
+                _ => langbly(app, &batch_chunks, &lang).await,
+            };
+            match res {
+                Ok(out_chunks) => {
+                    let mut pos = 0usize;
+                    let mut changed_ids = Vec::new();
+                    {
+                        let db = app.db();
+                        let tx = db.unchecked_transaction()?;
+                        let t_now = now();
+                        let mut st = tx.prepare(
+                            "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
+                        )?;
+                        for (src, id, count) in &batch_items {
+                            let mut combined = String::new();
+                            for (orig, tr) in batch_chunks[pos..pos + count].iter().zip(&out_chunks[pos..pos + count]) {
+                                combined.push_str(tr);
+                                if !tr.ends_with('\n') && orig.ends_with('\n') {
+                                    combined.push('\n');
+                                }
+                            }
+                            pos += count;
+                            if !combined.trim().is_empty() {
+                                st.execute(params![src, lang, combined, cfg.translate_provider, t_now])?;
+                                stored += 1;
+                                desc_stored += 1;
+                                changed_ids.push(*id);
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                        drop(st);
+                        tx.commit()?;
+                    }
+                    in_a_row = 0;
+                    for id in changed_ids {
+                        app.item_changed(id);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("translate batch descriptions: {e:#}");
+                    failed += batch_items.len() as u64;
+                    in_a_row += 1;
+                    if in_a_row >= 3 {
+                        return Err(e);
+                    }
                 }
             }
-        }
-        done += 1;
-        progress(app, "descriptions", done, total, failed);
-        // Keyed APIs rate-limit per minute; a short pause keeps a big backlog from hitting it.
-        if cfg.translate_provider != "google" {
+            done += batch_items.len();
+            progress(app, "descriptions", done, total, failed);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    } else {
+        for (src, id) in &long {
+            if !app.cfg().translate_enabled || app.translate_again.load(Ordering::SeqCst) {
+                break;
+            }
+            match translate_text(app, src, &lang).await {
+                Ok(out) if !out.trim().is_empty() => {
+                    {
+                        let db = app.db();
+                        db.execute(
+                            "INSERT OR REPLACE INTO translations(src, lang, text, provider, at) VALUES(?,?,?,?,?)",
+                            params![src, lang, out, cfg.translate_provider, now()],
+                        )?;
+                    }
+                    stored += 1;
+                    desc_stored += 1;
+                    in_a_row = 0;
+                    app.item_changed(id);
+                }
+                Ok(_) => failed += 1,
+                Err(e) => {
+                    eprintln!("translate description of {id}: {e:#}");
+                    failed += 1;
+                    in_a_row += 1;
+                    if in_a_row >= 3 {
+                        return Err(e);
+                    }
+                }
+            }
+            done += 1;
+            progress(app, "descriptions", done, total, failed);
+        }
+    }
+    if desc_stored > 0 {
+        let app2 = app.clone();
+        let lang2 = lang.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::db::reindex_all(&app2.db(), &lang2);
+        })
+        .await;
     }
     Ok(stored)
 }

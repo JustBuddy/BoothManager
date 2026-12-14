@@ -76,10 +76,6 @@ pub struct Summary {
     pub aliases: Vec<String>,
     #[serde(skip)]
     pub price_value: Option<f64>,
-    #[serde(skip)]
-    pub price_currency: Option<String>,
-    #[serde(skip)]
-    pub image_bytes: i64,
 }
 
 pub fn adult_regex(keywords: &[String]) -> Option<Regex> {
@@ -98,9 +94,8 @@ SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        COALESCE(d.total, 0), COALESCE(d.done, 0), COALESCE(d.active, 0), COALESCE(d.upd, 0),
        COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
        i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
-       (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
-          FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-       i.hidden, i.missing_hid, CASE WHEN sh.icon IS NOT NULL THEN sh.subdomain END, sh.icon_src
+       il.lbls,
+       i.hidden, i.missing_hid, CASE WHEN sh.icon_src IS NOT NULL THEN sh.subdomain END, sh.icon_src
 FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -114,27 +109,29 @@ LEFT JOIN (SELECT item_id,
            FROM downloadables GROUP BY item_id) d ON d.item_id = i.id
 LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE j.hidden = 0 GROUP BY r.src) rs ON rs.src = i.id
 LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE j.hidden = 0 GROUP BY r.dst) rd ON rd.dst = i.id
+LEFT JOIN (SELECT il.item_id, group_concat(il.label_id, ',' ORDER BY l.position, l.id) lbls
+           FROM item_labels il JOIN labels l ON l.id = il.label_id GROUP BY il.item_id) il ON il.item_id = i.id
 ";
 
 fn is_gif_path(s: &str) -> bool {
     let clean = s.split(['?', '#']).next().unwrap_or(s);
-    clean.to_ascii_lowercase().ends_with(".gif")
+    clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(".gif")
 }
 
-fn thumb_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> Option<String> {
-    if thumb_src.is_some() {
-        return Some(format!("/thumbs/{}.jpg?v={v}", enc(id)));
-    }
-    let remote: Vec<String> = serde_json::from_str(images).unwrap_or_default();
-    remote.into_iter().next().or_else(|| card.clone())
-}
-
-fn thumb_anim_url(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> Option<String> {
+fn thumb_urls(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> (Option<String>, Option<String>) {
     if let Some(src) = thumb_src {
-        return is_gif_path(src).then(|| format!("{}?v={v}", media_url(id, src)));
+        let thumb = Some(format!("/thumbs/{}.jpg?v={v}", enc(id)));
+        let anim = is_gif_path(src).then(|| format!("{}?v={v}", media_url(id, src)));
+        return (thumb, anim);
     }
-    let remote: Vec<String> = serde_json::from_str(images).unwrap_or_default();
-    remote.into_iter().next().or_else(|| card.clone()).filter(|u| is_gif_path(u))
+    let first = if images.len() > 2 {
+        serde_json::from_str::<Vec<String>>(images).ok().and_then(|v| v.into_iter().next())
+    } else {
+        None
+    }
+    .or_else(|| card.clone());
+    let anim = first.as_ref().filter(|u| is_gif_path(u)).cloned();
+    (first, anim)
 }
 
 fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql], adult: &Option<Regex>) -> Result<Vec<Summary>> {
@@ -161,18 +158,33 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
         } else {
             "partial"
         };
-        let tags: Vec<String> = serde_json::from_str(&r.get::<_, String>(28)?).unwrap_or_default();
+        let tags_raw: String = r.get(28)?;
+        let tags: Vec<String> = if tags_raw.len() > 2 { serde_json::from_str(&tags_raw).unwrap_or_default() } else { Vec::new() };
+        let aliases_raw: String = r.get(29)?;
+        let aliases: Vec<String> = if aliases_raw.len() > 2 { serde_json::from_str(&aliases_raw).unwrap_or_default() } else { Vec::new() };
         let thumb_v: i64 = r.get(8)?;
+        let (thumb_url, thumb_anim_url) = thumb_urls(&id, &thumb_src, thumb_v, &images, &card);
+        let source: String = r.get(2)?;
+        let name_en: Option<String> = r.get(4)?;
+        let is_avatar: bool = r.get(12)?;
+        let (short_name, short_name_ja) = if is_avatar && source != "custom" {
+            let n = crate::names::avatar_cached(&name, name_en.as_deref());
+            let sn = n.latin.clone().or_else(|| n.native.clone());
+            let sj = n.native.or(n.latin);
+            (sn, sj)
+        } else {
+            (None, None)
+        };
         Ok(Summary {
-            thumb_url: thumb_url(&id, &thumb_src, thumb_v, &images, &card),
-            thumb_anim_url: thumb_anim_url(&id, &thumb_src, thumb_v, &images, &card),
+            thumb_url,
+            thumb_anim_url,
             booth_id: r.get(1)?,
-            source: r.get(2)?,
-            name_en: r.get(4)?,
+            source,
+            name_en,
             shop_name: r.get(5)?,
             shop_name_en: r.get(6)?,
             accent: r.get(11)?,
-            is_avatar: r.get(12)?,
+            is_avatar,
             is_adult: is_adult_flag || adult.as_ref().is_some_and(|re| re.is_match(&name)),
             price: r.get(14)?,
             wish_count: r.get(15)?,
@@ -197,35 +209,26 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
                 .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
                 .unwrap_or_default(),
             display_name: r.get::<_, Option<String>>(33)?.filter(|s| !s.trim().is_empty()),
-            short_name: None,
-            short_name_ja: None,
+            short_name,
+            short_name_ja,
             pinned: false,
             tags,
-            aliases: serde_json::from_str(&r.get::<_, String>(29)?).unwrap_or_default(),
+            aliases,
             price_value: r.get(30)?,
-            price_currency: r.get(31)?,
-            image_bytes: r.get(32)?,
             name,
             id,
         })
     })?;
-    Ok(rows
-        .filter_map(|r| r.ok())
-        .map(|mut s| {
-            // Custom items keep the name their owner gave them.
-            if s.is_avatar && s.source != "custom" {
-                let n = crate::names::avatar(&s.name, s.name_en.as_deref());
-                s.short_name = n.latin.clone().or_else(|| n.native.clone());
-                s.short_name_ja = n.native.or(n.latin);
-            }
-            s
-        })
-        .collect())
+    Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
 pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
-    let sql = format!("{SUMMARY_SQL} {where_sql}");
-    let mut st = conn.prepare(&sql)?;
+    let sql = if where_sql.is_empty() {
+        std::borrow::Cow::Borrowed(SUMMARY_SQL)
+    } else {
+        std::borrow::Cow::Owned(format!("{SUMMARY_SQL} {where_sql}"))
+    };
+    let mut st = conn.prepare_cached(&sql)?;
     let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
     all_args.extend_from_slice(args);
     map_summary_rows(&mut st, all_args.as_slice(), adult)
@@ -256,7 +259,7 @@ fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: 
                     i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
                     (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
                        FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-                    i.hidden, i.missing_hid, CASE WHEN sh.icon IS NOT NULL THEN sh.subdomain END, sh.icon_src
+                    i.hidden, i.missing_hid, CASE WHEN sh.icon_src IS NOT NULL THEN sh.subdomain END, sh.icon_src
              FROM items i
              LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
              LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
@@ -352,10 +355,9 @@ fn fts_ids(conn: &Connection, text: &str) -> Result<HashSet<String>> {
 }
 
 pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Summary>> {
-    let adult_re = adult_regex(&app.cfg().adult_keywords);
     let lang = app.lang();
     let db = app.db();
-    let mut items = summaries(&db, &lang, &adult_re, "", &[])?;
+    let mut items = (*app.cached_summaries(&db, &lang)?).clone();
     let get = |k: &str| p.get(k).map(|s| s.as_str()).unwrap_or("");
 
     let terms = tokenize(get("q"));
@@ -489,11 +491,9 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
         "price" => items.sort_by(|a, b| a.price_value.unwrap_or(-1.0).total_cmp(&b.price_value.unwrap_or(-1.0))),
         "wishes" => items.sort_by_key(|i| i.wish_count.unwrap_or(-1)),
         // Booth items by numeric id; custom/local ids (non-numeric) by text, kept last below.
-        "id" => items.sort_by(|a, b| match (a.id.parse::<u64>(), b.id.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-            _ => a.id.cmp(&b.id),
+        "id" => items.sort_by_cached_key(|i| match i.id.parse::<u64>() {
+            Ok(x) => (0u8, x, String::new()),
+            Err(_) => (1u8, 0, i.id.clone()),
         }),
         "shop" => items.sort_by_cached_key(|i| i.shop_name.clone().unwrap_or_default().to_lowercase()),
         "label" => {
@@ -620,7 +620,7 @@ pub fn downloadable_json(app: &AppRef, r: &rusqlite::Row, item_id: &str) -> rusq
 }
 
 pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
-    let adult = adult_regex(&app.cfg().adult_keywords);
+    let adult = app.adult_regex();
     let lang = app.lang();
     let dir = app.paths.item_dir(id);
     let db = app.db();
@@ -727,67 +727,123 @@ pub fn downloadable(app: &AppRef, id: i64) -> Result<Value> {
 }
 
 pub fn stats(app: &AppRef) -> Result<Value> {
-    let adult = adult_regex(&app.cfg().adult_keywords);
     let lang = app.lang();
-    let db = app.db();
-    let items = summaries(&db, &lang, &adult, "", &[])?;
+    let mut total_items = 0usize;
+    let mut avatars = 0usize;
+    let mut custom = 0usize;
+    let mut image_bytes = 0i64;
+    let mut oldest_purchase_order: Option<i64> = None;
     let mut spent: HashMap<String, f64> = HashMap::new();
     let mut shops: HashMap<String, i64> = HashMap::new();
-    // Icon and translated name per shop name, for the Top shops list.
-    let mut shop_info: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut shop_urls: HashMap<String, String> = HashMap::new();
     let mut tags: HashMap<String, i64> = HashMap::new();
-    for i in &items {
-        // Gifts were paid for by someone else.
-        if !matches!(i.source.as_str(), "custom" | "free" | "manual" | "gift") {
-            // Shops set 9,999,999 JPY (Booth's maximum) to stop sales; that is not what anyone paid.
-            if let (Some(v), Some(c)) = (i.price_value.filter(|v| *v < 1_000_000.0), &i.price_currency) {
-                *spent.entry(c.clone()).or_default() += v;
+
+    let (total_bytes, file_count, downloaded, top_shops_raw) = {
+        let db = app.db();
+        {
+            let mut st = db.prepare_cached(
+                "SELECT source, is_avatar, price_value, price_currency, shop_name, shop_url, tags, image_bytes, library_order FROM items",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (source, is_avatar, pv, pc, shop_name, shop_url, tags_raw, ib, lo) = row;
+                total_items += 1;
+                if is_avatar {
+                    avatars += 1;
+                }
+                if source == "custom" {
+                    custom += 1;
+                }
+                image_bytes += ib;
+                if let Some(o) = lo {
+                    oldest_purchase_order = Some(oldest_purchase_order.map_or(o, |cur| cur.max(o)));
+                }
+                // Gifts were paid for by someone else.
+                if !matches!(source.as_str(), "custom" | "free" | "manual" | "gift") {
+                    // Shops set 9,999,999 JPY (Booth's maximum) to stop sales; that is not what anyone paid.
+                    if let (Some(v), Some(c)) = (pv.filter(|v| *v < 1_000_000.0), pc) {
+                        *spent.entry(c).or_default() += v;
+                    }
+                }
+                if let Some(s) = shop_name {
+                    *shops.entry(s.clone()).or_default() += 1;
+                    if let Some(u) = shop_url {
+                        shop_urls.entry(s).or_insert(u);
+                    }
+                }
+                if tags_raw.len() > 2 {
+                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&tags_raw) {
+                        for t in list {
+                            *tags.entry(t).or_default() += 1;
+                        }
+                    }
+                }
             }
         }
-        if let Some(s) = &i.shop_name {
-            *shops.entry(s.clone()).or_default() += 1;
-            let info = shop_info.entry(s.clone()).or_default();
-            if info.0.is_none() {
-                info.0.clone_from(&i.shop_icon);
-            }
-            if info.1.is_none() {
-                info.1.clone_from(&i.shop_name_en);
-            }
+        let total_bytes: i64 = db.query_row(
+            "SELECT COALESCE(SUM(lf.size), 0) FROM local_files lf JOIN items i ON i.id = lf.item_id",
+            [],
+            |r| r.get(0),
+        )?;
+        // Both counts are over Booth downloadables so "x of y files" compares like with like.
+        let (file_count, downloaded): (i64, i64) = db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN state='done' THEN 1 ELSE 0 END), 0) FROM downloadables WHERE removed=0 OR state='done'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let mut shop_vec: Vec<(String, i64)> = shops.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        shop_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        shop_vec.truncate(15);
+
+        let mut tr_st = db.prepare_cached("SELECT text FROM translations WHERE src=?1 AND lang=?2")?;
+        let mut sh_st = db.prepare_cached("SELECT subdomain, icon_src FROM shops WHERE url=?1 AND icon_src IS NOT NULL")?;
+        let mut top_shops = Vec::with_capacity(shop_vec.len());
+        for (name, count) in shop_vec {
+            let name_en: Option<String> = tr_st.query_row(params![&name, &lang], |r| r.get(0)).optional().ok().flatten();
+            let icon: Option<String> = shop_urls.get(&name).and_then(|u| {
+                sh_st
+                    .query_row([u], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)))
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|(d, src)| Some(crate::shops::icon_path(&d?, &src?)))
+            });
+            top_shops.push(json!({ "name": name, "count": count, "icon": icon, "name_en": name_en }));
         }
-        for t in &i.tags {
-            *tags.entry(t.clone()).or_default() += 1;
-        }
-    }
-    let top = |m: HashMap<String, i64>, n: usize| -> Vec<Value> {
-        let mut v: Vec<_> = m.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v.into_iter().take(n).map(|(name, count)| json!({"name": name, "count": count})).collect()
+        (total_bytes, file_count, downloaded, top_shops)
     };
-    // Both counts are over Booth downloadables so "x of y files" compares like with like.
-    let file_count: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE removed=0 OR state='done'", [], |r| r.get(0))?;
-    let downloaded: i64 = db.query_row("SELECT COUNT(*) FROM downloadables WHERE state='done'", [], |r| r.get(0))?;
-    let shop_n = shops.len();
-    let mut top_shops = top(shops, 15);
-    for s in &mut top_shops {
-        if let Some((icon, name_en)) = s["name"].as_str().and_then(|n| shop_info.get(n)) {
-            s["icon"] = json!(icon);
-            s["name_en"] = json!(name_en);
-        }
-    }
+
+    let mut tag_vec: Vec<(String, i64)> = tags.into_iter().collect();
+    tag_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let top_tags: Vec<Value> = tag_vec.into_iter().take(30).map(|(name, count)| json!({"name": name, "count": count})).collect();
+
     Ok(json!({
-        "items": items.len(),
-        "avatars": items.iter().filter(|i| i.is_avatar).count(),
-        "assets": items.iter().filter(|i| !i.is_avatar).count(),
-        "custom": items.iter().filter(|i| i.source == "custom").count(),
-        "total_bytes": items.iter().map(|i| i.size_bytes).sum::<i64>(),
-        "image_bytes": items.iter().map(|i| i.image_bytes).sum::<i64>(),
+        "items": total_items,
+        "avatars": avatars,
+        "assets": total_items - avatars,
+        "custom": custom,
+        "total_bytes": total_bytes,
+        "image_bytes": image_bytes,
         "file_count": file_count,
         "downloaded_files": downloaded,
         "spent": spent,
-        "shops": shop_n,
-        "top_shops": top_shops,
-        "top_tags": top(tags, 30),
-        "oldest_purchase_order": items.iter().filter_map(|i| i.library_order).max(),
+        "shops": shops.len(),
+        "top_shops": top_shops_raw,
+        "top_tags": top_tags,
+        "oldest_purchase_order": oldest_purchase_order,
     }))
 }
 

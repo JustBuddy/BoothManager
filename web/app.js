@@ -237,12 +237,16 @@ function savePrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs
 
 const S = {
   q: URLQ.get('q') || '',
-  items: [], total: 0, loaded: false, loadError: null,
+  items: [], indexById: new Map(), total: 0, loaded: false, loadError: null,
   ids: new Set(),
   status: null, settings: null,
   openId: null, detail: null,
   connected: false,
 };
+function rebuildItemIndex() {
+  S.indexById.clear();
+  for (let i = 0; i < S.items.length; i++) S.indexById.set(S.items[i].id, i);
+}
 
 // The full Booth title in the chosen language.
 const fullName = (it) => (prefs.english && it.name_en ? enTitle(it.name, it.name_en) : it.name) || it.id || '';
@@ -662,6 +666,12 @@ function applyUiPrefs() {
   b.toggle('no-card-stats', !prefs.cardStats);
   b.toggle('no-card-rels', !prefs.cardRels);
   b.toggle('reduce-motion', !!prefs.reduceMotion);
+  if (prefs.adultBlur) {
+    for (const vi of el.grid.querySelectorAll('.th-blur:not([src])')) {
+      const th = vi.closest('.thumb')?.querySelector('img.th');
+      if (th?.getAttribute('src') && vi.dataset.src) vi.src = vi.dataset.src;
+    }
+  }
   if (!prefs.animGifs) for (const c of el.grid.children) stopGif(c);
 }
 applyUiPrefs();
@@ -1536,8 +1546,8 @@ const sortLabelIds = (ids) => [...new Set(ids)].filter((id) => L.byId.has(id))
 function setItemLabels(it, ids) {
   const sorted = sortLabelIds(ids);
   it.labels = sorted;
-  const i = S.items.findIndex((x) => x.id === it.id);
-  if (i >= 0) { S.items[i].labels = sorted; updateCardLabels(i); }
+  const i = S.indexById.get(it.id);
+  if (i !== undefined) { S.items[i].labels = sorted; updateCardLabels(i); }
   if (S.detail?.id === it.id) { S.detail.labels = sorted; renderHead(); }
 }
 async function removeLabelFrom(it, l) {
@@ -2114,8 +2124,10 @@ function loadThumbImg(img) {
   img.addEventListener('error', () => { img.parentElement?.querySelector('.blur-veil')?.remove(); img.replaceWith(placeholder()); }, { once: true });
   img.src = img.dataset.src;
   if (img.complete && img.naturalWidth > 0) img.classList.add('loaded', 'instant');
-  const veilImg = img.parentElement?.querySelector('.th-blur');
-  if (veilImg && !veilImg.getAttribute('src')) veilImg.src = img.dataset.src;
+  if (prefs.adultBlur) {
+    const veilImg = img.parentElement?.querySelector('.th-blur');
+    if (veilImg && !veilImg.getAttribute('src')) veilImg.src = img.dataset.src;
+  }
 }
 const io = new IntersectionObserver((entries) => {
   for (const e of entries) {
@@ -2133,7 +2145,7 @@ function cardThumb(it) {
     thumb.append(img); io.observe(img);
     if (it.is_adult) {
       thumb.append(h('div', { class: 'blur-veil', 'aria-hidden': 'true' },
-        h('img', { class: 'th-blur', alt: '', decoding: 'sync', draggable: 'false', dataset: { src } })));
+        h('img', { class: 'th-blur', alt: '', decoding: 'async', draggable: 'false', dataset: { src } })));
     }
   } else thumb.append(placeholder());
   const tl = h('div', { class: 'bdgs tl' });
@@ -2468,13 +2480,14 @@ function renderGrid() {
     return;
   }
 
-  // Reconcile in place: keep surviving DOM nodes untouched, insert/refresh only what changed.
+  // Reconcile in place using an O(1) DOM cursor (avoids O(N^2) live HTMLCollection grid.children[i] lookups).
   grid.style.minHeight = '';
   let i = 0;
+  let cursor = grid.firstElementChild;
   const step = () => {
     if (token !== renderToken) return;
     const t0 = performance.now();
-    let created = 0;
+    let work = 0;
     const freshImgs = [];
     while (i < items.length) {
       const it = items[i];
@@ -2487,7 +2500,12 @@ function renderGrid() {
         cell.dataset.idx = String(i);
         cell.tabIndex = i === 0 ? 0 : -1;
         cell.classList.toggle('picked', SEL.has(it.id));
-        if (grid.children[i] !== cell) grid.insertBefore(cell, grid.children[i] || null);
+        if (cursor === cell) {
+          cursor = cursor.nextElementSibling;
+        } else {
+          grid.insertBefore(cell, cursor);
+          work++;
+        }
       } else {
         cell = makeCell(it, i);
         if (hit) {
@@ -2503,22 +2521,22 @@ function renderGrid() {
             const newVeil = cell.querySelector('.blur-veil');
             if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === oldImg.dataset.src) {
               newVeil.replaceWith(oldVeil);
-            } else if (newVeil) {
+            } else if (newVeil && prefs.adultBlur) {
               const vi = newVeil.querySelector('.th-blur');
               if (vi) vi.src = oldImg.dataset.src;
             }
           }
+          if (cursor === hit.cell) cursor = cursor.nextElementSibling;
           hit.cell.remove();
         }
-        grid.insertBefore(cell, grid.children[i] || null);
+        grid.insertBefore(cell, cursor);
         const newImg = cell.querySelector('img.th');
         if (newImg && !newImg.getAttribute('src')) freshImgs.push(newImg);
-        created++;
+        work++;
       }
       cells.push(cell);
       i++;
-      // Only yield to the next frame if we created many brand-new cards.
-      if (created >= 36 && (created & 3) === 0 && performance.now() - t0 >= 8) break;
+      if (work >= 36 && (work & 3) === 0 && performance.now() - t0 >= 8) break;
     }
     // Single batched read after all DOM inserts (no layout thrashing) so visible new cards load on frame 0.
     if (freshImgs.length) {
@@ -2537,8 +2555,8 @@ const SUMMARY_KEYS = ['name', 'name_en', 'shop_name', 'shop_name_en', 'thumb_url
 // Left out of the JSON when empty, so a missing key means "none".
 const OPTIONAL_KEYS = ['short_name', 'short_name_ja', 'thumb_anim_url'];
 function patchCard(d) {
-  const i = S.items.findIndex((x) => x.id === d.id);
-  if (i < 0) return;
+  const i = S.indexById.get(d.id);
+  if (i === undefined) return;
   const cur = S.items[i];
   let changed = false;
   const eq = (a, b) => (Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a || []) === JSON.stringify(b || []) : a === b);
@@ -2569,7 +2587,7 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
     if (e.name === 'AbortError') return;
     if (beforeRender) await beforeRender();
     if (ctl.signal.aborted) return;
-    S.loadError = e.message; S.loaded = true; S.items = []; S.total = 0;
+    S.loadError = e.message; S.loaded = true; S.items = []; S.indexById.clear(); S.total = 0;
     renderGrid(); renderEmpty(); updateCount();
     return;
   }
@@ -2580,9 +2598,10 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   S.loadError = null;
   for (const x of items) S.ids.add(x.id);
   if (same) {
-    items.forEach((x, i) => { if (JSON.stringify(x) !== JSON.stringify(S.items[i])) { S.items[i] = x; replaceCell(i); } });
+    items.forEach((x, i) => { if (!itemSummaryEq(x, S.items[i])) { S.items[i] = x; replaceCell(i); } });
   } else {
     S.items = items;
+    rebuildItemIndex();
     S.loaded = true;
     renderGrid();
     // Selected items that left the list (filter, search) are no longer selected.
@@ -3369,8 +3388,8 @@ const refreshOpen = debounce(async () => {
 // Linking/unlinking changes the other item's count too; hidden items aren't counted.
 function bumpRelCount(id, by, from) {
   if (from?.hidden) return;
-  const i = S.items.findIndex((x) => x.id === id);
-  if (i < 0) return;
+  const i = S.indexById.get(id);
+  if (i === undefined) return;
   S.items[i].related_count = Math.max(0, (S.items[i].related_count || 0) + by);
   if (cells[i]) replaceCell(i);
 }
@@ -4830,7 +4849,7 @@ function onDownloadEvent(e) {
   if (lastDl.get(e.id) !== e.state) {
     if (lastDl.size > 2000) lastDl.clear();
     lastDl.set(e.id, e.state);
-    if (e.item_id != null && S.items.some((x) => x.id === String(e.item_id))) { pendingCards.add(String(e.item_id)); flushCards(); }
+    if (e.item_id != null && S.indexById.has(String(e.item_id))) { pendingCards.add(String(e.item_id)); flushCards(); }
   }
 }
 function onItemEvent(e) {
@@ -4838,7 +4857,7 @@ function onItemEvent(e) {
   if (e.id === '*') { scheduleListReload(); if (S.openId !== null) refreshOpen(); return; }
   const id = String(e.id);
   if (S.openId === id) refreshOpen();
-  if (S.items.some((x) => x.id === id)) { pendingCards.add(id); flushCards(); }
+  if (S.indexById.has(id)) { pendingCards.add(id); flushCards(); }
   else scheduleListReload(1500);
 }
 

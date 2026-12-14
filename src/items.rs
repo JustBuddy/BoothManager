@@ -221,56 +221,97 @@ pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool>
 async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
     const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
     let dir = app.paths.item_dir(id);
-    for url in urls {
-        let Some(raw_name) = image_file_name(url) else { continue };
-        let Some(name) = crate::custom::safe_file_name(&raw_name).filter(|n| is_image(n)) else { continue };
-        let target = dir.join(&name);
-        if target.exists() {
-            continue;
-        }
-        let res = async {
-            let resp = app
-                .booth
-                .get_public(url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", true)
-                .await?
-                .error_for_status()?;
-            let ct = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let mut bytes = Vec::new();
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
-                    anyhow::bail!("image exceeds 30 MB limit");
+    let tasks: Vec<(String, String)> = urls
+        .iter()
+        .filter_map(|url| {
+            let raw_name = image_file_name(url)?;
+            let name = crate::custom::safe_file_name(&raw_name).filter(|n| is_image(n))?;
+            Some((url.clone(), name))
+        })
+        .collect();
+    futures_util::stream::iter(tasks)
+        .map(|(url, name)| {
+            let app = app.clone();
+            let dir = dir.clone();
+            async move {
+                let target = dir.join(&name);
+                if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                    return;
                 }
-                bytes.extend_from_slice(&chunk);
+                let res = async {
+                    let resp = app
+                        .booth
+                        .get_public(&url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", true)
+                        .await?
+                        .error_for_status()?;
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut bytes = Vec::new();
+                    let mut stream = resp.bytes_stream();
+                    while let Some(chunk) = stream.next().await {
+                        let chunk = chunk?;
+                        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
+                            anyhow::bail!("image exceeds 30 MB limit");
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if crate::custom::detect_image_ext(&bytes, &ct).is_none() {
+                        anyhow::bail!("response is not a supported image");
+                    }
+                    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+                    tokio::fs::write(&tmp, &bytes).await?;
+                    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(e.into());
+                    }
+                    anyhow::Ok(())
+                }
+                .await;
+                if let Err(e) = res {
+                    eprintln!("image {url}: {e}");
+                }
             }
-            if crate::custom::detect_image_ext(&bytes, &ct).is_none() {
-                anyhow::bail!("response is not a supported image");
-            }
-            let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-            tokio::fs::write(&tmp, &bytes).await?;
-            if let Err(e) = tokio::fs::rename(&tmp, &target).await {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(e.into());
-            }
-            anyhow::Ok(())
-        }
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<()>>()
         .await;
-        if let Err(e) = res {
-            eprintln!("image {url}: {e}");
+}
+
+/// Orders already-discovered image file names: Booth's order first, then extras sorted naturally.
+pub fn order_local_images(mut present: Vec<String>, remote: &[String]) -> Vec<String> {
+    present.sort_by_cached_key(|n| natural_key(n));
+    if remote.is_empty() || present.is_empty() {
+        return present;
+    }
+    let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
+    let mut picked: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(present.len());
+    for url in remote {
+        if let Some(n) = image_file_name(url) {
+            if present_set.contains(n.as_str()) && picked.insert(n.clone()) {
+                out.push(n);
+            }
         }
     }
+    if picked.is_empty() {
+        return present;
+    }
+    for n in present {
+        if !picked.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 /// Local gallery images in display order: Booth's order first, then any extra images sorted by name.
 pub fn local_images(dir: &Path, remote: &[String]) -> Vec<String> {
-    let mut present: Vec<String> = std::fs::read_dir(dir)
+    let present: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
@@ -279,17 +320,7 @@ pub fn local_images(dir: &Path, remote: &[String]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    present.sort_by_key(|n| natural_key(n));
-    let mut out = Vec::new();
-    for url in remote {
-        if let Some(n) = image_file_name(url) {
-            if let Some(pos) = present.iter().position(|p| *p == n) {
-                out.push(present.remove(pos));
-            }
-        }
-    }
-    out.extend(present);
-    out
+    order_local_images(present, remote)
 }
 
 /// Recomputes image_bytes and the thumbnail source after images changed.
@@ -299,9 +330,24 @@ pub fn update_image_info(app: &AppRef, id: &str) {
         .db()
         .query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))
         .unwrap_or_default();
-    let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
-    let local = local_images(&dir, &remote);
-    let bytes: u64 = local.iter().filter_map(|n| std::fs::metadata(dir.join(n)).ok()).map(|m| m.len()).sum();
+    let remote: Vec<String> = if images.len() > 2 { serde_json::from_str(&images).unwrap_or_default() } else { Vec::new() };
+    let mut present = Vec::new();
+    let mut bytes = 0u64;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if !name.starts_with('.') && is_image(&name) {
+                if let Ok(md) = e.metadata() {
+                    bytes += md.len();
+                }
+                present.push(name);
+            }
+        }
+    }
+    let local = order_local_images(present, &remote);
     let src = local.first().cloned();
     let db = app.db();
     let _ = db.execute(

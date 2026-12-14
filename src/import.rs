@@ -227,7 +227,7 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
 
     app.set_phase("scan", "Indexing imported items…", 0, imported.len() as u64);
     for (i, id) in imported.iter().enumerate() {
-        if let Err(e) = crate::scan::scan_item(app, id) {
+        if let Err(e) = crate::scan::scan_item_no_reindex(app, id) {
             eprintln!("scan {id}: {e:#}");
         }
         if i % 10 == 0 {
@@ -378,8 +378,10 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
         if ft.is_dir() {
             copy_tree(&from, &to, remove_src)?;
         } else if ft.is_file() {
-            let same = to.exists() && fs::metadata(&to)?.len() == e.metadata()?.len();
-            if !to.exists() {
+            let src_len = e.metadata()?.len();
+            let dst_len = fs::metadata(&to).ok().map(|m| m.len());
+            let same = dst_len == Some(src_len);
+            if dst_len.is_none() {
                 let tmp = import_tmp_path(&to);
                 let res = fs::copy(&from, &tmp).and_then(|_| fs::rename(&tmp, &to));
                 if let Err(err) = res {
@@ -387,7 +389,7 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
                     return Err(err);
                 }
             }
-            if remove_src && (same || fs::metadata(&to)?.len() == e.metadata()?.len()) {
+            if remove_src && (same || fs::metadata(&to)?.len() == src_len) {
                 fs::remove_file(&from)?;
             }
         }
@@ -415,6 +417,8 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
         bail!("Archive has too many entries ({})", z.len());
     }
     fs::create_dir_all(dst)?;
+    let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    created_dirs.insert(dst.to_path_buf());
     let mut total_bytes = 0u64;
     for i in 0..z.len() {
         let entry = z.by_index(i)?;
@@ -428,14 +432,18 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
         }
         let target = dst.join(rel);
         if entry.is_dir() {
-            fs::create_dir_all(&target)?;
+            if created_dirs.insert(target.clone()) {
+                fs::create_dir_all(&target)?;
+            }
             continue;
         }
         if target.exists() {
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+            if created_dirs.insert(parent.to_path_buf()) {
+                fs::create_dir_all(parent)?;
+            }
         }
         let remaining = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
         if remaining == 0 {
@@ -443,9 +451,12 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
         }
         let tmp = import_tmp_path(&target);
         let copied = {
-            let mut out = fs::File::create(&tmp)?;
+            let out = fs::File::create(&tmp)?;
+            let mut writer = io::BufWriter::with_capacity(256 * 1024, out);
             let mut limited = io::Read::take(entry, remaining.saturating_add(1));
-            io::copy(&mut limited, &mut out)
+            let n = io::copy(&mut limited, &mut writer)?;
+            io::Write::flush(&mut writer)?;
+            Ok::<u64, io::Error>(n)
         };
         match copied {
             Ok(n) if n <= remaining => {

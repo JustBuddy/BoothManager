@@ -410,10 +410,10 @@ body.reduce-motion .hero-card::after { display: none; }
 .th.loaded { opacity: 1; }
 .th.instant { transition: none; }
 .th-anim { transition: opacity 0.22s ease; }
-.blur-veil { display: none; position: absolute; inset: 0; z-index: 1; background: #0a0a0c; overflow: hidden; opacity: 1; pointer-events: none; transition: opacity 0.28s ease; will-change: opacity; }
+.blur-veil { display: none; position: absolute; inset: 0; z-index: 1; background: #0a0a0c; overflow: hidden; opacity: 1; pointer-events: none; transition: opacity 0.28s ease; }
 .th-blur { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(26px); transform: scale(1.12); }
 body.adult-blur .cell.adult .blur-veil { display: block; }
-body.adult-blur .cell.adult:hover .blur-veil, body.adult-blur .cell.adult.sel .blur-veil, body.adult-blur .cell.adult:focus-visible .blur-veil { opacity: 0; }
+body.adult-blur .cell.adult:hover .blur-veil, body.adult-blur .cell.adult.sel .blur-veil, body.adult-blur .cell.adult:focus-visible .blur-veil { opacity: 0; will-change: opacity; }
 .ph { display: grid; place-items: center; background: linear-gradient(135deg, #17171b, #101013); color: #34343b; }
 .thumb > .ph { position: absolute; inset: 0; }
 .ph .ic { width: 34%; height: 34%; stroke-width: 1.4; }

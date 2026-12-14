@@ -198,6 +198,7 @@ dependencies = [
 name = "boothmanager"
 version = "0.1.0-alpha.20"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "axum",
  "embed-resource",

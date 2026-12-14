@@ -4,13 +4,14 @@
 //! (ported from BoothDownloader-web) that looks for avatar names in the asset's title, tags and variations.
 //! Names the user set (Rename) and aliases count on both sides: as names of an avatar, and as text of an asset.
 
+use aho_corasick::AhoCorasick;
 use anyhow::Result;
 use regex::Regex;
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-const BODY_GROUPS: &[&str] = &["MameFriends", "MaruBody", "+Head", "Plushead", "Bodyset2", "NeoBody"];
+const BODY_GROUPS: &[&str] = &["mamefriends", "marubody", "+head", "plushead", "bodyset2", "neobody"];
 
 const FORBIDDEN: &[&str] = &[
     "vrchat", "vrc", "unity", "fbx", "avatar", "3d", "model", "quest", "pc", "original", "character", "boy",
@@ -33,17 +34,42 @@ static NOISE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)original 3d model|3d model|avatar|ver\.\S*|#\w+|\bchan\b|\bkun\b|\bvrc\b|\bquest\b|\bpc\b|compatible|\bset\b").unwrap()
 });
 static ITEM_LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"booth\.pm(?:/[\w-]+)?/items/(\d+)").unwrap());
-static CJK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{Hiragana}\p{Katakana}\p{Han}]").unwrap());
 
 fn norm(s: &str) -> String {
-    let lower: String = s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
-    let squashed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    squashed.replace("ou", "o")
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    if out.contains("ou") {
+        out.replace("ou", "o")
+    } else {
+        out
+    }
+}
+
+fn is_cjk_char(c: char) -> bool {
+    is_hiragana(c)
+        || is_katakana(c)
+        || matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{2FA1F}')
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(is_cjk_char)
 }
 
 fn usable(term: &str) -> bool {
     let t = term.trim();
-    if CJK.is_match(t) {
+    if has_cjk(t) {
         return t.chars().count() >= 2 && !FORBIDDEN_JA.contains(&t);
     }
     let n = norm(t);
@@ -52,7 +78,7 @@ fn usable(term: &str) -> bool {
 
 struct Avatar {
     id: String,
-    groups: Vec<&'static str>,
+    group_mask: u8,
     /// Latin terms (normalized, matched on word boundaries)
     latin: HashSet<String>,
     /// CJK terms (matched as substrings)
@@ -74,18 +100,19 @@ fn is_hiragana(c: char) -> bool {
 /// Before it, only と and の ("ルナとはや").
 const HIRA_SUFFIXES: &[&str] = &["ちゃん", "くん", "さん", "さま", "の", "と"];
 
-/// True when `t` occurs in `hay` as a word of its own: a katakana name without more katakana right before
-/// or after it, a hiragana name without more hiragana around it ("はや" is not in "もはや").
+#[cfg(test)]
 fn kana_word_in(hay: &str, t: &str) -> bool {
     let hira = t.chars().all(is_hiragana);
+    hay.match_indices(t).any(|(i, _)| kana_boundary_ok(hay, i, i + t.len(), hira))
+}
+
+fn kana_boundary_ok(hay: &str, start: usize, end: usize, hira: bool) -> bool {
     let same = |c: char| if hira { is_hiragana(c) } else { is_katakana(c) };
-    hay.match_indices(t).any(|(i, _)| {
-        let before = hay[..i].chars().next_back();
-        let rest = &hay[i + t.len()..];
-        let after_ok = !rest.chars().next().is_some_and(same) || (hira && HIRA_SUFFIXES.iter().any(|s| rest.starts_with(s)));
-        let before_ok = !before.is_some_and(same) || (hira && matches!(before, Some('と' | 'の')));
-        before_ok && after_ok
-    })
+    let before = hay[..start].chars().next_back();
+    let rest = &hay[end..];
+    let after_ok = !rest.chars().next().is_some_and(same) || (hira && HIRA_SUFFIXES.iter().any(|s| rest.starts_with(s)));
+    let before_ok = !before.is_some_and(same) || (hira && matches!(before, Some('と' | 'の')));
+    before_ok && after_ok
 }
 
 /// Hiragana-only names are often everyday words too ("はや", "もも"), so they only match as words.
@@ -101,7 +128,7 @@ fn add_user_term(av: &mut Avatar, raw: &str) {
     }
     if is_hiragana_word(a) {
         av.kana_words.insert(a.to_string());
-    } else if CJK.is_match(a) {
+    } else if has_cjk(a) {
         av.cjk.insert(a.to_string());
     } else {
         let n = norm(a);
@@ -114,15 +141,19 @@ fn add_user_term(av: &mut Avatar, raw: &str) {
 fn add_term(av: &mut Avatar, raw: &str) {
     let cleaned = NOISE.replace_all(raw, " ");
     let t = cleaned.trim().trim_matches(|c: char| !c.is_alphanumeric());
-    if !usable(t) {
-        return;
-    }
-    if is_hiragana_word(t) {
-        av.kana_words.insert(t.to_string());
-    } else if CJK.is_match(t) {
-        av.cjk.insert(t.to_string());
+    if has_cjk(t) {
+        if t.chars().count() >= 2 && !FORBIDDEN_JA.contains(&t) {
+            if is_hiragana_word(t) {
+                av.kana_words.insert(t.to_string());
+            } else {
+                av.cjk.insert(t.to_string());
+            }
+        }
     } else {
-        av.latin.insert(norm(t));
+        let n = norm(t);
+        if n.len() > 2 && !n.split(' ').all(|w| FORBIDDEN.contains(&w) || w.len() <= 2) {
+            av.latin.insert(n);
+        }
     }
 }
 
@@ -164,21 +195,26 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
     };
     let avatar_ids: HashSet<&str> = rows.iter().filter(|r| r.is_avatar).map(|r| r.id.as_str()).collect();
 
-    type AvatarTerms = (String, Vec<String>, Vec<String>, Vec<String>, Vec<String>, Vec<String>);
-    let mut avatars: Vec<AvatarTerms> = Vec::new();
+    let mut avatar_list: Vec<String> = Vec::new();
+    let mut group_to_avatars: [Vec<usize>; 6] = Default::default();
+    let mut latin_single_idx: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut latin_multi_map: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut cjk_map: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut kana_map: HashMap<String, Vec<usize>> = HashMap::new();
+
     for r in rows.iter().filter(|r| r.is_avatar) {
-        let mut av = Avatar { id: r.id.clone(), groups: vec![], latin: HashSet::new(), cjk: HashSet::new(), kana_words: HashSet::new() };
+        let mut av = Avatar { id: r.id.clone(), group_mask: 0, latin: HashSet::new(), cjk: HashSet::new(), kana_words: HashSet::new() };
         let hay = format!("{} {} {}", r.name, r.name_en.as_deref().unwrap_or(""), r.tags.join(" ")).to_lowercase();
-        for g in BODY_GROUPS {
-            if hay.contains(&g.to_lowercase()) {
-                av.groups.push(g);
+        for (gi, g) in BODY_GROUPS.iter().enumerate() {
+            if hay.contains(g) {
+                av.group_mask |= 1 << gi;
             }
         }
         for a in r.aliases.iter().chain(r.display_name.iter()) {
             add_user_term(&mut av, a);
         }
         // The avatar's own name as shown in the grid ("Luchika", "ルチカ").
-        let short = crate::names::avatar(&r.name, r.name_en.as_deref());
+        let short = crate::names::avatar_cached(&r.name, r.name_en.as_deref());
         for t in [short.latin, short.native].into_iter().flatten() {
             if t.chars().all(is_katakana) {
                 if usable(&t) {
@@ -202,62 +238,173 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         }
         for m in ASCII_WORD.find_iter(&r.name) {
             let w = m.as_str().to_lowercase();
-            let version_like = w.starts_with("ver") && w[3..].chars().all(|c| c.is_ascii_digit());
+            let version_like = w.starts_with("ver") && w[3..].bytes().all(|b| b.is_ascii_digit());
             if !FORBIDDEN.contains(&w.as_str()) && !version_like {
                 av.latin.insert(norm(&w));
             }
         }
-        let groups_lc: Vec<String> = av.groups.into_iter().map(|g| g.to_lowercase()).collect();
-        let mut latin_single = Vec::new();
-        let mut latin_multi = Vec::new();
-        for t in av.latin {
-            if t.contains(' ') {
-                latin_multi.push(format!(" {t} "));
-            } else {
-                latin_single.push(t);
+        let av_idx = avatar_list.len();
+        avatar_list.push(av.id);
+        for gi in 0..BODY_GROUPS.len() {
+            if (av.group_mask & (1 << gi)) != 0 {
+                group_to_avatars[gi].push(av_idx);
             }
         }
-        let cjk: Vec<String> = av.cjk.into_iter().collect();
-        let kana: Vec<String> = av.kana_words.into_iter().collect();
-        avatars.push((av.id, groups_lc, latin_single, latin_multi, cjk, kana));
+        for t in av.latin {
+            if t.contains(' ') {
+                latin_multi_map.entry(format!(" {t} ")).or_default().push(av_idx);
+            } else {
+                latin_single_idx.entry(t).or_default().push(av_idx);
+            }
+        }
+        for t in av.cjk {
+            cjk_map.entry(t).or_default().push(av_idx);
+        }
+        for t in av.kana_words {
+            kana_map.entry(t).or_default().push(av_idx);
+        }
     }
 
+    // Build single-pass Aho-Corasick automatons for multi-word Latin, CJK, and kana terms.
+    let (latin_multi_ac, latin_multi_owners): (Option<AhoCorasick>, Vec<Vec<usize>>) = if latin_multi_map.is_empty() {
+        (None, Vec::new())
+    } else {
+        let mut pats = Vec::with_capacity(latin_multi_map.len());
+        let mut owners = Vec::with_capacity(latin_multi_map.len());
+        for (p, o) in latin_multi_map {
+            pats.push(p);
+            owners.push(o);
+        }
+        (AhoCorasick::new(&pats).ok(), owners)
+    };
+    let (cjk_ac, cjk_owners): (Option<AhoCorasick>, Vec<Vec<usize>>) = if cjk_map.is_empty() {
+        (None, Vec::new())
+    } else {
+        let mut pats = Vec::with_capacity(cjk_map.len());
+        let mut owners = Vec::with_capacity(cjk_map.len());
+        for (p, o) in cjk_map {
+            pats.push(p);
+            owners.push(o);
+        }
+        (AhoCorasick::new(&pats).ok(), owners)
+    };
+    let (kana_ac, kana_meta): (Option<AhoCorasick>, Vec<(bool, Vec<usize>)>) = if kana_map.is_empty() {
+        (None, Vec::new())
+    } else {
+        let mut pats = Vec::with_capacity(kana_map.len());
+        let mut meta = Vec::with_capacity(kana_map.len());
+        for (p, o) in kana_map {
+            let hira = p.chars().all(is_hiragana);
+            pats.push(p);
+            meta.push((hira, o));
+        }
+        (AhoCorasick::new(&pats).ok(), meta)
+    };
+    let body_ac = AhoCorasick::new(BODY_GROUPS).ok();
+
     let mut pairs: HashMap<(&str, &str), &'static str> = HashMap::new();
+    let mut ctx_raw = String::with_capacity(512);
+    let mut ctx_norm = String::with_capacity(512);
     for r in rows.iter().filter(|r| !r.is_avatar) {
         // 1. Links in the description to avatars in the library.
-        for c in ITEM_LINK.captures_iter(&r.description) {
-            if let Some(&dst) = avatar_ids.get(&c[1]) {
-                if dst != r.id {
-                    pairs.insert((r.id.as_str(), dst), "desc");
+        if r.description.contains("booth.pm") {
+            for c in ITEM_LINK.captures_iter(&r.description) {
+                if let Some(&dst) = avatar_ids.get(&c[1]) {
+                    if dst != r.id {
+                        pairs.insert((r.id.as_str(), dst), "desc");
+                    }
                 }
             }
         }
-        // 2. Name heuristic.
-        let ctx_raw = format!(
-            "{} {} {} {} {} {}",
-            r.name,
-            r.name_en.as_deref().unwrap_or(""),
-            r.tags.join(" "),
-            r.variations.join(" "),
-            r.aliases.join(" "),
-            r.display_name.as_deref().unwrap_or("")
-        );
-        let ctx_lower = ctx_raw.to_lowercase();
-        let norm_s = norm(&ctx_raw);
-        let ctx_tokens: HashSet<&str> = norm_s.split_whitespace().collect();
-        let ctx_norm = format!(" {norm_s} ");
-        for (av_id, groups_lc, latin_single, latin_multi, cjk, kana) in &avatars {
-            let key = (r.id.as_str(), av_id.as_str());
-            if pairs.contains_key(&key) {
-                continue;
+        if avatar_list.is_empty() {
+            continue;
+        }
+        // 2. Name heuristic (inverted index + Aho-Corasick, O(text_len) instead of O(avatars * terms)).
+        ctx_raw.clear();
+        ctx_raw.push_str(&r.name);
+        if let Some(en) = &r.name_en {
+            ctx_raw.push(' ');
+            ctx_raw.push_str(en);
+        }
+        for t in &r.tags {
+            ctx_raw.push(' ');
+            ctx_raw.push_str(t);
+        }
+        for v in &r.variations {
+            ctx_raw.push(' ');
+            ctx_raw.push_str(v);
+        }
+        for a in &r.aliases {
+            ctx_raw.push(' ');
+            ctx_raw.push_str(a);
+        }
+        if let Some(d) = &r.display_name {
+            ctx_raw.push(' ');
+            ctx_raw.push_str(d);
+        }
+
+        let mut add_hit = |av_idx: usize| {
+            let dst = avatar_list[av_idx].as_str();
+            pairs.entry((r.id.as_str(), dst)).or_insert("auto");
+        };
+
+        // 2a. Body groups
+        if let Some(ac) = &body_ac {
+            let ctx_lower = ctx_raw.to_lowercase();
+            let mut gmask = 0u8;
+            for m in ac.find_overlapping_iter(&ctx_lower) {
+                gmask |= 1 << m.pattern().as_usize();
             }
-            let hit = groups_lc.iter().any(|g| ctx_lower.contains(g.as_str()))
-                || latin_single.iter().any(|t| ctx_tokens.contains(t.as_str()))
-                || latin_multi.iter().any(|t| ctx_norm.contains(t.as_str()))
-                || cjk.iter().any(|t| ctx_raw.contains(t.as_str()))
-                || kana.iter().any(|t| kana_word_in(&ctx_raw, t));
-            if hit {
-                pairs.insert(key, "auto");
+            if gmask != 0 {
+                for gi in 0..BODY_GROUPS.len() {
+                    if (gmask & (1 << gi)) != 0 {
+                        for &av_idx in &group_to_avatars[gi] {
+                            add_hit(av_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Single-word & multi-word Latin terms
+        let norm_s = norm(&ctx_raw);
+        for tok in norm_s.split_whitespace() {
+            if let Some(owners) = latin_single_idx.get(tok) {
+                for &av_idx in owners {
+                    add_hit(av_idx);
+                }
+            }
+        }
+        if let Some(ac) = &latin_multi_ac {
+            ctx_norm.clear();
+            ctx_norm.push(' ');
+            ctx_norm.push_str(&norm_s);
+            ctx_norm.push(' ');
+            for m in ac.find_overlapping_iter(&ctx_norm) {
+                for &av_idx in &latin_multi_owners[m.pattern().as_usize()] {
+                    add_hit(av_idx);
+                }
+            }
+        }
+
+        // 2c. CJK substrings
+        if let Some(ac) = &cjk_ac {
+            for m in ac.find_overlapping_iter(&ctx_raw) {
+                for &av_idx in &cjk_owners[m.pattern().as_usize()] {
+                    add_hit(av_idx);
+                }
+            }
+        }
+
+        // 2d. Kana whole-word matches
+        if let Some(ac) = &kana_ac {
+            for m in ac.find_overlapping_iter(&ctx_raw) {
+                let (hira, owners) = &kana_meta[m.pattern().as_usize()];
+                if kana_boundary_ok(&ctx_raw, m.start(), m.end(), *hira) {
+                    for &av_idx in owners {
+                        add_hit(av_idx);
+                    }
+                }
             }
         }
     }
@@ -274,35 +421,54 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         let v = st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.collect::<Result<_, _>>()?;
         v
     };
-    // Only the difference is written: on a network drive every rewritten page goes over the wire,
-    // and this runs after every scan, sync and edit. Manual links are never touched.
-    let tx = conn.unchecked_transaction()?;
-    for ((src, dst), kind) in &existing {
+    let existing_ref: HashMap<(&str, &str), &str> =
+        existing.iter().map(|((s, d), k)| ((s.as_str(), d.as_str()), k.as_str())).collect();
+
+    // Only open a write transaction when there is an actual diff: on a network drive every rewritten
+    // page goes over the wire, and this runs after every scan, sync and edit. Manual links are never touched.
+    let mut to_update: Vec<(&str, &str, &str)> = Vec::new();
+    let mut to_delete: Vec<(&str, &str)> = Vec::new();
+    for (&(src, dst), &kind) in &existing_ref {
         if kind == "manual" {
             continue;
         }
-        match want.get(&(src.as_str(), dst.as_str())) {
-            Some(k) if *k == kind.as_str() => {}
-            Some(k) => {
-                tx.execute("UPDATE relations SET kind=?3 WHERE src=?1 AND dst=?2", params![src, dst, k])?;
-            }
-            None => {
-                tx.execute("DELETE FROM relations WHERE src=?1 AND dst=?2", params![src, dst])?;
-            }
+        match want.get(&(src, dst)) {
+            Some(&k) if k == kind => {}
+            Some(&k) => to_update.push((src, dst, k)),
+            None => to_delete.push((src, dst)),
         }
     }
-    let mut n = 0;
-    {
-        let mut ins = tx.prepare("INSERT OR IGNORE INTO relations(src, dst, kind) VALUES(?1,?2,?3)")?;
-        for (&(src, dst), &kind) in &want {
-            match existing.get(&(src.to_string(), dst.to_string())) {
-                Some(k) if k == "manual" => {}
-                Some(_) => n += 1,
-                None => n += ins.execute(params![src, dst, kind])?,
-            }
+    let mut to_insert: Vec<(&str, &str, &str)> = Vec::new();
+    let mut n = 0usize;
+    for (&(src, dst), &kind) in &want {
+        match existing_ref.get(&(src, dst)) {
+            Some(&"manual") => {}
+            Some(_) => n += 1,
+            None => to_insert.push((src, dst, kind)),
         }
     }
-    tx.commit()?;
+    if !to_update.is_empty() || !to_delete.is_empty() || !to_insert.is_empty() {
+        let tx = conn.unchecked_transaction()?;
+        if !to_update.is_empty() {
+            let mut upd = tx.prepare("UPDATE relations SET kind=?3 WHERE src=?1 AND dst=?2")?;
+            for (src, dst, k) in to_update {
+                upd.execute(params![src, dst, k])?;
+            }
+        }
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare("DELETE FROM relations WHERE src=?1 AND dst=?2")?;
+            for (src, dst) in to_delete {
+                del.execute(params![src, dst])?;
+            }
+        }
+        if !to_insert.is_empty() {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO relations(src, dst, kind) VALUES(?1,?2,?3)")?;
+            for (src, dst, kind) in to_insert {
+                n += ins.execute(params![src, dst, kind])?;
+            }
+        }
+        tx.commit()?;
+    }
     Ok(n)
 }
 

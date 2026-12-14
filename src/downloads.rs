@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Result};
 use futures_util::StreamExt;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ struct Active {
 #[derive(Default)]
 struct Inner {
     queue: VecDeque<i64>,
+    queued_set: HashSet<i64>,
     active: HashMap<i64, Active>,
     paused: bool,
 }
@@ -85,7 +86,14 @@ pub fn start(app: &AppRef) {
         let ids = st.query_map([], |r| r.get(0)).unwrap().filter_map(|r| r.ok()).collect();
         ids
     };
-    app.downloads.inner.lock().unwrap().queue.extend(pending);
+    {
+        let mut i = app.downloads.inner.lock().unwrap();
+        for id in pending {
+            if i.queued_set.insert(id) {
+                i.queue.push_back(id);
+            }
+        }
+    }
 
     let app = app.clone();
     tokio::spawn(async move {
@@ -96,6 +104,7 @@ pub fn start(app: &AppRef) {
                 if !i.paused && i.active.len() < max {
                     let n = i.queue.pop_front();
                     if let Some(id) = n {
+                        i.queued_set.remove(&id);
                         i.active.insert(id, Active { ctl: Arc::new(AtomicU8::new(RUN)), bytes: 0, size: None, speed: 0.0 });
                     }
                     n
@@ -140,6 +149,9 @@ pub fn emit_dl(app: &AppRef, id: i64) {
         .flatten()
     };
     if let Some(v) = row {
+        if v.get("state").and_then(Value::as_str) != Some("downloading") {
+            app.mark_counts_dirty();
+        }
         app.emit("download", v);
     }
     app.mark_status();
@@ -147,30 +159,43 @@ pub fn emit_dl(app: &AppRef, id: i64) {
 
 /// Queues downloadables (skipping done/ignored/active ones). Returns how many were queued.
 pub fn enqueue(app: &AppRef, ids: &[i64]) -> usize {
+    if ids.is_empty() {
+        return 0;
+    }
     let mut queued = Vec::new();
     {
         let db = app.db();
         let mut i = app.downloads.inner.lock().unwrap();
-        for &id in ids {
-            if i.queue.contains(&id) || i.active.contains_key(&id) {
-                continue;
+        if let Ok(tx) = db.unchecked_transaction() {
+            if let Ok(mut st) = tx.prepare(
+                "UPDATE downloadables SET state='queued', error=NULL WHERE id=? AND state IN ('available','failed') AND removed=0",
+            ) {
+                for &id in ids {
+                    if i.queued_set.contains(&id) || i.active.contains_key(&id) {
+                        continue;
+                    }
+                    if st.execute([id]).unwrap_or(0) > 0 {
+                        i.queued_set.insert(id);
+                        i.queue.push_back(id);
+                        queued.push(id);
+                    }
+                }
             }
-            let n = db
-                .execute(
-                    "UPDATE downloadables SET state='queued', error=NULL WHERE id=? AND state IN ('available','failed') AND removed=0",
-                    [id],
-                )
-                .unwrap_or(0);
-            if n > 0 {
-                i.queue.push_back(id);
-                queued.push(id);
+            let _ = tx.commit();
+        };
+    }
+    if !queued.is_empty() {
+        app.mark_counts_dirty();
+        if queued.len() > 32 {
+            app.emit("item", json!({ "id": "*" }));
+            app.mark_status();
+        } else {
+            for id in &queued {
+                emit_dl(app, *id);
             }
         }
+        app.downloads.notify.notify_one();
     }
-    for id in &queued {
-        emit_dl(app, *id);
-    }
-    app.downloads.notify.notify_one();
     queued.len()
 }
 
@@ -196,8 +221,10 @@ pub fn cancel(app: &AppRef, id: i64) {
         if let Some(a) = i.active.get(&id) {
             a.ctl.store(CANCEL, Ordering::Relaxed);
             false
-        } else if let Some(pos) = i.queue.iter().position(|x| *x == id) {
-            i.queue.remove(pos);
+        } else if i.queued_set.remove(&id) {
+            if let Some(pos) = i.queue.iter().position(|x| *x == id) {
+                i.queue.remove(pos);
+            }
             true
         } else {
             false
@@ -217,13 +244,20 @@ pub fn cancel_all(app: &AppRef) {
         for a in i.active.values() {
             a.ctl.store(CANCEL, Ordering::Relaxed);
         }
+        i.queued_set.clear();
         i.queue.drain(..).collect()
     };
     let db = app.db();
     let _ = db.execute("UPDATE downloadables SET state='available' WHERE state='queued'", []);
     drop(db);
-    for id in queued {
-        emit_dl(app, id);
+    app.mark_counts_dirty();
+    if queued.len() > 32 {
+        app.emit("item", json!({ "id": "*" }));
+        app.mark_status();
+    } else {
+        for id in queued {
+            emit_dl(app, id);
+        }
     }
 }
 
@@ -264,7 +298,7 @@ async fn run_one(app: AppRef, id: i64) {
                     let db = app.db();
                     let _ = db.execute("UPDATE downloadables SET state='queued' WHERE id=? AND state='downloading'", [id]);
                     let mut i = app.downloads.inner.lock().unwrap();
-                    if i.active.remove(&id).is_some() && !i.queue.contains(&id) {
+                    if i.active.remove(&id).is_some() && i.queued_set.insert(id) {
                         i.queue.push_front(id);
                     }
                 }
