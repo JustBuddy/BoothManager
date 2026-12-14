@@ -343,15 +343,24 @@ async fn sleep_or_stop(app: &AppRef, dur: Duration) -> bool {
     app.cfg().translate_enabled && !app.translate_again.load(Ordering::SeqCst)
 }
 
+/// An exhausted quota answers 429 without a `Retry-After`, and waiting for it would take 10 to 40 minutes
+/// per run. So after the third such answer in a row (`attempt` counts the tries so far, so 0, 1 and 2 are
+/// the first three) we stop. A 429 that says how long to wait is honoured as before, and so is DeepL's.
+fn give_up_on_429(provider: &str, retry_after: Option<u64>, attempt: u32) -> bool {
+    provider != "DeepL" && retry_after.is_none() && attempt >= 2
+}
+
 /// Waits out a rate limit (HTTP 429), honouring Retry-After, and shows the wait in the status.
 async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, attempt: u32) -> Result<()> {
-    let secs = resp
+    let retry_after = resp
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(5u64 << attempt.min(5))
-        .clamp(1, 300);
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    if give_up_on_429(provider, retry_after, attempt) {
+        bail!("{provider}: quota exhausted or rate limited, try again later");
+    }
+    let secs = retry_after.unwrap_or(5u64 << attempt.min(5)).clamp(1, 300);
     app.translate.lock().unwrap().waiting = Some(format!("{provider} asks to slow down. Continuing in {secs} s."));
     app.mark_status();
     let keep = sleep_or_stop(app, Duration::from_secs(secs)).await;
@@ -637,6 +646,18 @@ mod tests {
     }
     fn lines(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn gives_up_on_repeated_429_without_retry_after() {
+        for provider in ["Google Translate", "Langbly"] {
+            assert!(!give_up_on_429(provider, None, 0));
+            assert!(!give_up_on_429(provider, None, 1));
+            assert!(give_up_on_429(provider, None, 2));
+            // The server said how long to wait: keep waiting.
+            assert!(!give_up_on_429(provider, Some(30), 5));
+        }
+        assert!(!give_up_on_429("DeepL", None, 7));
     }
 
     #[test]

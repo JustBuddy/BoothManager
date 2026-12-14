@@ -94,6 +94,7 @@ interface ItemDetail extends ItemSummary {
   ```ts
   {
     version: string,
+    instance_id: string,         // identifies this data folder; a second launch uses it to tell "same instance" from "other app on the port"
     logged_in: boolean | null,   // null = not checked yet / no cookie
     has_cookie: boolean,
     sync: { running: boolean, phase: string, message: string, done: number, total: number,
@@ -153,20 +154,21 @@ interface ItemDetail extends ItemSummary {
   - `q` free text (full text search over names, translations, shop, tags, description, aliases) plus operators:
     `shop:<text>` (alias `author:`), `tag:<text>`, `rel:<id>` (item + its related items), `id:<id>`,
     `label:<name>` (the label with exactly that name, else every label whose name contains it),
-    `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual|labeled|unlabeled`. Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
+    `is:avatar|asset|adult|fav|update|delisted|missing|downloaded|custom|gift|free|manual|labeled|unlabeled`. Unknown `is:` values are ignored (also when negated). Quote values with spaces: `shop:"foo bar"`. `-` negates a term.
 - `GET /api/items/:id` → `ItemDetail`
 - `POST /api/items/:id` body `{favorite?, hidden?, note?, aliases?: string[], display_name?: string | null, dismiss_update?: true}` → `ItemDetail`.
   `display_name` renames the item (`null` or `""` goes back to the automatic name, max 200 characters). Changing it or `aliases`
   re-indexes the item for search and recomputes relations: an avatar's name and aliases are looked for in assets, and an asset's
   name and aliases count as part of its text. Other items' links can change, so an `item` event with `id: "*"` follows.
 - `POST /api/items/:id/download` body `{ids?: number[]}` → `{queued: number}`. Queues all available/failed downloadables (or just `ids`).
-- `POST /api/items/:id/refresh` → `{ok: true}`. Refetches metadata and images from Booth.
+- `POST /api/items/:id/refresh` → `{ok: true, delisted: boolean}`. Refetches metadata and images from Booth (items with a Booth id only),
+  then rescans the item folder. `delisted` is true when Booth no longer offers the item (a warning toast is shown as well). 404 for unknown items.
 - `POST /api/items/add` body `{url: string}` → `ItemDetail & {queued?: number, existing?: true}`. Adds a Booth item by link or bare id
   (source `manual`, e.g. a free item outside the purchase library): fetches details and images, links relations and, when logged in and
   auto-download is on, queues its files. An item that is already in the library comes back with `existing: true` and is left unchanged.
   400 for input that is not a Booth item link, 404 when Booth has no such item.
-- `POST /api/items/:id/remove` → `{ok: true}`. Deletes a `custom` or `manual` item: its folder in `Assets/` goes to the
-  Recycle Bin first, then the database rows and thumbnail are removed. 400 for other sources (sync would bring them back),
+- `POST /api/items/:id/remove` → `{ok: true}`. Deletes a `custom`, `manual` or `local` item: its folder in `Assets/` goes to the
+  Recycle Bin first, then the database rows and thumbnail are removed. 404 for unknown items; 400 for other sources (purchases, gifts and free items; sync would bring them back),
   while the item has queued or running downloads, and when the Recycle Bin operation was cancelled (the item stays).
 - `POST /api/items/:id/upload?kind=image|file&name=<file name>&index=<n>` body: raw file bytes → `{name: string, size: number}`.
   Custom items only, no size limit. Images (JPG, PNG, WebP, GIF) are saved as `image<index>.<ext>` in the item folder, files go to
@@ -200,8 +202,16 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
 - `POST /api/items/:id/open` → `{ok: true}`. Opens the item folder in the file manager.
 - `POST /api/items/:id/relations` body `{action: "add" | "remove", target: string}` → `ItemDetail`. Manual relation pin or unpin.
 - `POST /api/downloadables/:id/:action` with action `download | cancel | ignore | unignore | reveal | delete` → `Downloadable`.
-  `reveal` shows the file in Explorer; `delete` deletes the local file (state goes back to `available`).
+  `reveal` shows the file in Explorer; `delete` deletes the local file (state goes back to `available`). When Booth no longer
+  offers the file (`removed`), `delete` also drops its row and answers `{id: number, deleted: true}` instead of a `Downloadable`.
+  `download` needs a login cookie (400 otherwise); `delete` is refused with 400 while the file is queued or downloading. 404 for unknown ids, 400 for other actions.
 - `GET /api/facets` → `{ shops: {name, count}[], tags: {name, count}[] }` (top 300 tags)
+- `GET /api/shops/lookup?name=<text>` → the profile of the shop a `shop:` search names, or `null` when there is none (also for an empty `name`).
+  An exact shop name (or translated name) wins, otherwise the one shop whose name contains the text. For a Booth shop:
+  `{name, name_en: string | null, url, subdomain: string | null, verified: boolean, icon: string | null, items: number}`;
+  `icon` is a `/shops/icon/<subdomain>?v=<hash>` URL. A shop known only from its items (Gumroad etc.) comes back as `{name, url: string | null, items}` without an icon.
+- `GET /shops/icon/:subdomain` → the cached shop icon image (the stored `Content-Type`, default JPEG; cached for a year, the `?v=` hash versions it).
+  404 for an unknown or invalid subdomain, or a shop without a cached icon.
 - `GET /api/stats` →
   `{items, avatars, assets, custom, total_bytes, image_bytes, file_count, downloaded_files, spent: {[currency]: number}, shops, top_shops: {name,count}[], top_tags: {name,count}[], oldest_purchase_order: number|null}`
 
@@ -209,12 +219,22 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
 - `GET /api/downloads` → `{ paused: boolean, active: DlRow[], queued: DlRow[], failed: DlRow[], recent: DlRow[] }`
   where `DlRow = Downloadable & { item_id: string, item_name: string, item_name_en: string|null, item_display_name: string|null, thumb_url: string|null, speed_bps: number }`.
   `recent` = last 50 completed.
-- `POST /api/downloads/pause`, `POST /api/downloads/resume`, `POST /api/downloads/retry-failed`, `POST /api/downloads/cancel-all` → `{ok: true}`
-- `POST /api/downloads/all` → `{queued: number}`. Queues every available downloadable in the library.
+- `POST /api/downloads/pause`, `POST /api/downloads/resume`, `POST /api/downloads/cancel-all` → `{ok: true}`
+- `POST /api/downloads/retry-failed` → `{ok: true, queued: number}`. Requeues every failed download. No login cookie needed.
+- `POST /api/downloads/all` → `{queued: number}`. Queues every available downloadable in the library. 400 without a login cookie.
 
 ### Sync
 - `POST /api/sync` body `{full?: boolean}` → `{started: boolean}`. A full sync refetches metadata for every item.
 - `POST /api/sync/cancel` → `{ok: true}`
+
+### Import
+Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares the sync slot, so it never runs together with a sync.
+- `POST /api/import/inspect` body `{path: string}` → what an import from that folder would do. Always 200:
+  `{ok: true, folder, folders: number, zips: number, existing: number, has_cache: boolean, has_web_data: boolean, same_drive: boolean}`,
+  or `{ok: false, error: string}` (folder not found, a UNC path, or BoothManager's own `Assets/`). `path` may be the BoothDownloader folder or its
+  `BoothDownloaderOut` subfolder; `existing` counts entries whose item folder already exists in `Assets/`.
+- `POST /api/import` body `{path: string, mode?: "move" | "copy"}` (default `move`) → `{started: true}`. Runs in the background, progress shows as sync
+  phase `import` (see `/api/status` and `status` events). 400 with a readable `error` for an invalid folder or when a sync or import is already running.
 
 ### Settings & login
 - `GET /api/settings` →

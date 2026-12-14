@@ -117,6 +117,13 @@ fn canonical_key(raw: &str) -> Option<String> {
         host.strip_prefix("www.").unwrap_or(&host)
     };
     let path = u.path().trim_end_matches('/').to_ascii_lowercase();
+    // One Gumroad product is reachable as `creator.gumroad.com/l/x`, `gumroad.com/l/x` and `gum.co/x`.
+    if host == "gum.co" && !path.is_empty() {
+        return Some(format!("gumroad.com/l{path}"));
+    }
+    if (host == "gumroad.com" || host.ends_with(".gumroad.com")) && path.starts_with("/l/") {
+        return Some(format!("gumroad.com{path}"));
+    }
     Some(format!("{host}{path}"))
 }
 
@@ -209,7 +216,8 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
     let mut raw_bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else { break };
+        // A read error mid-stream means a truncated page; don't parse it as if it were complete.
+        let chunk = chunk.map_err(|e| anyhow!("Could not finish reading the page from {}: {e}", store.label()))?;
         if raw_bytes.len() + chunk.len() > MAX_HTML_BYTES {
             bail!("{} returned a page larger than 15 MB.", store.label());
         }
@@ -449,25 +457,25 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
         }
     }
 
-    let name = prod
-        .as_ref()
-        .and_then(|p| str_field(p, "name"))
-        .or_else(|| ld.as_ref().and_then(|l| str_field(l, "name")))
-        .or_else(|| {
-            meta_content(&doc, "property", "og:title")
-                .map(|t| strip_jinxxy_title_suffix(&t))
-                .filter(|t| !t.is_empty())
-        });
-    let Some(name) = name else {
-        bail!("Could not read product details from that Jinxxy page.");
-    };
-
     let user = prod.as_ref().and_then(|p| p.get("user"));
     let username = user.and_then(|u| str_field(u, "username"));
     let author = user
         .and_then(|u| str_field(u, "name"))
         .or_else(|| username.clone())
         .or_else(|| ld_author(ld.as_ref()));
+
+    let name = prod
+        .as_ref()
+        .and_then(|p| str_field(p, "name"))
+        .or_else(|| ld.as_ref().and_then(|l| str_field(l, "name")))
+        .or_else(|| {
+            meta_content(&doc, "property", "og:title")
+                .map(|t| strip_jinxxy_title_suffix(&t, author.as_deref()))
+                .filter(|t| !t.is_empty())
+        });
+    let Some(name) = name else {
+        bail!("Could not read product details from that Jinxxy page.");
+    };
 
     let shop_url = username
         .as_deref()
@@ -535,12 +543,7 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
     let is_adult = prod
         .as_ref()
         .and_then(|p| p.get("restrictions").and_then(Value::as_array))
-        .is_some_and(|arr| {
-            arr.iter().filter_map(Value::as_str).any(|r| {
-                let l = r.to_ascii_lowercase();
-                l.contains("nsfw") || l.contains("adult") || l.contains("mature") || l.contains("18") || l.contains("explicit")
-            })
-        })
+        .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_adult_restriction))
         || has_adult_tag(&tags);
 
     let mut images = Vec::new();
@@ -647,7 +650,7 @@ pub fn parse_payhip(html: &str, page_url: &str) -> Result<FetchedItem> {
         .or_else(|| {
             let amt = meta_content(&doc, "property", "product:price:amount")?;
             let cur = meta_content(&doc, "property", "product:price:currency").unwrap_or_else(|| "USD".into());
-            amt.parse::<f64>().ok().map(|v| format_amount(v, &cur))
+            parse_amount(&amt).map(|v| format_amount(v, &cur))
         })
         .or_else(|| {
             first_text(&doc, ".product-price, .price, [data-product-price], .buy-price")
@@ -788,6 +791,11 @@ fn format_cents(cents: i64, currency: &str) -> String {
     }
 }
 
+/// Parses a price amount, rejecting `NaN`, `inf` and negative numbers (which `f64::from_str` accepts).
+fn parse_amount(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 fn format_amount(amount: f64, currency: &str) -> String {
     if amount <= 0.0 {
         return "FREE".to_string();
@@ -844,15 +852,46 @@ fn first_text(doc: &Html, css: &str) -> Option<String> {
     None
 }
 
-fn strip_jinxxy_title_suffix(t: &str) -> String {
+/// Turns a page title like `Name by Creator on Jinxxy` into `Name`. Only the trailing
+/// ` by <creator>` is removed: the known creator when there is one, else the last ` by `
+/// (and only when the Jinxxy site suffix was there), so titles containing "by" survive.
+fn strip_jinxxy_title_suffix(t: &str, creator: Option<&str>) -> String {
     let t = t.trim();
-    let t = t.strip_suffix(" on Jinxxy").or_else(|| t.strip_suffix(" - Jinxxy")).unwrap_or(t);
-    if let Some((left, _)) = t.rsplit_once(" by ") {
-        if !left.trim().is_empty() {
-            return left.trim().to_string();
+    let stripped = t.strip_suffix(" on Jinxxy").or_else(|| t.strip_suffix(" - Jinxxy"));
+    let had_suffix = stripped.is_some();
+    let t = stripped.unwrap_or(t).trim();
+    let creator = creator.map(str::trim).filter(|c| !c.is_empty());
+    let left = match creator {
+        Some(c) => {
+            let suffix = format!(" by {c}");
+            t.len()
+                .checked_sub(suffix.len())
+                .filter(|&at| t.get(at..).is_some_and(|tail| tail.eq_ignore_ascii_case(&suffix)))
+                .map(|at| &t[..at])
         }
+        None if had_suffix => t.rsplit_once(" by ").map(|(left, _)| left),
+        None => None,
+    };
+    match left.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => l.to_string(),
+        None => t.to_string(),
     }
-    t.to_string()
+}
+
+/// True for Jinxxy restriction text that is a real age rating (R-18, R18, 18+, "over 18", adult, NSFW...),
+/// not any text that happens to contain the digits 18.
+fn is_adult_restriction(text: &str) -> bool {
+    let l = text.to_ascii_lowercase();
+    if ["nsfw", "adult", "mature", "explicit", "r18"].iter().any(|k| l.contains(k)) {
+        return true;
+    }
+    let words: Vec<&str> = l.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.iter().enumerate().any(|(i, w)| {
+        *w == "18"
+            && (l.contains("18+")
+                || (i > 0 && matches!(words[i - 1], "r" | "over" | "age" | "ages" | "aged" | "rated"))
+                || words.get(i + 1).is_some_and(|n| matches!(*n, "plus" | "and" | "or" | "only" | "older" | "years" | "yo")))
+    })
 }
 
 fn strip_payhip_suffix(t: &str) -> String {
@@ -955,8 +994,8 @@ fn ld_price(ld: Option<&Value>) -> Option<String> {
         _ => return None,
     };
     let price_val = match offer.get("price").or_else(|| offer.get("lowPrice"))? {
-        Value::Number(n) => n.as_f64()?,
-        Value::String(s) => s.trim().parse::<f64>().ok()?,
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?,
+        Value::String(s) => parse_amount(s)?,
         _ => return None,
     };
     let cur = offer.get("priceCurrency").and_then(Value::as_str).unwrap_or("USD");
@@ -1362,6 +1401,50 @@ mod tests {
         );
         assert_eq!(detect("https://payhip.com/myshop"), None);
         assert_eq!(detect("https://booth.pm/en/items/123456"), None);
+    }
+
+    #[test]
+    fn gumroad_canonical_key_is_shared() {
+        let k = canonical_key("https://creator.gumroad.com/l/Abc?x=1");
+        assert_eq!(k.as_deref(), Some("gumroad.com/l/abc"));
+        assert_eq!(canonical_key("https://gumroad.com/l/abc/"), k);
+        assert_eq!(canonical_key("http://www.gum.co/Abc"), k);
+        assert_ne!(canonical_key("https://gumroad.com/l/other"), k);
+        assert_eq!(canonical_key("https://payhip.com/b/pzfb2").as_deref(), Some("payhip.com/b/pzfb2"));
+    }
+
+    #[test]
+    fn price_amount_must_be_finite_and_non_negative() {
+        assert_eq!(parse_amount(" 12.5 "), Some(12.5));
+        assert_eq!(parse_amount("0"), Some(0.0));
+        for bad in ["NaN", "nan", "inf", "-inf", "infinity", "-3", "abc", ""] {
+            assert_eq!(parse_amount(bad), None, "{bad}");
+        }
+        let ld = serde_json::json!({ "offers": { "price": "NaN", "priceCurrency": "USD" } });
+        assert_eq!(ld_price(Some(&ld)), None);
+        let ld = serde_json::json!({ "offers": { "price": "15.00", "priceCurrency": "USD" } });
+        assert_eq!(ld_price(Some(&ld)).as_deref(), Some("15 USD"));
+    }
+
+    #[test]
+    fn adult_restriction_matches_real_ratings_only() {
+        for yes in ["NSFW", "Adult content", "R-18", "R18", "18+", "Age 18+", "Over 18", "18 and over", "Mature"] {
+            assert!(is_adult_restriction(yes), "{yes}");
+        }
+        for no in ["Includes 18 files", "Works with 2018 SDK", "VRChat Quest", "18 bones", ""] {
+            assert!(!is_adult_restriction(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn jinxxy_title_suffix_only_drops_the_creator() {
+        assert_eq!(strip_jinxxy_title_suffix("Fox Avatar by FoxMaker on Jinxxy", Some("FoxMaker")), "Fox Avatar");
+        assert_eq!(strip_jinxxy_title_suffix("Fox Avatar by foxmaker on Jinxxy", Some("FoxMaker")), "Fox Avatar");
+        assert_eq!(strip_jinxxy_title_suffix("Dance by Night by Foo on Jinxxy", Some("Foo")), "Dance by Night");
+        assert_eq!(strip_jinxxy_title_suffix("Dance by Night on Jinxxy", Some("Foo")), "Dance by Night");
+        assert_eq!(strip_jinxxy_title_suffix("Dance by Night by Foo on Jinxxy", None), "Dance by Night");
+        assert_eq!(strip_jinxxy_title_suffix("Plain Title - Jinxxy", None), "Plain Title");
+        assert_eq!(strip_jinxxy_title_suffix("Plain Title", None), "Plain Title");
     }
 
     #[test]

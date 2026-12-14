@@ -136,7 +136,10 @@ fn thumb_urls(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: 
 }
 
 fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql], adult: &Option<Regex>) -> Result<Vec<Summary>> {
-    let rows = st.query_map(args, |r| {
+    // Each row becomes `Ok(Ok(summary))`, or `Ok(Err(message))` when it fails to convert, so the failure can name the item.
+    let rows = st.query_map(args, |r| -> rusqlite::Result<std::result::Result<Summary, String>> {
+        let log_id: String = r.get::<_, String>(0).unwrap_or_else(|_| "?".into());
+        let built = (|| -> rusqlite::Result<Summary> {
         let id: String = r.get(0)?;
         let thumb_src: Option<String> = r.get(7)?;
         let images: String = r.get(10)?;
@@ -219,8 +222,23 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
             name,
             id,
         })
+        })();
+        Ok(built.map_err(|e| format!("item {log_id}: {e}")))
     })?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    // A row that fails to convert is skipped, not fatal, but say so: otherwise the item just vanishes from the grid.
+    Ok(rows
+        .filter_map(|r| match r {
+            Ok(Ok(s)) => Some(s),
+            Ok(Err(msg)) => {
+                eprintln!("query: skipping an item that could not be read: {msg}");
+                None
+            }
+            Err(e) => {
+                eprintln!("query: skipping a row that could not be read: {e}");
+                None
+            }
+        })
+        .collect())
 }
 
 pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
@@ -438,24 +456,29 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                 };
                 Box::new(move |i: &Summary| i.labels.iter().any(|l| ids.contains(l)))
             }
-            Some("is") => Box::new(move |i: &Summary| match v.as_str() {
-                "avatar" => i.is_avatar,
-                "asset" => !i.is_avatar,
-                "adult" | "nsfw" => i.is_adult,
-                "fav" | "favorite" => i.favorite,
-                "hidden" => i.hidden,
-                "update" | "updates" => i.has_update,
-                "delisted" => i.delisted,
-                "missing" => matches!(i.dl_state, "none" | "partial"),
-                "downloaded" => i.dl_state == "complete",
-                "custom" => i.source == "custom",
-                "gift" => i.source == "gift",
-                "free" => i.source == "free",
-                "manual" | "added" => i.source == "manual",
-                "labeled" | "labelled" => !i.labels.is_empty(),
-                "unlabeled" | "unlabelled" => i.labels.is_empty(),
-                _ => true,
-            }),
+            Some("is") => {
+                // An unknown `is:` value is ignored, negated or not: the result below is `keep != neg`,
+                // so "keep" must be `!neg` for it to leave every item in.
+                let ignore = !term.neg;
+                Box::new(move |i: &Summary| match v.as_str() {
+                    "avatar" => i.is_avatar,
+                    "asset" => !i.is_avatar,
+                    "adult" | "nsfw" => i.is_adult,
+                    "fav" | "favorite" => i.favorite,
+                    "hidden" => i.hidden,
+                    "update" | "updates" => i.has_update,
+                    "delisted" => i.delisted,
+                    "missing" => matches!(i.dl_state, "none" | "partial"),
+                    "downloaded" => i.dl_state == "complete",
+                    "custom" => i.source == "custom",
+                    "gift" => i.source == "gift",
+                    "free" => i.source == "free",
+                    "manual" | "added" => i.source == "manual",
+                    "labeled" | "labelled" => !i.labels.is_empty(),
+                    "unlabeled" | "unlabelled" => i.labels.is_empty(),
+                    _ => ignore,
+                })
+            }
             _ => {
                 if v.chars().count() >= 3 {
                     let ids = fts_ids(&db, &term.value)?;
@@ -928,6 +951,34 @@ mod tests {
         let mut p = HashMap::new();
         p.insert("q".into(), "is:avatar".into());
         assert!(filter_items(&app, &p).unwrap().iter().all(|i| !i.pinned));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_is_values_are_ignored_even_when_negated() {
+        let dir = std::env::temp_dir().join(format!("bm-is-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::config::Paths::new(dir.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        for (id, avatar, added) in [("a1", 1, 1), ("b1", 0, 2)] {
+            conn.execute("INSERT INTO items(id, name, is_avatar, added_at) VALUES(?1, 'Thing', ?2, ?3)", rusqlite::params![id, avatar, added])
+                .unwrap();
+        }
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        let ids = |q: &str| -> Vec<String> {
+            let mut p = HashMap::new();
+            p.insert("q".into(), q.into());
+            let mut v: Vec<String> = filter_items(&app, &p).unwrap().into_iter().map(|i| i.id).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids("is:bogus"), vec!["a1", "b1"]);
+        assert_eq!(ids("-is:bogus"), vec!["a1", "b1"]);
+        // Known values still filter, and an unknown one next to them changes nothing.
+        assert_eq!(ids("is:avatar"), vec!["a1"]);
+        assert_eq!(ids("-is:avatar"), vec!["b1"]);
+        assert_eq!(ids("-is:avatar -is:bogus"), vec!["b1"]);
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

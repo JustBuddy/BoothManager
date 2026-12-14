@@ -134,8 +134,9 @@ pub fn delete(conn: &Connection, id: i64) -> Result<usize> {
 /// Puts labels in the given order. Labels missing from `ids` keep their relative order after them.
 pub fn reorder(conn: &Connection, ids: &[i64]) -> Result<()> {
     let all: Vec<i64> = list(conn)?.into_iter().map(|l| l.id).collect();
-    let mut order: Vec<i64> = ids.iter().copied().filter(|i| all.contains(i)).collect();
-    order.dedup();
+    let mut seen = std::collections::HashSet::new();
+    // Keep the first occurrence of each id; `dedup` would only drop consecutive repeats.
+    let mut order: Vec<i64> = ids.iter().copied().filter(|i| all.contains(i) && seen.insert(*i)).collect();
     order.extend(all.into_iter().filter(|i| !ids.contains(i)));
     let tx = conn.unchecked_transaction()?;
     for (pos, id) in order.iter().enumerate() {
@@ -221,6 +222,13 @@ mod tests {
         assert_eq!(assign(&c, &["1".to_string()], &[], &[a.id]).unwrap(), 1);
         assert_eq!(delete(&c, a.id).unwrap(), 1);
         assert_eq!(list(&c).unwrap().len(), 1);
+
+        // A repeated id keeps its first position, even when the repeats aren't adjacent.
+        let c1 = create(&c, "C1", None).unwrap();
+        let c2 = create(&c, "C2", None).unwrap();
+        reorder(&c, &[c2.id, c1.id, c2.id, 999]).unwrap();
+        let order: Vec<String> = list(&c).unwrap().into_iter().map(|l| l.name).collect();
+        assert_eq!(order, vec!["C2", "C1", "Keep"]);
     }
 
     #[test]
