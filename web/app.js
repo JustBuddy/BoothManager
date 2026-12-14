@@ -282,6 +282,8 @@ async function api(path, opts = {}) {
   return data;
 }
 const post = (path, body, opts) => api(path, { method: 'POST', body: body ?? {}, ...opts });
+// Escapes a value for use inside a double-quoted CSS string (e.g. url("...")): backslash, quote and line breaks.
+const cssStr = (s) => String(s).replace(/[\\"\r\n]/g, (c) => '\\' + c.charCodeAt(0).toString(16) + ' ');
 const ipath = (id) => encodeURIComponent(String(id));
 
 const toastBox = h('div', { id: 'toasts', 'aria-live': 'polite' });
@@ -1548,7 +1550,7 @@ function setItemLabels(it, ids) {
   it.labels = sorted;
   const i = S.indexById.get(it.id);
   if (i !== undefined) { S.items[i].labels = sorted; updateCardLabels(i); }
-  if (S.detail?.id === it.id) { S.detail.labels = sorted; renderHead(); }
+  if (S.detail?.id === it.id) { touchDetail(); S.detail.labels = sorted; renderHead(); }
 }
 async function removeLabelFrom(it, l) {
   try {
@@ -2603,6 +2605,8 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   const items = Array.isArray(r?.items) ? r.items : [];
   const same = S.loaded && items.length === S.items.length && items.every((x, i) => x.id === S.items[i].id);
   S.loadError = null;
+  // An unfiltered list is the whole library: it replaces the id set, so removed items drop out and new ones come in.
+  if (!isFiltered()) { S.ids.clear(); S.idsFull = true; idsGen++; }
   for (const x of items) S.ids.add(x.id);
   if (same) {
     items.forEach((x, i) => { if (!itemSummaryEq(x, S.items[i])) { S.items[i] = x; replaceCell(i); } });
@@ -2622,20 +2626,33 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   S.total = r?.total ?? items.length;
   S.loaded = true;
   renderEmpty(); updateCount();
-  if (!S.idsFull) {
-    if (!isFiltered()) S.idsFull = true;
-    else collectAllIds();
-  }
+  if (!S.idsFull) collectAllIds();
 }
-// Knowing every library id lets descriptions link to in-app items.
+// Knowing every library id lets descriptions link to in-app items. A library-wide change
+// (SSE item event "*") or an unknown new id sets idsFull back to false, so the next load refreshes the set.
+let idsGen = 0;
+const invalidateIds = () => { S.idsFull = false; idsGen++; };
 async function collectAllIds() {
   S.idsFull = true;
+  const gen = idsGen;
   try {
     const r = await api('/api/items?adult=show', { quiet: true });
+    if (gen !== idsGen) return; // invalidated while this was in flight; the next load fetches anew
+    S.ids.clear();
     for (const x of r?.items || []) S.ids.add(x.id);
-  } catch { S.idsFull = false; }
+  } catch { if (gen === idsGen) S.idsFull = false; }
 }
-const scheduleListReload = (() => { let t = null; return (ms = 800) => { if (t) return; t = setTimeout(() => { t = null; loadItems({ silent: true }); }, ms); }; })();
+// One reload at a time. A sooner request pulls a pending later one forward (the sync-end reload must
+// not wait behind a slow one scheduled during the sync); a later request never delays a pending one.
+const scheduleListReload = (() => {
+  let t = null, due = 0;
+  return (ms = 800) => {
+    const at = Date.now() + ms;
+    if (t) { if (at >= due) return; clearTimeout(t); }
+    due = at;
+    t = setTimeout(() => { t = null; loadItems({ silent: true }); }, ms);
+  };
+})();
 
 function isFiltered() {
   return !!S.q || prefs.type !== 'all' || prefs.status !== 'all' || prefs.adult === 'hide' || prefs.adult === 'only' || prefs.labels?.length > 0;
@@ -2796,7 +2813,7 @@ async function saveName(it, value) {
     const r = await post('/api/items/' + ipath(it.id), { display_name: name });
     it.display_name = r.display_name;
     patchCard(r);
-    if (S.detail && S.detail.id === r.id) { S.detail.display_name = r.display_name; renderHead(); }
+    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.display_name = r.display_name; renderHead(); }
     toast('success', name ? `Renamed to "${name}".` : 'Back to the automatic name.');
     return true;
   } catch { return false; }
@@ -2862,7 +2879,7 @@ async function toggleFavorite(it) {
     const r = await post('/api/items/' + ipath(it.id), { favorite: !it.favorite });
     it.favorite = r.favorite;
     patchCard(r);
-    if (S.detail && S.detail.id === r.id) { S.detail.favorite = r.favorite; renderHead(); }
+    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.favorite = r.favorite; renderHead(); }
     else if (S.detail) refreshOpen();
   } catch { /* toasted */ }
   finally { busyItemActs.delete(k); }
@@ -2876,7 +2893,7 @@ async function toggleHidden(it) {
     const r = await post('/api/items/' + ipath(it.id), { hidden: next });
     it.hidden = r.hidden;
     if (SEL.delete(it.id)) renderSelBar();
-    if (S.detail && S.detail.id === r.id) { S.detail.hidden = r.hidden; renderHead(); }
+    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.hidden = r.hidden; renderHead(); }
     else if (S.detail) refreshOpen();
     loadItems({ silent: true });
     toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`,
@@ -2919,6 +2936,7 @@ async function removeItem(it) {
   if (!ok) return;
   try {
     await post(`/api/items/${ipath(it.id)}/remove`);
+    S.ids.delete(it.id);
     if (S.openId === it.id) closeItem();
     toast('success', custom ? 'Deleted. The folder is in the Recycle Bin.' : 'Removed.');
   } catch { /* toasted */ }
@@ -3122,7 +3140,7 @@ function makeCarousel() {
     fill(track, ...imgs.map(() => h('div', { class: 'slide' }, h('img', { alt: '', draggable: 'false', decoding: 'async' }))));
     if (prevSrc && prevSrc === cachedThumb && track.firstChild) {
       const sl = track.firstChild;
-      sl.style.backgroundImage = `url("${prevSrc.replace(/"/g, '%22')}")`;
+      sl.style.backgroundImage = `url("${cssStr(prevSrc)}")`;
       sl.firstChild?.addEventListener('load', () => { sl.style.backgroundImage = ''; }, { once: true });
     }
     // Kick off the active slide before building the strip so it gets first network/server priority.
@@ -3339,6 +3357,7 @@ async function openItem(id, { fromUrl = false } = {}) {
   clearTimeout(openStubTimer);
   const wasOpen = S.openId !== null;
   S.openId = id;
+  touchDetail();
   if (!fromUrl) setUrl({ id }, wasOpen ? 'replace' : 'push');
   if (!wasOpen) pushLayer(M.layer);
   M.imgKey = null; M.filesKey = null; M.detailsKey = null; M.descKey = null;
@@ -3382,14 +3401,23 @@ function hideItem() {
   removeLayer(M.layer); hideOv(M.ov);
 }
 
+// Counts local changes to the open item. A refresh GET that started before the latest change would
+// bring back the older state, so its response is dropped (and fetched again once).
+let detailSeq = 0;
+const touchDetail = () => { detailSeq++; };
 const refreshOpen = debounce(async () => {
   const id = S.openId;
   if (id === null) return;
+  const seq = detailSeq;
   try {
     const d = await api('/api/items/' + ipath(id), { quiet: true });
     if (S.openId !== id) return;
+    if (seq !== detailSeq) { refreshOpen(); return; }
     S.detail = d; renderModal(false); patchCard(d);
-  } catch { /* ignore transient */ }
+  } catch (e) {
+    // Deleted or removed meanwhile: close quietly. Other errors are transient.
+    if (e?.status === 404 && S.openId === id) { S.ids.delete(id); closeItem(); }
+  }
 }, 250);
 
 // Linking/unlinking changes the other item's count too; hidden items aren't counted.
@@ -3401,6 +3429,7 @@ function bumpRelCount(id, by, from) {
   if (cells[i]) replaceCell(i);
 }
 function setDetail(d, rerender = true) {
+  touchDetail();
   S.detail = d;
   if (rerender) renderModal(false);
   patchCard(d);
@@ -3483,7 +3512,7 @@ function renderHead() {
   const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
     title: favLabel, 'aria-label': favLabel, disabled: d._stub, onclick: async () => {
       favBtn.disabled = true;
-      try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
+      try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { touchDetail(); S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
       finally { if (favBtn.isConnected) favBtn.disabled = false; }
     } }, icon('star'));
   const hideBtn = h('button', { type: 'button', class: 'icon-btn hide-btn' + (d.hidden ? ' on' : ''), 'aria-pressed': String(!!d.hidden),
@@ -3843,13 +3872,13 @@ function renderDetails() {
     if (!det || det.id !== d.id || note.value === (det.note || '')) return;
     try {
       const r = await post('/api/items/' + ipath(d.id), { note: note.value });
-      if (S.detail && S.detail.id === d.id) S.detail.note = r?.note ?? note.value;
+      if (S.detail && S.detail.id === d.id) { touchDetail(); S.detail.note = r?.note ?? note.value; }
       noteSaved.textContent = 'Saved'; setTimeout(() => { noteSaved.textContent = ''; }, 1500);
     } catch { /* toasted */ }
   });
   const aliases = chipEditor({
     values: d.aliases || [], placeholder: 'Add an alias, press Enter', onChange: async (list) => {
-      try { const r = await post('/api/items/' + ipath(d.id), { aliases: list }); if (S.detail && S.detail.id === d.id) S.detail.aliases = r?.aliases ?? list; } catch { /* toasted */ }
+      try { const r = await post('/api/items/' + ipath(d.id), { aliases: list }); if (S.detail && S.detail.id === d.id) { touchDetail(); S.detail.aliases = r?.aliases ?? list; } } catch { /* toasted */ }
     },
   });
   const notesSec = dsec('Your notes', { action: noteSaved }, note,
@@ -4846,7 +4875,8 @@ const flushCards = throttleTrailing(async () => {
   const ids = [...pendingCards].slice(0, 20);
   ids.forEach((i) => pendingCards.delete(i));
   await Promise.all(ids.map(async (id) => {
-    try { patchCard(await api('/api/items/' + ipath(id), { quiet: true })); } catch { /* ignore */ }
+    try { patchCard(await api('/api/items/' + ipath(id), { quiet: true })); }
+    catch (e) { if (e?.status === 404) S.ids.delete(id); }
   }));
   if (pendingCards.size) flushCards();
 }, 1000);
@@ -4861,11 +4891,16 @@ function onDownloadEvent(e) {
 }
 function onItemEvent(e) {
   if (!e) return;
-  if (e.id === '*') { scheduleListReload(); if (S.openId !== null) refreshOpen(); return; }
+  if (e.id === '*') { invalidateIds(); scheduleListReload(); if (S.openId !== null) refreshOpen(); return; }
   const id = String(e.id);
   if (S.openId === id) refreshOpen();
   if (S.indexById.has(id)) { pendingCards.add(id); flushCards(); }
-  else scheduleListReload(1500);
+  else {
+    if (!S.ids.has(id)) invalidateIds(); // an item we have not seen: the id set is out of date
+    // During a sync there is one event per item; reloading the whole list for each would never stop.
+    // The sync-end status change and the "*" event reload once at the end.
+    scheduleListReload(S.status?.sync?.running ? 5000 : 1500);
+  }
 }
 
 let es = null, esTimer = 0, esDelay = 1000, esWasDown = false;
