@@ -551,7 +551,9 @@ fn media_path(u: &str, origin: &str, assets: &Path) -> Option<PathBuf> {
     if !canon_p.starts_with(&canon_assets) {
         return None;
     }
-    crate::config::strip_verbatim_prefix(&canon_p)
+    // Hand the shell the path as the user knows it (a mapped `Z:\...`), not the canonical
+    // `\\?\UNC\...` form, which ShellExecute and Explorer reject.
+    Some(crate::config::shell_path(&p))
 }
 
 fn wide(s: &str) -> Vec<u16> {

@@ -867,7 +867,9 @@ fn safe_binary_path(app: &AppRef, item_id: &str, filename: &str) -> Option<std::
     }
     let canon_base = std::fs::canonicalize(&base).ok()?;
     let canon_p = std::fs::canonicalize(&p).ok()?;
-    canon_p.starts_with(&canon_base).then_some(canon_p)
+    // Keep the path as the user knows it (a mapped `Z:\...`): the canonical form of a network
+    // path is `\\?\UNC\...`, which Explorer can't select.
+    canon_p.starts_with(&canon_base).then(|| crate::config::shell_path(&p))
 }
 
 async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path<(i64, String)>) -> ApiResult {
@@ -941,8 +943,8 @@ pub fn reveal(path: &std::path::Path) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let disp = path.to_string_lossy();
-        let cleaned = disp.strip_prefix(r"\\?\").unwrap_or(&disp);
+        let shell = crate::config::shell_path(path);
+        let cleaned = shell.to_string_lossy();
         if cleaned.chars().any(|c| c == '"' || c.is_control()) {
             return;
         }

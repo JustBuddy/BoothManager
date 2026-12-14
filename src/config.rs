@@ -52,6 +52,23 @@ pub fn strip_verbatim_prefix(path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+/// A form of `path` that Explorer and `ShellExecuteW` accept: absolute and without the verbatim prefix.
+/// `\\?\C:\x` becomes `C:\x` and `\\?\UNC\server\share\x` becomes `\\server\share\x`.
+pub fn shell_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = abs.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    abs
+}
+
 /// True if `path` looks like a Windows UNC/network share path (`\\server\share` or `//server/share`).
 pub fn is_unc_path(path: &Path) -> bool {
     if let Some(s) = path.to_str() {
@@ -323,6 +340,13 @@ mod tests {
             assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.png")), None);
         }
         assert_eq!(strip_verbatim_prefix(Path::new(r"C:\Assets\a.png")), Some(PathBuf::from(r"C:\Assets\a.png")));
+        #[cfg(windows)]
+        {
+            assert_eq!(shell_path(Path::new(r"\\?\C:\Assets\a.png")), PathBuf::from(r"C:\Assets\a.png"));
+            assert_eq!(shell_path(Path::new(r"\\?\UNC\server\share\a.png")), PathBuf::from(r"\\server\share\a.png"));
+            assert_eq!(shell_path(Path::new(r"Z:\Apps\a.png")), PathBuf::from(r"Z:\Apps\a.png"));
+            assert_eq!(shell_path(Path::new(r"\\server\share\a.png")), PathBuf::from(r"\\server\share\a.png"));
+        }
     }
 
     #[test]
