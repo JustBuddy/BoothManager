@@ -244,14 +244,14 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             false
         })
         .with_new_window_req_handler(move |u, _| {
-            // Links with target=_blank: safe local files open in their default app; executables/scripts
-            // are revealed in Explorer instead of launched directly; web pages open in the browser.
+            // Links with target=_blank: known data files open in their default app; anything else is
+            // revealed in Explorer instead of launched; web pages open in the browser.
             match media_path(&u, &origin, &assets) {
-                Some(p) if is_dangerous_executable(&p) => {
-                    crate::server::reveal(&p);
+                Some(p) if opens_directly(&p) => {
+                    let _ = open::that_detached(p);
                 }
                 Some(p) => {
-                    let _ = open::that_detached(p);
+                    crate::server::reveal(&p);
                 }
                 None if is_local(&u, &origin) => {}
                 None => open_external(&u),
@@ -462,68 +462,20 @@ fn is_allowed_fetch_nav(u: &str) -> bool {
         || h.ends_with(".cloudflare.com")
 }
 
-fn is_dangerous_executable(p: &Path) -> bool {
+/// Files that may open straight in their default app from a link: data people expect to view or import
+/// (images, archives, Unity packages, models, documents, media). Everything else (executables, scripts,
+/// shortcuts, installers, disk images, HTML/SVG, and types nobody thought of, such as .sh with Git for
+/// Windows or .pyz with the Python launcher) is shown in Explorer instead of being launched.
+fn opens_directly(p: &Path) -> bool {
     let Some(ext) = p.extension().and_then(|e| e.to_str()) else { return false };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "exe"
-            | "msi"
-            | "msp"
-            | "msix"
-            | "appx"
-            | "appinstaller"
-            | "bat"
-            | "cmd"
-            | "com"
-            | "scr"
-            | "pif"
-            | "ps1"
-            | "psm1"
-            | "psd1"
-            | "py"
-            | "pyw"
-            | "vbs"
-            | "vbe"
-            | "js"
-            | "jse"
-            | "wsf"
-            | "wsh"
-            | "hta"
-            | "lnk"
-            | "url"
-            | "website"
-            | "reg"
-            | "inf"
-            | "cpl"
-            | "msc"
-            | "jar"
-            | "jnlp"
-            | "dll"
-            | "ocx"
-            | "sys"
-            | "chm"
-            | "application"
-            | "appref-ms"
-            | "gadget"
-            | "vb"
-            | "scf"
-            | "settingcontent-ms"
-            | "searchconnector-ms"
-            | "library-ms"
-            | "diagcab"
-            | "iso"
-            | "img"
-            | "vhd"
-            | "vhdx"
-            | "xll"
-            | "xlam"
-            | "svg"
-            | "html"
-            | "htm"
-            | "mht"
-            | "mhtml"
-            | "theme"
-            | "themepack"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "psd" | "clip" | "kra"
+            | "zip" | "7z" | "rar"
+            | "unitypackage"
+            | "fbx" | "obj" | "blend" | "vrm"
+            | "pdf" | "txt" | "md" | "rtf"
+            | "mp4" | "mov" | "webm" | "mkv" | "mp3" | "wav" | "ogg" | "flac" | "m4a"
     )
 }
 
@@ -587,5 +539,20 @@ fn fallback_to_browser(url: &str, why: &str) -> ! {
     let _ = open::that_detached(url);
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_data_files_open_directly() {
+        for f in ["a.zip", "Model.UNITYPACKAGE", "cover.png", "readme.txt", "guide.pdf"] {
+            assert!(opens_directly(Path::new(f)), "{f}");
+        }
+        for f in ["setup.exe", "run.bat", "x.sh", "x.pyz", "conn.rdp", "page.html", "img.svg", "noext", "a.zip.lnk"] {
+            assert!(!opens_directly(Path::new(f)), "{f}");
+        }
     }
 }

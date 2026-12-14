@@ -130,11 +130,16 @@ impl App {
         self.config.read().unwrap().translate_target.clone()
     }
 
-    pub fn save_config(&self) {
-        let cfg = self.cfg();
-        if let Err(e) = cfg.save(&self.paths.config) {
-            eprintln!("failed to save config: {e}");
+    /// Writes the current config to disk. The snapshot is taken under the save lock, so when two saves race
+    /// (a rotated cookie during a settings change) the newest config is the one written last.
+    pub fn save_config(&self) -> anyhow::Result<()> {
+        static SAVE: Mutex<()> = Mutex::new(());
+        let _guard = SAVE.lock().unwrap_or_else(|p| p.into_inner());
+        let res = self.cfg().save(&self.paths.config);
+        if let Err(e) = &res {
+            eprintln!("failed to save config: {e:#}");
         }
+        res
     }
 
     pub fn adult_regex(&self) -> Option<regex::Regex> {
@@ -248,7 +253,7 @@ impl App {
     pub fn persist_rotated_cookie(&self) {
         if let Some(c) = self.booth.take_rotated() {
             self.config.write().unwrap().cookie = Some(c);
-            self.save_config();
+            let _ = self.save_config(); // logged; the next save retries
         }
     }
 

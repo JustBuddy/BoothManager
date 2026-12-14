@@ -394,12 +394,12 @@ async fn translate_lines(app: &AppRef, lines: &[String], lang: &str) -> Result<V
         _ => {}
     }
     let joined = lines.join("\n");
-    let t = google(app, &joined, lang).await?;
-    let out: Vec<String> = t.split('\n').map(str::to_string).collect();
-    if out.len() == lines.len() {
+    let segs = google_segments(app, &joined, lang).await?;
+    if let Some(out) = align_lines(&segs, lines) {
         return Ok(out);
     }
-    // Line count changed: fall back to one request per line.
+    // Google merged or split lines: one request per line. (Only counting lines is not enough: a merge and a
+    // split in the same batch keep the count and shift translations onto the wrong names, permanently.)
     let mut v = Vec::new();
     for l in lines {
         v.push(google(app, l, lang).await?);
@@ -416,7 +416,51 @@ async fn translate_one(app: &AppRef, text: &str, lang: &str) -> Result<String> {
     google(app, text, lang).await
 }
 
+/// Splits Google's sentence segments back into one translation per input line. Each segment carries its
+/// source text, which says where the lines end. `None` unless the sources match the input line for line
+/// and no segment spans two lines.
+fn align_lines(segs: &[(String, String)], lines: &[String]) -> Option<Vec<String>> {
+    let squash = |s: &str| s.split_whitespace().collect::<String>();
+    let mut out = vec![String::new(); lines.len()];
+    let mut src_line = String::new();
+    let mut i = 0;
+    for (tr, src) in segs {
+        let mut used = false;
+        for piece in src.split_inclusive('\n') {
+            let content = piece.trim_end_matches(['\n', '\r']);
+            if !content.trim().is_empty() {
+                if used || i >= lines.len() {
+                    return None; // one translated sentence covers text from two lines
+                }
+                out[i].push_str(tr.trim_end_matches(['\n', '\r']));
+                used = true;
+            }
+            src_line.push_str(content);
+            if piece.ends_with('\n') {
+                if i >= lines.len() || squash(&src_line) != squash(&lines[i]) {
+                    return None;
+                }
+                src_line.clear();
+                i += 1;
+            }
+        }
+        if !used && !tr.trim().is_empty() {
+            return None;
+        }
+    }
+    // The last line has no trailing newline.
+    if i + 1 == lines.len() && squash(&src_line) == squash(&lines[i]) {
+        i += 1;
+    }
+    (i == lines.len()).then(|| out.into_iter().map(|s| s.trim().to_string()).collect())
+}
+
 async fn google(app: &AppRef, text: &str, lang: &str) -> Result<String> {
+    Ok(google_segments(app, text, lang).await?.into_iter().map(|(tr, _)| tr).collect())
+}
+
+/// Google Translate's answer as (translation, source text) per sentence.
+async fn google_segments(app: &AppRef, text: &str, lang: &str) -> Result<Vec<(String, String)>> {
     for attempt in 0..8u32 {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let resp = app
@@ -447,10 +491,11 @@ async fn google(app: &AppRef, text: &str, lang: &str) -> Result<String> {
             continue;
         }
         let v: Value = resp.error_for_status()?.json().await?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         for seg in v.get(0).and_then(Value::as_array).into_iter().flatten() {
             if let Some(s) = seg.get(0).and_then(Value::as_str) {
-                out.push_str(s);
+                let src = seg.get(1).and_then(Value::as_str).unwrap_or("");
+                out.push((s.to_string(), src.to_string()));
             }
         }
         return Ok(out);
@@ -582,4 +627,46 @@ async fn deepl(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>
         return Ok(out);
     }
     bail!("DeepL keeps refusing requests (rate limited)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn aligns_google_segments_to_lines() {
+        // Shape of a real answer: line 1 split into two sentences, an empty line, no newline at the end.
+        let s = segs(&[
+            ("Original 3D model. ", "オリジナル3Dモデル。"),
+            ("It's summer clothes!\n", "夏の服です！\n"),
+            ("blue dress\n\n", "青いドレス\n\n"),
+            ("red hat", "赤い帽子"),
+        ]);
+        let l = lines(&["オリジナル3Dモデル。夏の服です！", "青いドレス", "", "赤い帽子"]);
+        assert_eq!(align_lines(&s, &l).unwrap(), ["Original 3D model. It's summer clothes!", "blue dress", "", "red hat"]);
+    }
+
+    #[test]
+    fn refuses_shifted_batches() {
+        let l = lines(&["A", "B", "C"]);
+        // As many output lines as input lines, but A and B were merged into one sentence and C split:
+        // the old line-count check stored the translation of C under B.
+        let merged = segs(&[("ab\n", "A\nB\n"), ("c1\n", "C"), ("c2", "")]);
+        assert!(align_lines(&merged, &l).is_none());
+        // Sources that do not match the input.
+        let wrong = segs(&[("a\n", "A\n"), ("x\n", "X\n"), ("c", "C")]);
+        assert!(align_lines(&wrong, &l).is_none());
+        // The last line is missing.
+        let short = segs(&[("a\n", "A\n"), ("b\n", "B\n")]);
+        assert!(align_lines(&short, &l).is_none());
+        let ok = segs(&[("a\n", "A\n"), ("b\n", "B\n"), ("c", "C")]);
+        assert_eq!(align_lines(&ok, &l).unwrap(), ["a", "b", "c"]);
+    }
 }

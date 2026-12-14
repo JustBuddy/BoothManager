@@ -1368,7 +1368,9 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
             || b.get("deepl_key").is_some() || b.get("langbly_key").is_some();
         (c.translate_target != old_lang, c.translate_enabled && restart, !old_updates && c.check_updates)
     };
-    app.save_config();
+    if let Err(e) = app.save_config() {
+        app.toast("error", format!("Settings could not be saved: {e:#}"));
+    }
     if lang_changed {
         let app2 = app.clone();
         tokio::task::spawn_blocking(move || {
@@ -1403,11 +1405,14 @@ async fn login(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
         Ok(Some(c)) => {
             app.config.write().unwrap().cookie = Some(c.clone());
             app.booth.set_cookie(Some(c));
-            app.save_config();
+            let saved = app.save_config();
             *app.logged_in.lock().unwrap() = Some(true);
             app.mark_status();
             let _ = crate::db::kv_set(&app.db(), "login_at", &now().to_string());
-            app.toast("success", "Connected to BOOTH");
+            match saved {
+                Ok(()) => app.toast("success", "Connected to BOOTH"),
+                Err(e) => app.toast("warn", format!("Connected to BOOTH, but the login could not be saved and will be lost on restart: {e:#}")),
+            }
             Ok(Json(json!({ "ok": true, "logged_in": true })))
         }
         Ok(None) => Ok(Json(json!({ "ok": false, "logged_in": false, "error": "BOOTH rejected this cookie. Copy a fresh _plaza_session_nktz7u value while logged in." }))),
@@ -1418,7 +1423,9 @@ async fn login(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
 async fn logout(State(app): State<AppRef>) -> ApiResult {
     app.config.write().unwrap().cookie = None;
     app.booth.set_cookie(None);
-    app.save_config();
+    if let Err(e) = app.save_config() {
+        app.toast("error", format!("Logged out, but the settings file could not be updated: {e:#}"));
+    }
     *app.logged_in.lock().unwrap() = None;
     app.mark_status();
     Ok(Json(json!({ "ok": true })))

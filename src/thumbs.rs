@@ -34,7 +34,8 @@ pub fn stamp_path(app: &AppRef, id: &str) -> PathBuf {
 
 /// Deletes an item's thumbnail, its version stamp, and any cached mini/view variants.
 pub fn remove(app: &AppRef, id: &str) {
-    let prefix = format!("{}__", safe(id));
+    // Variants are `<id>__img_…`; matching only that keeps id `a` from deleting the cache of id `a__b`.
+    let prefix = format!("{}__img_", safe(id));
     let _ = std::fs::remove_file(thumb_path(app, id));
     let _ = std::fs::remove_file(app.paths.thumbs.join(format!("{}.v", safe(id))));
     if let Ok(rd) = std::fs::read_dir(&app.paths.thumbs) {
@@ -172,8 +173,16 @@ pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant
     Ok(out.to_path_buf())
 }
 
+/// File-name form of an item id, distinct for every id. Plain ASCII ids (all Booth ids) are used as they are;
+/// any other id gets a hash suffix, since `衣装セット` and `衣装パック` would otherwise both become `_____`
+/// and share (and delete) one thumbnail. `~` never occurs in a plain id, so the two forms cannot collide.
 fn safe(id: &str) -> String {
-    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_';
+    if id.chars().all(plain) {
+        return id.to_string();
+    }
+    let cleaned: String = id.chars().map(|c| if plain(c) { c } else { '_' }).take(40).collect();
+    format!("{cleaned}~{:016x}", fnv1a(&[id.as_bytes()]))
 }
 
 /// Returns the thumbnail file, generating it if needed. `Ok(None)` when the item has no local image.
@@ -343,6 +352,18 @@ pub async fn generate_missing(app: AppRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_names_are_distinct() {
+        // Plain ids keep their existing file names, so current thumbnails stay valid.
+        assert_eq!(safe("5541093"), "5541093");
+        assert_eq!(safe("creator.winter-coat"), "creator.winter-coat");
+        // Ids that only differ in non-ASCII characters used to share `____`.
+        let (a, b) = (safe("衣装セット"), safe("衣装パック"));
+        assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || "._-~".contains(c)), "{a}");
+        assert_ne!(safe("a b"), safe("a_b"));
+    }
 
     #[test]
     fn generates_mini_and_view_variants() {

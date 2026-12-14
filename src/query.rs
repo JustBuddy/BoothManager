@@ -114,8 +114,9 @@ LEFT JOIN (SELECT il.item_id, group_concat(il.label_id, ',' ORDER BY l.position,
 ";
 
 fn is_gif_path(s: &str) -> bool {
-    let clean = s.split(['?', '#']).next().unwrap_or(s);
-    clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(".gif")
+    // Byte comparison: slicing the str could split a multi-byte character (`…画像`) and panic.
+    let clean = s.split(['?', '#']).next().unwrap_or(s).as_bytes();
+    clean.len() >= 4 && clean[clean.len() - 4..].eq_ignore_ascii_case(b".gif")
 }
 
 fn thumb_urls(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: &Option<String>) -> (Option<String>, Option<String>) {
@@ -872,6 +873,16 @@ pub fn facets(app: &AppRef) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gif_paths() {
+        assert!(is_gif_path("a/b.GIF?x=1"));
+        assert!(!is_gif_path("a/b.png"));
+        assert!(!is_gif_path("gif"));
+        // Used to panic: the last 4 bytes start inside a multi-byte character.
+        assert!(!is_gif_path("https://example.com/画像"));
+        assert!(!is_gif_path("…画像"));
+    }
+
     #[test]
     fn tokenizes() {
         let t = tokenize(r#"shop:"foo bar" -is:adult hoodie tag:衣装 http://x"#);

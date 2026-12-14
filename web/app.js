@@ -2355,9 +2355,12 @@ function syncGif(cell) {
   else stopGif(cell);
 }
 function replaceCell(idx) {
-  const n = makeCell(S.items[idx], idx);
+  // Cells are mounted in chunks: one that is not mounted yet is built from S.items when its chunk comes.
+  // Writing it here would leave a hole in `cells` and shift every later card's index.
   const old = cells[idx];
-  if (old) {
+  if (!old) return;
+  const n = makeCell(S.items[idx], idx);
+  {
     const focused = document.activeElement === old;
     n.tabIndex = old.tabIndex;
     if (old.classList.contains('sel')) n.classList.add('sel');
@@ -2373,7 +2376,7 @@ function replaceCell(idx) {
       const newVeil = n.querySelector('.blur-veil');
       if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === newImg.dataset.src) {
         newVeil.replaceWith(oldVeil);
-      } else if (newVeil) {
+      } else if (newVeil && prefs.adultBlur) {
         const vi = newVeil.querySelector('.th-blur');
         if (vi) vi.src = oldImg.dataset.src;
       }
@@ -2587,7 +2590,11 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
     if (e.name === 'AbortError') return;
     if (beforeRender) await beforeRender();
     if (ctl.signal.aborted) return;
+    // A background refresh that fails (server busy, connection blip) keeps the library on screen and
+    // tries again; only a load the user is waiting for shows the error card.
+    if (silent && S.loaded && !S.loadError) { scheduleListReload(5000); return; }
     S.loadError = e.message; S.loaded = true; S.items = []; S.indexById.clear(); S.total = 0;
+    if (SEL.size) { SEL.clear(); selAnchor = -1; renderSelBar(); }
     renderGrid(); renderEmpty(); updateCount();
     return;
   }

@@ -523,6 +523,15 @@ async fn diagnose(app: AppRef, save_html: bool) -> Result<()> {
 
 async fn headless_sync(app: AppRef) -> Result<()> {
     println!("BoothManager: syncing {}", app.paths.root.display());
+    let failed_ids = |app: &AppRef| -> std::collections::HashSet<i64> {
+        let db = app.db();
+        let mut st = match db.prepare("SELECT id FROM downloadables WHERE state='failed' AND removed=0") {
+            Ok(st) => st,
+            Err(_) => return Default::default(),
+        };
+        st.query_map([], |r| r.get(0)).map(|m| m.filter_map(|r| r.ok()).collect()).unwrap_or_default()
+    };
+    let failed_before = failed_ids(&app);
     downloads::start(&app);
     sync::start(&app, false);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -542,10 +551,26 @@ async fn headless_sync(app: AppRef) -> Result<()> {
         }
     }
     let err = app.sync.lock().unwrap().last_error.clone();
-    match err {
-        Some(e) => anyhow::bail!(e),
-        None => Ok(()),
+    if let Some(e) = err {
+        anyhow::bail!(e);
     }
+    // Task Scheduler only sees the exit code: a sync that could not check purchases, or downloads that
+    // failed, must not report success.
+    if *app.logged_in.lock().unwrap() != Some(true) {
+        anyhow::bail!(
+            "Not logged in to BOOTH (the session expired or no cookie is set), so purchases were not checked. \
+             Open BoothManager and log in again in Settings → Account."
+        );
+    }
+    let failed = failed_ids(&app).difference(&failed_before).count();
+    if failed > 0 {
+        anyhow::bail!(
+            "{failed} download{} failed. Open BoothManager to see why and retry.",
+            if failed == 1 { "" } else { "s" }
+        );
+    }
+    println!("Sync finished.");
+    Ok(())
 }
 
 #[cfg(test)]

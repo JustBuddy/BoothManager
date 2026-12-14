@@ -307,7 +307,7 @@ async fn run_one(app: AppRef, id: i64) {
                     let db = app.db();
                     // Do not overwrite 'ignored' if the user ignored an active download.
                     let _ = db.execute(
-                        "UPDATE downloadables SET state='available', bytes_done=0 WHERE id=? AND state='downloading'",
+                        "UPDATE downloadables SET state='available', bytes_done=0 WHERE id=? AND state IN ('queued', 'downloading')",
                         [id],
                     );
                 }
@@ -316,8 +316,10 @@ async fn run_one(app: AppRef, id: i64) {
                     let msg = format!("{e:#}");
                     eprintln!("download {id} failed: {msg}");
                     let db = app.db();
+                    // Also from 'queued': a failure before the download starts (e.g. the drive is gone) must not leave
+                    // the row queued forever with nothing in the queue.
                     let _ = db.execute(
-                        "UPDATE downloadables SET state='failed', error=? WHERE id=? AND state='downloading'",
+                        "UPDATE downloadables SET state='failed', error=? WHERE id=? AND state IN ('queued', 'downloading')",
                         params![msg, id],
                     );
                     if is_not_logged_in(&e) {
