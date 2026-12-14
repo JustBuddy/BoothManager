@@ -4,7 +4,6 @@
 //! (ported from BoothDownloader-web) that looks for avatar names in the asset's title, tags and variations.
 //! Names the user set (Rename) and aliases count on both sides: as names of an avatar, and as text of an asset.
 
-use crate::db;
 use anyhow::Result;
 use regex::Regex;
 use rusqlite::{params, Connection};
@@ -269,26 +268,48 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         v
     };
     let blocked_ref: HashSet<(&str, &str)> = blocked.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let want: HashMap<(&str, &str), &str> = pairs.into_iter().filter(|(k, _)| !blocked_ref.contains(k)).collect();
+    let existing: HashMap<(String, String), String> = {
+        let mut st = conn.prepare("SELECT src, dst, kind FROM relations")?;
+        let v = st.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?.collect::<Result<_, _>>()?;
+        v
+    };
+    // Only the difference is written: on a network drive every rewritten page goes over the wire,
+    // and this runs after every scan, sync and edit. Manual links are never touched.
     let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM relations WHERE kind<>'manual'", [])?;
+    for ((src, dst), kind) in &existing {
+        if kind == "manual" {
+            continue;
+        }
+        match want.get(&(src.as_str(), dst.as_str())) {
+            Some(k) if *k == kind.as_str() => {}
+            Some(k) => {
+                tx.execute("UPDATE relations SET kind=?3 WHERE src=?1 AND dst=?2", params![src, dst, k])?;
+            }
+            None => {
+                tx.execute("DELETE FROM relations WHERE src=?1 AND dst=?2", params![src, dst])?;
+            }
+        }
+    }
     let mut n = 0;
     {
         let mut ins = tx.prepare("INSERT OR IGNORE INTO relations(src, dst, kind) VALUES(?1,?2,?3)")?;
-        for ((src, dst), kind) in pairs {
-            if blocked_ref.contains(&(src, dst)) {
-                continue;
+        for (&(src, dst), &kind) in &want {
+            match existing.get(&(src.to_string(), dst.to_string())) {
+                Some(k) if k == "manual" => {}
+                Some(_) => n += 1,
+                None => n += ins.execute(params![src, dst, kind])?,
             }
-            n += ins.execute(params![src, dst, kind])?;
         }
     }
     tx.commit()?;
-    let _ = db::kv_set(conn, "relations_at", &db::now().to_string());
     Ok(n)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db;
 
     fn setup() -> Connection {
         let dir = std::env::temp_dir().join(format!("bm-rel-{}", std::process::id()));

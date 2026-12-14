@@ -168,7 +168,8 @@ pub fn sync_page_downloadables(conn: &Connection, id: &str, v: &Value, insert_an
     } else {
         for (dl_id, name) in &dls {
             conn.execute(
-                "UPDATE downloadables SET in_page=1, removed=0, label=COALESCE(label, ?2) WHERE id=?1 AND item_id=?3",
+                "UPDATE downloadables SET in_page=1, removed=0, label=COALESCE(label, ?2) WHERE id=?1 AND item_id=?3
+                   AND (in_page IS NOT 1 OR removed IS NOT 0 OR (label IS NULL AND ?2 IS NOT NULL))",
                 params![dl_id, name, id],
             )?;
         }
@@ -307,7 +308,7 @@ pub fn update_image_info(app: &AppRef, id: &str) {
         "UPDATE items SET image_bytes=?2,
             thumb_v = CASE WHEN thumb_src IS ?3 THEN thumb_v ELSE thumb_v + 1 END,
             accent = CASE WHEN thumb_src IS ?3 THEN accent ELSE NULL END,
-            thumb_src=?3 WHERE id=?1",
+            thumb_src=?3 WHERE id=?1 AND (image_bytes IS NOT ?2 OR thumb_src IS NOT ?3)",
         params![id, bytes as i64, src],
     );
 }

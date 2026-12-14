@@ -15,21 +15,45 @@ const RETRY_SECS: i64 = 24 * 3600;
 
 /// Records the shop of an item from Booth's item JSON.
 pub fn upsert_from_json(conn: &Connection, v: &Value) -> Result<()> {
+    record(conn, v, true)
+}
+
+#[cfg(test)]
+pub fn upsert_from_raw(conn: &Connection, raw: &str) -> Result<()> {
+    upsert_from_json(conn, &serde_json::from_str(raw)?)
+}
+
+/// Adds the shop of a saved item page unless it is already known. Saved pages can be years apart,
+/// so letting each overwrite the profile would flip it between old names and icons on every scan
+/// (and refetch the icon); fresh pages go through `upsert_from_json`.
+pub fn insert_from_raw(conn: &Connection, raw: &str) -> Result<()> {
+    record(conn, &serde_json::from_str(raw)?, false)
+}
+
+fn record(conn: &Connection, v: &Value, update: bool) -> Result<()> {
     let Some(shop) = v.get("shop") else { return Ok(()) };
     let s = |k: &str| shop.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty());
     let (Some(url), Some(name)) = (s("url"), s("name")) else { return Ok(()) };
     let subdomain = s("subdomain").filter(|d| valid_subdomain(d));
+    let on_conflict = if update {
+        // Unchanged shops aren't rewritten; seen_at only needs day precision for picking the most
+        // recent profile.
+        "DO UPDATE SET subdomain=COALESCE(excluded.subdomain, subdomain), name=excluded.name,
+           icon_url=COALESCE(excluded.icon_url, icon_url), verified=excluded.verified, seen_at=excluded.seen_at
+         WHERE subdomain IS NOT COALESCE(excluded.subdomain, subdomain) OR name IS NOT excluded.name
+           OR icon_url IS NOT COALESCE(excluded.icon_url, icon_url) OR verified IS NOT excluded.verified
+           OR seen_at IS NULL OR seen_at < excluded.seen_at - 86400"
+    } else {
+        "DO NOTHING"
+    };
     conn.execute(
-        "INSERT INTO shops(url, subdomain, name, icon_url, verified, seen_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(url) DO UPDATE SET subdomain=COALESCE(excluded.subdomain, subdomain), name=excluded.name,
-           icon_url=COALESCE(excluded.icon_url, icon_url), verified=excluded.verified, seen_at=excluded.seen_at",
+        &format!(
+            "INSERT INTO shops(url, subdomain, name, icon_url, verified, seen_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(url) {on_conflict}"
+        ),
         params![url, subdomain, name, s("thumbnail_url"), shop.get("verified").and_then(Value::as_bool).unwrap_or(false), now()],
     )?;
     Ok(())
-}
-
-pub fn upsert_from_raw(conn: &Connection, raw: &str) -> Result<()> {
-    upsert_from_json(conn, &serde_json::from_str(raw)?)
 }
 
 pub fn valid_subdomain(d: &str) -> bool {
