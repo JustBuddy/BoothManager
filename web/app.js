@@ -2429,9 +2429,33 @@ function itemSummaryEq(a, b) {
   return true;
 }
 
+// Placeholder cards while the first page loads. On a slow drive (a network share) that takes a few
+// seconds; locally they never show, because they fade in only after a short delay (see .cell.skel).
+function renderSkeleton() {
+  const grid = el.grid;
+  const cs = getComputedStyle(grid);
+  const gap = parseFloat(cs.columnGap) || 28;
+  const size = parseFloat(cs.getPropertyValue('--card-size')) || 220;
+  const cols = Math.max(1, Math.floor((grid.clientWidth + gap) / (size + gap)));
+  const rows = Math.max(1, Math.ceil((innerHeight - grid.getBoundingClientRect().top) / (size + 80 + gap)));
+  const bar = (w) => h('span', { class: 'skel-bar', style: `width:${w}%` });
+  const cells = [];
+  for (let i = 0; i < Math.min(cols * rows, 60); i++) {
+    cells.push(h('li', { class: 'cell skel', 'aria-hidden': 'true' },
+      h('div', { class: 'card' }, h('div', { class: 'thumb' }),
+        h('div', { class: 'meta' },
+          h('div', { class: 'name' }, bar(70 + ((i * 37) % 25))),
+          h('div', { class: 'shop' }, bar(35 + ((i * 53) % 25))),
+          h('div', { class: 'stat' }, bar(30))))));
+  }
+  grid.setAttribute('aria-busy', 'true');
+  fill(grid, ...cells);
+}
+
 function renderGrid() {
   const token = ++renderToken;
   const grid = el.grid;
+  grid.removeAttribute('aria-busy');
   const items = S.items;
   const nextIds = new Set(items.map((x) => x.id));
 
@@ -4989,6 +5013,7 @@ const bootMeta = Promise.all([
   if (st) onStatus(st);
   if (lb) setLabels(lb.labels, lb.palette);
 });
+renderSkeleton();
 loadItems({ beforeRender: () => bootMeta });
 connectEvents();
 if (URLQ.get('id')) openItem(URLQ.get('id'), { fromUrl: true });

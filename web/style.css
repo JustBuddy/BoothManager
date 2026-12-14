@@ -406,6 +406,13 @@ body.adult-blur .hero-tile.adult:hover .hero-tile-th, body.adult-blur .hero-tile
 @media (prefers-reduced-motion: reduce) { .hero-card, .hero-card::after, .hero-tile { animation: none; } }
 body.reduce-motion .hero-card::after { display: none; }
 .thumb { position: relative; aspect-ratio: 1; background: #0a0a0c; overflow: hidden; flex: none; }
+/* Loading placeholders (renderSkeleton): fade in late so a fast load never flashes them, then shimmer. */
+.cell.skel { cursor: default; pointer-events: none; animation: fade-in 0.4s ease 0.25s both; }
+.cell.skel .meta { background: #121216; border-top-color: transparent; }
+.skel-bar { display: block; height: 0.8em; margin-top: 0.25em; border-radius: 6px; background: #ffffff0d; }
+.cell.skel .thumb::after, .cell.skel .skel-bar { background-image: linear-gradient(100deg, transparent 30%, #ffffff0a 50%, transparent 70%); background-size: 250% 100%; animation: skel-shine 1.6s ease-in-out infinite; }
+.cell.skel .thumb::after { content: ''; position: absolute; inset: 0; }
+@keyframes skel-shine { from { background-position: 100% 0; } to { background-position: 0 0; } }
 .th { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity 0.4s ease; }
 .th.loaded { opacity: 1; }
 .th.instant { transition: none; }
