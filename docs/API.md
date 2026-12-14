@@ -98,9 +98,9 @@ interface ItemDetail extends ItemSummary {
     logged_in: boolean | null,   // null = not checked yet / no cookie
     has_cookie: boolean,
     sync: { running: boolean, phase: string, message: string, done: number, total: number,
-            last_finished: number | null, last_error: string | null },
+            last_finished: number | null, last_error: string | null },  // last_error also reports a startup scan error or a broken config.json (kept as config.json.bad)
     downloads: { active: number, queued: number, failed: number, speed_bps: number, paused: boolean },
-    counts: { items: number, updates: number, not_downloaded: number, hidden: number },
+    counts: { items: number, updates: number, not_downloaded: number, hidden: number },  // the last known counts while the database is busy; refreshed on the next status
     translate: TranslateStatus,
     update: UpdateStatus
   }
@@ -166,6 +166,7 @@ interface ItemDetail extends ItemSummary {
 - `POST /api/items/add` body `{url: string}` → `ItemDetail & {queued?: number, existing?: true}`. Adds a Booth item by link or bare id
   (source `manual`, e.g. a free item outside the purchase library): fetches details and images, links relations and, when logged in and
   auto-download is on, queues its files. An item that is already in the library comes back with `existing: true` and is left unchanged.
+  Once started, the add runs to completion even if the request is dropped.
   400 for input that is not a Booth item link, 404 when Booth has no such item.
 - `POST /api/items/:id/remove` → `{ok: true}`. Deletes a `custom`, `manual` or `local` item: its folder in `Assets/` goes to the
   Recycle Bin first, then the database rows and thumbnail are removed. 404 for unknown items; 400 for other sources (purchases, gifts and free items; sync would bring them back),
@@ -220,11 +221,14 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
   where `DlRow = Downloadable & { item_id: string, item_name: string, item_name_en: string|null, item_display_name: string|null, thumb_url: string|null, speed_bps: number }`.
   `recent` = last 50 completed.
 - `POST /api/downloads/pause`, `POST /api/downloads/resume`, `POST /api/downloads/cancel-all` → `{ok: true}`
+- When the Booth session expires mid-download, the queue pauses itself (`paused: true`) and the file goes back in the queue instead of failing.
+  A successful `POST /api/login` resumes a queue that was paused this way.
 - `POST /api/downloads/retry-failed` → `{ok: true, queued: number}`. Requeues every failed download. No login cookie needed.
 - `POST /api/downloads/all` → `{queued: number}`. Queues every available downloadable in the library. 400 without a login cookie.
 
 ### Sync
 - `POST /api/sync` body `{full?: boolean}` → `{started: boolean}`. A full sync refetches metadata for every item.
+  `BoothManager.exe sync` uses this to hand its sync to an app that already has the library open (one instance per library).
 - `POST /api/sync/cancel` → `{ok: true}`
 
 ### Import
@@ -235,6 +239,8 @@ Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares 
   `BoothDownloaderOut` subfolder; `existing` counts entries whose item folder already exists in `Assets/`.
 - `POST /api/import` body `{path: string, mode?: "move" | "copy"}` (default `move`) → `{started: true}`. Runs in the background, progress shows as sync
   phase `import` (see `/api/status` and `status` events). 400 with a readable `error` for an invalid folder or when a sync or import is already running.
+  Nothing in `Assets/` is overwritten: with `move`, a source file is only deleted once `Assets/` holds identical bytes, and a zip only once every
+  entry arrived. Files that stayed in the import folder because `Assets/` has a different file of the same name are counted in the result message.
 
 ### Settings & login
 - `GET /api/settings` →
@@ -258,7 +264,8 @@ Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares 
 - `POST /api/translate/start` → `{ok: true}`. Starts a translation run; if one is running, it picks up new texts when done.
   400 while translation is off.
 - `POST /api/login` body `{cookie: string}` → `{ok: boolean, logged_in: boolean, error?: string}`
-  (validates against Booth and stores it; accepts the raw `_plaza_session_nktz7u` value or a whole `Cookie:` header string)
+  (validates against Booth and stores it; accepts the raw `_plaza_session_nktz7u` value or a whole `Cookie:` header string).
+  If the settings file can't be written, the login still works for this session and a warning toast says it will be lost on restart.
 - `POST /api/logout` → `{ok: true}`
 
 ### Static
