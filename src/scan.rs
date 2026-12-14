@@ -197,7 +197,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                     let scanned = scan_dir_fs(app, id, db_item, dls, known_shops);
                     local_out.push((idx, scanned));
                     let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-                    if done % 16 == 0 || done == total {
+                    if done.is_multiple_of(16) || done == total {
                         app.set_progress(done as u64, total as u64);
                     }
                 }
@@ -446,10 +446,7 @@ fn is_unchanged(
     }
     let remote: Vec<String> = if item.images.len() > 2 { serde_json::from_str(&item.images).unwrap_or_default() } else { Vec::new() };
     let ordered = order_local_images(ds.img_present.clone(), &remote);
-    if ordered.first() != item.thumb_src.as_ref() {
-        return false;
-    }
-    true
+    ordered.first() == item.thumb_src.as_ref()
 }
 
 fn apply_scanned_item(

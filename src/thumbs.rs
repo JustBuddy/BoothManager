@@ -73,7 +73,7 @@ fn composite_rgba_on_dark(rgba: &image::RgbaImage) -> image::RgbImage {
     let mut out = image::RgbImage::new(w, h);
     let src = rgba.as_raw();
     let dst = out.as_mut();
-    for (p, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+    for (p, o) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
         let a = p[3];
         if a == 255 {
             o[0] = p[0];

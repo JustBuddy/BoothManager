@@ -48,6 +48,13 @@ pub struct TranslateStatus {
     pub last_count: u64,
 }
 
+struct SummaryCache {
+    changes: u64,
+    lang: String,
+    keywords: Vec<String>,
+    items: Arc<Vec<crate::query::Summary>>,
+}
+
 pub struct App {
     pub paths: Paths,
     pub canon_assets: std::path::PathBuf,
@@ -64,7 +71,7 @@ pub struct App {
     counts_dirty: AtomicBool,
     counts_cache: Mutex<(i64, i64, i64, i64, i64)>,
     adult_re_cache: RwLock<(Vec<String>, Option<regex::Regex>)>,
-    summary_cache: Mutex<Option<(u64, String, Vec<String>, Arc<Vec<crate::query::Summary>>)>>,
+    summary_cache: Mutex<Option<SummaryCache>>,
     pub translating: AtomicBool,
     /// Set when translation was requested while a run was busy: the run starts over afterwards.
     pub translate_again: AtomicBool,
@@ -152,15 +159,20 @@ impl App {
         let kw = self.config.read().unwrap().adult_keywords.clone();
         {
             let guard = self.summary_cache.lock().unwrap();
-            if let Some((c, l, k, items)) = guard.as_ref() {
-                if *c == changes && l == lang && *k == kw {
-                    return Ok(Arc::clone(items));
+            if let Some(cache) = guard.as_ref() {
+                if cache.changes == changes && cache.lang == lang && cache.keywords == kw {
+                    return Ok(Arc::clone(&cache.items));
                 }
             }
         }
         let adult = self.adult_regex();
         let list = Arc::new(crate::query::summaries(db, lang, &adult, "", &[])?);
-        *self.summary_cache.lock().unwrap() = Some((changes, lang.to_string(), kw, Arc::clone(&list)));
+        *self.summary_cache.lock().unwrap() = Some(SummaryCache {
+            changes,
+            lang: lang.to_string(),
+            keywords: kw,
+            items: Arc::clone(&list),
+        });
         Ok(list)
     }
 

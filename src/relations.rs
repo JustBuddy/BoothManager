@@ -196,7 +196,7 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
     let avatar_ids: HashSet<&str> = rows.iter().filter(|r| r.is_avatar).map(|r| r.id.as_str()).collect();
 
     let mut avatar_list: Vec<String> = Vec::new();
-    let mut group_to_avatars: [Vec<usize>; 6] = Default::default();
+    let mut group_to_avatars: [Vec<usize>; BODY_GROUPS.len()] = Default::default();
     let mut latin_single_idx: HashMap<String, Vec<usize>> = HashMap::new();
     let mut latin_multi_map: HashMap<String, Vec<usize>> = HashMap::new();
     let mut cjk_map: HashMap<String, Vec<usize>> = HashMap::new();
@@ -245,9 +245,9 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         }
         let av_idx = avatar_list.len();
         avatar_list.push(av.id);
-        for gi in 0..BODY_GROUPS.len() {
+        for (gi, slot) in group_to_avatars.iter_mut().enumerate() {
             if (av.group_mask & (1 << gi)) != 0 {
-                group_to_avatars[gi].push(av_idx);
+                slot.push(av_idx);
             }
         }
         for t in av.latin {
@@ -356,9 +356,9 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
                 gmask |= 1 << m.pattern().as_usize();
             }
             if gmask != 0 {
-                for gi in 0..BODY_GROUPS.len() {
+                for (gi, avatars) in group_to_avatars.iter().enumerate() {
                     if (gmask & (1 << gi)) != 0 {
-                        for &av_idx in &group_to_avatars[gi] {
+                        for &av_idx in avatars {
                             add_hit(av_idx);
                         }
                     }

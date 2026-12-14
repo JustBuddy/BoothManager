@@ -135,8 +135,8 @@ fn pieces(title: &str, noise: &Regex) -> (Vec<String>, Vec<String>) {
 
 /// Cached wrapper around `avatar()` for repeated API queries and relation passes.
 pub fn avatar_cached(name: &str, name_en: Option<&str>) -> Short {
-    static CACHE: LazyLock<RwLock<HashMap<(String, Option<String>), Short>>> =
-        LazyLock::new(|| RwLock::new(HashMap::new()));
+    type AvatarCache = HashMap<(String, Option<String>), Short>;
+    static CACHE: LazyLock<RwLock<AvatarCache>> = LazyLock::new(|| RwLock::new(HashMap::new()));
     let key = (name.to_string(), name_en.map(str::to_string));
     if let Some(hit) = CACHE.read().unwrap().get(&key) {
         return hit.clone();

@@ -280,10 +280,10 @@ async fn start(args: Args) -> Result<Started> {
                 let changed = a.db().total_changes() != before;
                 let lang = a.lang();
                 let db = a.db();
-                if changed || db::kv_get(&db, "relations_at").is_none() {
-                    if relations::recompute(&db, &lang).is_ok() {
-                        let _ = db::kv_set(&db, "relations_at", &db::now().to_string());
-                    }
+                if (changed || db::kv_get(&db, "relations_at").is_none())
+                    && relations::recompute(&db, &lang).is_ok()
+                {
+                    let _ = db::kv_set(&db, "relations_at", &db::now().to_string());
                 }
             })
             .await;
