@@ -50,7 +50,7 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
@@ -71,23 +71,14 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      # Lints, the headless build and the JS syntax check run in CI on every push to main. Only the
+      # tests gate a release here, so a new lint in a newer Rust toolchain can't block publishing.
       - name: Run tests
         run: cargo test --locked
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Check headless build (no-default-features)
-        run: cargo check --no-default-features --locked
-
-      - name: Check frontend JavaScript syntax
-        run: node --check web/app.js
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -183,7 +174,7 @@ jobs:
           "is_prerelease=$($isPre.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload workflow build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BoothManager-${{ steps.meta.outputs.version }}-win-x64
           path: |
