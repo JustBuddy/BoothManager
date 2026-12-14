@@ -17,6 +17,7 @@ struct DbItem {
     images: String,
     image_bytes: i64,
     thumb_src: Option<String>,
+    thumb_sig: Option<i64>,
     missing_hid: bool,
     first_download_at: Option<i64>,
     shop_url: Option<String>,
@@ -35,6 +36,8 @@ struct DiskScan {
     legacy_card: Option<crate::library::Card>,
     created: i64,
     img_present: Vec<String>,
+    /// `items::file_sig` of each image, to notice a cover replaced under the same name.
+    img_sigs: HashMap<String, i64>,
     img_bytes: u64,
 }
 
@@ -61,7 +64,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
 
     let mut dirs: Vec<String> = Vec::new();
     for e in std::fs::read_dir(&app.paths.assets)?.flatten() {
-        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        if e.file_type().is_ok_and(|t| is_dir_or_link_to_dir(&t, &e.path())) {
             if let Ok(n) = e.file_name().into_string() {
                 if !n.starts_with('.') && !n.starts_with('_') {
                     dirs.push(n);
@@ -77,7 +80,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
         let mut items_map: HashMap<String, DbItem> = HashMap::new();
         {
             let mut st = db.prepare(
-                "SELECT id, source, meta_at, images, image_bytes, thumb_src, missing_hid, first_download_at, shop_url FROM items",
+                "SELECT id, source, meta_at, images, image_bytes, thumb_src, missing_hid, first_download_at, shop_url, thumb_sig FROM items",
             )?;
             let rows = st.query_map([], |r| {
                 Ok((
@@ -88,6 +91,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                         images: r.get(3)?,
                         image_bytes: r.get(4)?,
                         thumb_src: r.get(5)?,
+                        thumb_sig: r.get(9)?,
                         missing_hid: r.get(6)?,
                         first_download_at: r.get(7)?,
                         shop_url: r.get(8)?,
@@ -243,10 +247,19 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
             let stored_files = db_files.remove(&id).unwrap_or_default();
             let dls = db_dls.remove(&id).unwrap_or_default();
             let must_reindex = unindexed.contains(&id);
+            tx.execute_batch("SAVEPOINT scan_item")?;
             match apply_scanned_item(&tx, &ds, db_item, stored_files, dls, must_reindex) {
-                Ok(true) => to_reindex.push(id),
-                Ok(false) => {}
-                Err(e) => eprintln!("scan {id}: {e}"),
+                Ok(reindex) => {
+                    tx.execute_batch("RELEASE scan_item")?;
+                    if reindex {
+                        to_reindex.push(id);
+                    }
+                }
+                Err(e) => {
+                    // Undo this item's partial writes; the others in the batch still commit.
+                    tx.execute_batch("ROLLBACK TO scan_item; RELEASE scan_item")?;
+                    eprintln!("scan {id}: {e}");
+                }
             }
         }
         for id in &to_reindex {
@@ -276,6 +289,7 @@ fn scan_dir_fs(
     let mut has_page_json = false;
     let mut has_legacy_card = false;
     let mut img_present = Vec::new();
+    let mut img_sigs = HashMap::new();
     let mut img_bytes = 0u64;
 
     let exists = match std::fs::read_dir(&dir) {
@@ -284,7 +298,7 @@ fn scan_dir_fs(
                 let e = e?;
                 let ft = e.file_type()?;
                 let Ok(name) = e.file_name().into_string() else { continue };
-                if ft.is_dir() {
+                if is_dir_or_link_to_dir(&ft, &e.path()) {
                     if name == "Binary" {
                         has_binary = true;
                     }
@@ -296,6 +310,7 @@ fn scan_dir_fs(
                         _ if !name.starts_with('.') && is_image(&name) => {
                             if let Ok(md) = e.metadata() {
                                 img_bytes += md.len();
+                                img_sigs.insert(name.clone(), crate::items::file_sig(&md));
                             }
                             img_present.push(name);
                         }
@@ -378,6 +393,7 @@ fn scan_dir_fs(
         legacy_card,
         created,
         img_present,
+        img_sigs,
         img_bytes,
     })
 }
@@ -451,7 +467,8 @@ fn is_unchanged(
     }
     let remote: Vec<String> = if item.images.len() > 2 { serde_json::from_str(&item.images).unwrap_or_default() } else { Vec::new() };
     let ordered = order_local_images(ds.img_present.clone(), &remote);
-    ordered.first() == item.thumb_src.as_ref()
+    let cover = ordered.first();
+    cover == item.thumb_src.as_ref() && cover.and_then(|c| ds.img_sigs.get(c)).copied() == item.thumb_sig
 }
 
 fn apply_scanned_item(
@@ -590,13 +607,8 @@ fn apply_scanned_item(
     let remote: Vec<String> = if images_raw.len() > 2 { serde_json::from_str(&images_raw).unwrap_or_default() } else { Vec::new() };
     let local = order_local_images(ds.img_present.clone(), &remote);
     let src = local.first().cloned();
-    tx.execute(
-        "UPDATE items SET image_bytes=?2,
-            thumb_v = CASE WHEN thumb_src IS ?3 THEN thumb_v ELSE thumb_v + 1 END,
-            accent = CASE WHEN thumb_src IS ?3 THEN accent ELSE NULL END,
-            thumb_src=?3 WHERE id=?1 AND (image_bytes IS NOT ?2 OR thumb_src IS NOT ?3)",
-        params![id, ds.img_bytes as i64, src],
-    )?;
+    let sig = src.as_ref().and_then(|s| ds.img_sigs.get(s)).copied();
+    crate::items::write_cover(tx, id, ds.img_bytes as i64, src.as_deref(), sig)?;
 
     Ok(must_reindex || text_changed)
 }
@@ -604,6 +616,13 @@ fn apply_scanned_item(
 /// Nearly every folder that should exist is gone: the Assets folder is missing, not a few items.
 fn assets_look_gone(expected: usize, missing: usize) -> bool {
     expected >= 5 && missing * 10 >= expected * 9
+}
+
+/// A folder, or a junction/symlink to one (an item folder moved to another drive). `DirEntry::file_type`
+/// does not follow links, and junctions are not `is_dir()` there. Links inside an item are not followed
+/// by `list_files`, which keeps loops out.
+fn is_dir_or_link_to_dir(ft: &std::fs::FileType, path: &Path) -> bool {
+    ft.is_dir() || (ft.is_symlink() && path.is_dir())
 }
 
 /// Lists the files under `dir`. A missing `dir` has no files; any other read error is returned, because
@@ -951,6 +970,62 @@ mod tests {
     }
     fn hidden(app: &AppRef, id: &str) -> (bool, bool) {
         app.db().query_row("SELECT hidden, missing_hid FROM items WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    #[test]
+    fn replaced_cover_gets_a_new_thumbnail() {
+        let (app, dir) = app_with("scancover", &["cover1"]);
+        let item = app.paths.item_dir("cover1");
+        std::fs::create_dir_all(&item).unwrap();
+        let cover = item.join("cover.png");
+        let set_mtime = |secs: u64| {
+            let f = std::fs::OpenOptions::new().write(true).open(&cover).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        let thumb = |app: &AppRef| -> (i64, Option<String>) {
+            app.db().query_row("SELECT thumb_v, thumb_src FROM items WHERE id='cover1'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        };
+        std::fs::write(&cover, b"AAAA").unwrap();
+        set_mtime(1_000_000);
+        scan(&app, None).unwrap();
+        let (v1, src) = thumb(&app);
+        assert_eq!(src.as_deref(), Some("cover.png"));
+
+        // Nothing changed: no rebuild.
+        scan(&app, None).unwrap();
+        assert_eq!(thumb(&app).0, v1);
+
+        // Same name, same size, new content (new mtime): the thumbnail must be rebuilt.
+        std::fs::write(&cover, b"BBBB").unwrap();
+        set_mtime(2_000_000);
+        scan(&app, None).unwrap();
+        assert_eq!(thumb(&app).0, v1 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn junctioned_item_folder_is_found() {
+        let (app, dir) = app_with("scanlink", &[]);
+        // The item folder lives elsewhere and Assets holds a link to it.
+        let real = dir.join("elsewhere").join("2002");
+        std::fs::create_dir_all(real.join("Binary")).unwrap();
+        std::fs::write(real.join("Binary").join("a.zip"), b"x").unwrap();
+        let link = app.paths.item_dir("2002");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !made {
+            eprintln!("skipping: could not create a junction");
+            return;
+        }
+        scan(&app, None).unwrap();
+        let n: i64 = app.db().query_row("SELECT COUNT(*) FROM local_files WHERE item_id='2002'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

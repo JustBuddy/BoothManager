@@ -140,6 +140,7 @@ pub struct Paths {
     pub thumbs: PathBuf,
     /// Parent of the WebView2 profiles: `database/`, or a local folder when the library is
     /// on a network drive, since WebView2 stalls (and may corrupt its profile) on a share.
+    #[cfg_attr(not(all(windows, feature = "window")), allow(dead_code))]
     pub webview: PathBuf,
 }
 

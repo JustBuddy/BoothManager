@@ -188,9 +188,8 @@ async fn run(app: &AppRef) -> Result<u64> {
         let app2 = app.clone();
         let lang2 = lang.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let db = app2.db();
-            let _ = crate::db::reindex_all(&db, &lang2);
-            let _ = crate::relations::recompute(&db, &lang2);
+            let _ = crate::db::reindex_all_chunked(&app2, &lang2);
+            let _ = crate::relations::recompute(&app2.db(), &lang2);
         })
         .await;
     }
@@ -313,7 +312,7 @@ async fn run(app: &AppRef) -> Result<u64> {
         let app2 = app.clone();
         let lang2 = lang.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::db::reindex_all(&app2.db(), &lang2);
+            let _ = crate::db::reindex_all_chunked(&app2, &lang2);
         })
         .await;
     }

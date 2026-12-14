@@ -262,9 +262,8 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
     }
     {
         let lang = app.lang();
-        let db = app.db();
-        crate::db::reindex_all(&db, &lang)?;
-        crate::relations::recompute(&db, &lang)?;
+        crate::db::reindex_all_chunked(app, &lang)?;
+        crate::relations::recompute(&app.db(), &lang)?;
     }
     let mut msg = format!("Imported {} item{}", imported.len(), if imported.len() == 1 { "" } else { "s" });
     if !extras.is_empty() {

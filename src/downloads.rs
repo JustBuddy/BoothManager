@@ -40,6 +40,8 @@ struct Inner {
     queued_set: HashSet<i64>,
     active: HashMap<i64, Active>,
     paused: bool,
+    /// Paused because BOOTH rejected the login; logging in again resumes.
+    paused_for_login: bool,
 }
 
 #[derive(Default)]
@@ -261,10 +263,38 @@ pub fn cancel_all(app: &AppRef) {
     }
 }
 
+/// Pauses the queue because the login expired. False if it was already paused.
+fn pause_for_login(app: &AppRef) -> bool {
+    let mut i = app.downloads.inner.lock().unwrap();
+    if i.paused {
+        return false;
+    }
+    i.paused = true;
+    i.paused_for_login = true;
+    for a in i.active.values() {
+        a.ctl.store(PAUSE, Ordering::Relaxed);
+    }
+    drop(i);
+    app.mark_status();
+    true
+}
+
+/// After a successful login: continues downloads that were paused only because the login had expired.
+pub fn resume_after_login(app: &AppRef) {
+    let resume = {
+        let mut i = app.downloads.inner.lock().unwrap();
+        std::mem::take(&mut i.paused_for_login)
+    };
+    if resume {
+        set_paused(app, false);
+    }
+}
+
 pub fn set_paused(app: &AppRef, paused: bool) {
     {
         let mut i = app.downloads.inner.lock().unwrap();
         i.paused = paused;
+        i.paused_for_login = false;
         if paused {
             for a in i.active.values() {
                 a.ctl.store(PAUSE, Ordering::Relaxed);
@@ -293,6 +323,17 @@ async fn run_one(app: AppRef, id: i64) {
                 let cur = ctl.load(Ordering::Relaxed);
                 if cur == CANCEL { CANCEL } else { s.0 }
             });
+            // An expired login fails every download the same way: pause the queue and keep this one queued,
+            // instead of failing the whole queue file by file.
+            let stopped = if stopped.is_none() && is_not_logged_in(&e) {
+                *app.logged_in.lock().unwrap() = Some(false);
+                if pause_for_login(&app) {
+                    app.toast("warn", "Downloads paused: your BOOTH login expired. Log in again in Settings → Account and they continue.");
+                }
+                Some(PAUSE)
+            } else {
+                stopped
+            };
             match stopped {
                 Some(PAUSE) => {
                     let db = app.db();
@@ -322,9 +363,6 @@ async fn run_one(app: AppRef, id: i64) {
                         "UPDATE downloadables SET state='failed', error=? WHERE id=? AND state IN ('queued', 'downloading')",
                         params![msg, id],
                     );
-                    if is_not_logged_in(&e) {
-                        *app.logged_in.lock().unwrap() = Some(false);
-                    }
                 }
             }
         }
@@ -539,6 +577,17 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
                 break;
             }
             continue;
+        }
+        // Files come from the storage host as binary types; a web page here is an error or landing page
+        // (e.g. a removed file redirecting to the item), which must not be saved as the finished download.
+        let is_html = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.trim_start().to_ascii_lowercase().starts_with("text/html"));
+        if is_html {
+            last_err = anyhow!("BOOTH sent a web page instead of the file; it may have been removed");
+            break;
         }
         let resumed = st == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
         if !resumed {

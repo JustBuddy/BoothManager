@@ -122,6 +122,15 @@ impl App {
         self.db.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The connection if nobody holds it right now.
+    fn try_db(&self) -> Option<MutexGuard<'_, Connection>> {
+        match self.db.try_lock() {
+            Ok(g) => Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     pub fn cfg(&self) -> Config {
         self.config.read().unwrap().clone()
     }
@@ -258,9 +267,16 @@ impl App {
     }
 
     pub fn status(&self) -> Value {
-        let (items, updates, not_downloaded, failed, hidden) = if self.counts_dirty.swap(false, Ordering::AcqRel) {
+        // Status is pushed every 250 ms and answers the single-instance probe: it must not wait while a long job
+        // (scan, reindex) holds the database. Busy: last counts now, fresh ones on the next call.
+        let dirty = self.counts_dirty.load(Ordering::Acquire);
+        let db = if dirty { self.try_db() } else { None };
+        if dirty && db.is_none() {
+            self.mark_status(); // the status pusher tries again on its next tick
+        }
+        let (items, updates, not_downloaded, failed, hidden) = if let Some(db) = db {
+            self.counts_dirty.store(false, Ordering::Release);
             let fresh = {
-                let db = self.db();
                 let (items, hidden): (i64, i64) = db
                     .query_row(
                         "SELECT COALESCE(SUM(CASE WHEN hidden=0 THEN 1 ELSE 0 END), 0),

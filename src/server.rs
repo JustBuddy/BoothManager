@@ -585,6 +585,14 @@ fn booth_item_id(s: &str) -> Option<u64> {
 
 /// Adds an item by its Booth URL (mainly free items that are not in the purchase library).
 async fn add_item(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
+    // Runs to completion even if the request is dropped (window reload): stopping between the insert and
+    // the metadata would leave a "#<id>" stub that later adds report as already existing.
+    tokio::spawn(add_item_inner(app, b))
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+}
+
+async fn add_item_inner(app: AppRef, b: Value) -> ApiResult {
     let raw = b.get("url").and_then(Value::as_str).unwrap_or("");
     let booth_id = booth_item_id(raw).ok_or_else(|| bad("That is not a Booth item link, e.g. https://booth.pm/en/items/1234567"))?;
     let id = booth_id.to_string();
@@ -1288,8 +1296,11 @@ async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
 
 /// "Check for updates": checks GitHub Releases immediately, bypassing the cache.
 async fn update_check(State(app): State<AppRef>) -> ApiResult {
-    let st = crate::update::check(&app, true).await;
-    Ok(Json(serde_json::to_value(st).unwrap()))
+    // Spawned so a dropped request can't leave the status stuck on "checking".
+    let st = tokio::spawn(async move { crate::update::check(&app, true).await })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::to_value(st).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
 }
 
 /// Settings -> About -> Quit: ends the app (needed in browser mode, where there is no window to close).
@@ -1375,9 +1386,8 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
         let app2 = app.clone();
         tokio::task::spawn_blocking(move || {
             let lang = app2.lang();
-            let db = app2.db();
-            let _ = crate::db::reindex_all(&db, &lang);
-            let _ = crate::relations::recompute(&db, &lang);
+            let _ = crate::db::reindex_all_chunked(&app2, &lang);
+            let _ = crate::relations::recompute(&app2.db(), &lang);
         })
         .await
         .ok();
@@ -1407,6 +1417,7 @@ async fn login(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
             app.booth.set_cookie(Some(c));
             let saved = app.save_config();
             *app.logged_in.lock().unwrap() = Some(true);
+            downloads::resume_after_login(&app);
             app.mark_status();
             let _ = crate::db::kv_set(&app.db(), "login_at", &now().to_string());
             match saved {

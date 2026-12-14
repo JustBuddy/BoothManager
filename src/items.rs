@@ -335,6 +335,7 @@ pub fn update_image_info(app: &AppRef, id: &str) {
         .unwrap_or_default();
     let remote: Vec<String> = if images.len() > 2 { serde_json::from_str(&images).unwrap_or_default() } else { Vec::new() };
     let mut present = Vec::new();
+    let mut sigs = std::collections::HashMap::new();
     let mut bytes = 0u64;
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
@@ -345,6 +346,7 @@ pub fn update_image_info(app: &AppRef, id: &str) {
             if !name.starts_with('.') && is_image(&name) {
                 if let Ok(md) = e.metadata() {
                     bytes += md.len();
+                    sigs.insert(name.clone(), file_sig(&md));
                 }
                 present.push(name);
             }
@@ -352,14 +354,39 @@ pub fn update_image_info(app: &AppRef, id: &str) {
     }
     let local = order_local_images(present, &remote);
     let src = local.first().cloned();
+    let sig = src.as_ref().and_then(|s| sigs.get(s)).copied();
     let db = app.db();
-    let _ = db.execute(
+    let _ = write_cover(&db, id, bytes as i64, src.as_deref(), sig);
+}
+
+/// Identifies a cover file's content cheaply: size and modification time.
+pub fn file_sig(md: &std::fs::Metadata) -> i64 {
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in md.len().to_le_bytes().into_iter().chain(mtime.to_le_bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h as i64
+}
+
+/// Records the item's cover and total image size. The thumbnail is rebuilt (`thumb_v` bumped, accent reset)
+/// when the cover is a different file, or the same file name with new content. An item without a recorded
+/// signature (libraries from before it existed) just records it, so upgrading doesn't rebuild every thumbnail.
+pub fn write_cover(conn: &Connection, id: &str, image_bytes: i64, src: Option<&str>, sig: Option<i64>) -> rusqlite::Result<usize> {
+    conn.execute(
         "UPDATE items SET image_bytes=?2,
-            thumb_v = CASE WHEN thumb_src IS ?3 THEN thumb_v ELSE thumb_v + 1 END,
-            accent = CASE WHEN thumb_src IS ?3 THEN accent ELSE NULL END,
-            thumb_src=?3 WHERE id=?1 AND (image_bytes IS NOT ?2 OR thumb_src IS NOT ?3)",
-        params![id, bytes as i64, src],
-    );
+            thumb_v = CASE WHEN thumb_src IS ?3 AND (thumb_sig IS NULL OR thumb_sig IS ?4) THEN thumb_v ELSE thumb_v + 1 END,
+            accent = CASE WHEN thumb_src IS ?3 AND (thumb_sig IS NULL OR thumb_sig IS ?4) THEN accent ELSE NULL END,
+            thumb_src=?3, thumb_sig=?4
+         WHERE id=?1 AND (image_bytes IS NOT ?2 OR thumb_src IS NOT ?3 OR thumb_sig IS NOT ?4)",
+        params![id, image_bytes, src, sig],
+    )
 }
 
 /// Sort key that orders "Image (2)" before "Image (10)".

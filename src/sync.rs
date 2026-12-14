@@ -6,7 +6,7 @@ use crate::config::AutoDownload;
 use crate::db::now;
 use crate::library::{parse_page, Card};
 use crate::state::AppRef;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use futures_util::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -231,8 +231,13 @@ async fn scrape(app: &AppRef, phase: &str, base: &str) -> Result<Vec<Card>> {
         check_cancel!(app);
         app.set_phase(phase, format!("Reading {phase} page {page_no}…"), page_no as u64 - 1, max_page as u64);
         let url = if page_no == 1 { base.to_string() } else { format!("{base}?page={page_no}") };
+        // A page the previous one promised (pagination said there are more) that is missing or empty means the
+        // read failed (error or maintenance page), not that the library ended. Stopping there would mark every
+        // item on the later pages as no longer in the library.
+        let promised = page_no > 1 && page_no <= max_page;
         let html = match app.booth.fetch_account_page(&url).await {
             Ok(Some(h)) => h,
+            Ok(None) if promised => bail!("BOOTH did not send {phase} page {page_no} of {max_page}; try the sync again later"),
             Ok(None) => break,
             Err(e) => {
                 if is_not_logged_in(&e) {
@@ -246,6 +251,9 @@ async fn scrape(app: &AppRef, phase: &str, base: &str) -> Result<Vec<Card>> {
             if page_no == 1 && phase == "library" && html.contains("users/sign_in") {
                 *app.logged_in.lock().unwrap() = Some(false);
                 return Err(crate::booth::BoothError::NotLoggedIn.into());
+            }
+            if promised {
+                bail!("{phase} page {page_no} of {max_page} came back without items; try the sync again later");
             }
             break;
         }

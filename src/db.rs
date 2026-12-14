@@ -134,6 +134,8 @@ fn open_with(path: &Path, network: bool) -> Result<Connection> {
     add_column(&conn, "items", "missing_hid", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_page", "INTEGER NOT NULL DEFAULT 0")?;
     add_column(&conn, "downloadables", "in_card", "INTEGER NOT NULL DEFAULT 0")?;
+    // Size and mtime of the cover image (`items::file_sig`): a cover replaced under the same name gets a new thumbnail.
+    add_column(&conn, "items", "thumb_sig", "INTEGER")?;
     // Indexes on added columns go after the migrations: a database from before the column was added would
     // otherwise fail to open with "no such column".
     conn.execute_batch("CREATE INDEX IF NOT EXISTS items_hidden ON items(hidden);")?;
@@ -203,7 +205,65 @@ pub fn reindex(conn: &Connection, id: &str, lang: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rebuilds the whole search index in one transaction. Holds the connection throughout (about 1.5 ms per item),
+/// so code that runs while the app is in use calls `reindex_all_chunked` instead.
 pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
+    let bodies = fts_bodies(conn, lang)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM items_fts", [])?;
+    {
+        let mut ins_st = tx.prepare("INSERT INTO items_fts(id, body) VALUES(?1, ?2)")?;
+        for (id, body) in &bodies {
+            ins_st.execute(params![id, body])?;
+        }
+    }
+    let _ = tx.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
+    tx.commit()?;
+    Ok(())
+}
+
+/// Rebuilds the whole search index in chunks, taking the database lock per chunk so the window, downloads and
+/// status keep working on large libraries (a single pass holds it for seconds). Each item's row is replaced in
+/// place, so search stays complete while it runs.
+pub fn reindex_all_chunked(app: &crate::state::AppRef, lang: &str) -> Result<()> {
+    const CHUNK: usize = 100;
+    let bodies = fts_bodies(&app.db(), lang)?;
+    for chunk in bodies.chunks(CHUNK) {
+        let db = app.db();
+        let ids: std::collections::HashSet<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+        let tx = db.unchecked_transaction()?;
+        // `id` is UNINDEXED, so find the old rows once per chunk instead of once per item.
+        let old: Vec<i64> = {
+            let mut st = tx.prepare("SELECT rowid, id FROM items_fts")?;
+            let v = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|r| r.ok())
+                .filter(|(_, id)| ids.contains(id.as_str()))
+                .map(|(rowid, _)| rowid)
+                .collect();
+            v
+        };
+        {
+            let mut del = tx.prepare("DELETE FROM items_fts WHERE rowid=?")?;
+            for r in old {
+                del.execute([r])?;
+            }
+            let mut ins = tx.prepare("INSERT INTO items_fts(id, body) VALUES(?1, ?2)")?;
+            for (id, body) in chunk {
+                ins.execute(params![id, body])?;
+            }
+        }
+        tx.commit()?;
+    }
+    // Rows of items deleted meanwhile (by id against the table, so items added meanwhile are kept).
+    let db = app.db();
+    db.execute("DELETE FROM items_fts WHERE id NOT IN (SELECT id FROM items)", [])?;
+    let _ = db.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
+    Ok(())
+}
+
+/// The search text of every item: id, names (and translations), shop, tags, aliases, description.
+fn fts_bodies(conn: &Connection, lang: &str) -> Result<Vec<(String, String)>> {
     type Row = (String, String, Option<String>, Option<String>, String, String, Option<String>);
     let rows: Vec<Row> = {
         let mut st = conn.prepare(
@@ -222,10 +282,8 @@ pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
             .collect();
         m
     };
-    let tx = conn.unchecked_transaction()?;
-    tx.execute("DELETE FROM items_fts", [])?;
+    let mut out = Vec::with_capacity(rows.len());
     {
-        let mut ins_st = tx.prepare("INSERT INTO items_fts(id, body) VALUES(?1, ?2)")?;
         let mut body_buf = String::with_capacity(4096);
         let push_part = |buf: &mut String, s: &str| {
             if !buf.is_empty() {
@@ -269,12 +327,10 @@ pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
                 }
                 push_part(&mut body_buf, d);
             }
-            ins_st.execute(params![id, &body_buf])?;
+            out.push((id, body_buf.clone()));
         }
     }
-    let _ = tx.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
-    tx.commit()?;
-    Ok(())
+    Ok(out)
 }
 
 /// One-time maintenance for existing databases: merges fragmented FTS5 segments and reclaims dead pages.
@@ -372,6 +428,43 @@ mod tests {
         assert_eq!(parse_price("€14"), (Some(14.0), Some("EUR".into())));
         assert_eq!(parse_price("£9.99"), (Some(9.99), Some("GBP".into())));
         assert_eq!(parse_price("USD 25"), (Some(25.0), Some("USD".into())));
+    }
+
+    #[test]
+    fn chunked_reindex_matches_full_reindex() {
+        let dir = std::env::temp_dir().join(format!("bm-chunked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::config::Paths::new(dir.clone()).unwrap();
+        let conn = open(&paths.db).unwrap();
+        for i in 0..250 {
+            conn.execute(
+                "INSERT INTO items(id, name, added_at) VALUES(?1, ?2, 1)",
+                params![i.to_string(), format!("Item number {i} Winter Coat")],
+            )
+            .unwrap();
+        }
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        let rows = |app: &crate::state::AppRef| -> i64 { app.db().query_row("SELECT COUNT(*) FROM items_fts", [], |r| r.get(0)).unwrap() };
+        let hits = |app: &crate::state::AppRef, q: &str| -> i64 {
+            app.db().query_row("SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?", [q], |r| r.get(0)).unwrap()
+        };
+
+        reindex_all_chunked(&app, "en").unwrap();
+        assert_eq!(rows(&app), 250);
+        // Run again: rows are replaced, not duplicated.
+        reindex_all_chunked(&app, "en").unwrap();
+        assert_eq!(rows(&app), 250);
+        assert_eq!(hits(&app, "\"winter coat\""), 250);
+        assert_eq!(hits(&app, "\"number 123 \""), 1);
+
+        // A deleted item leaves the index; the result equals a full rebuild.
+        app.db().execute("DELETE FROM items WHERE id='7'", []).unwrap();
+        reindex_all_chunked(&app, "en").unwrap();
+        assert_eq!(rows(&app), 249);
+        reindex_all(&app.db(), "en").unwrap();
+        assert_eq!(rows(&app), 249);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

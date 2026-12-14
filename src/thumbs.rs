@@ -32,12 +32,42 @@ pub fn stamp_path(app: &AppRef, id: &str) -> PathBuf {
     app.paths.thumbs.join(format!("{}.v", safe(id)))
 }
 
+/// Marks that the item's cover image (at thumbnail version `v`) can't be decoded, so it isn't decoded again
+/// on every request and every startup. A new cover or a changed file bumps `thumb_v` and clears it.
+fn bad_path(app: &AppRef, id: &str) -> PathBuf {
+    app.paths.thumbs.join(format!("{}.bad", safe(id)))
+}
+
+fn known_bad(app: &AppRef, id: &str, v: i64) -> bool {
+    std::fs::read_to_string(bad_path(app, id)).ok().and_then(|s| s.trim().parse::<i64>().ok()) == Some(v)
+}
+
+/// Remembers a decode failure. Read errors (locked file, network drive) are not remembered: they may pass.
+fn note_failure(app: &AppRef, id: &str, v: i64, e: &anyhow::Error) {
+    if e.downcast_ref::<Undecodable>().is_some() {
+        let _ = std::fs::write(bad_path(app, id), v.to_string());
+    }
+}
+
+/// The file was read but is not a usable image (corrupt, unsupported, or over the size limits).
+#[derive(Debug)]
+struct Undecodable(String);
+
+impl std::fmt::Display for Undecodable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Undecodable {}
+
 /// Deletes an item's thumbnail, its version stamp, and any cached mini/view variants.
 pub fn remove(app: &AppRef, id: &str) {
     // Variants are `<id>__img_…`; matching only that keeps id `a` from deleting the cache of id `a__b`.
     let prefix = format!("{}__img_", safe(id));
     let _ = std::fs::remove_file(thumb_path(app, id));
     let _ = std::fs::remove_file(app.paths.thumbs.join(format!("{}.v", safe(id))));
+    let _ = std::fs::remove_file(bad_path(app, id));
     if let Ok(rd) = std::fs::read_dir(&app.paths.thumbs) {
         for e in rd.flatten() {
             if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
@@ -114,7 +144,10 @@ fn open_image_bounded(path: &std::path::Path) -> Result<DynamicImage> {
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().map_err(|e| anyhow!("{}: {e}", path.display()))
+    reader.decode().map_err(|e| match e {
+        image::ImageError::IoError(io) => anyhow!("{}: {io}", path.display()),
+        e => Undecodable(format!("{}: {e}", path.display())).into(),
+    })
 }
 
 fn rename_with_retry(tmp: &std::path::Path, out: &std::path::Path) -> std::io::Result<()> {
@@ -192,6 +225,9 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         .query_row("SELECT thumb_src, thumb_v, accent FROM items WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
     let Some((Some(src), v, accent)) = row else { return Ok(None) };
+    if accent.is_none() && known_bad(app, id, v) {
+        return Ok(None);
+    }
     let out = thumb_path(app, id);
     let stamp = app.paths.thumbs.join(format!("{}.v", safe(id)));
     let current = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse::<i64>().ok()) == Some(v);
@@ -199,7 +235,7 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         return Ok(Some(out));
     }
     let src_path = app.paths.item_dir(id).join(&src);
-    let accent = build_thumb_file(&src_path, &out, &stamp, v)?;
+    let accent = build_thumb_file(&src_path, &out, &stamp, v).inspect_err(|e| note_failure(app, id, v, e))?;
     app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;
     Ok(Some(out))
 }
@@ -300,10 +336,12 @@ pub async fn generate_missing(app: AppRef) {
             .unwrap_or_default();
         v
     };
+    let todo: Vec<_> = todo.into_iter().filter(|(id, _, v)| !known_bad(&app, id, *v)).collect();
     if todo.is_empty() {
         return;
     }
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    // Each decode may allocate up to 128 MB (an 8K cover), so at most 4 run at once.
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
     let mut set = tokio::task::JoinSet::new();
     let mut updates: Vec<(String, String)> = Vec::with_capacity(todo.len());
     for (id, src, v) in todo {
@@ -316,6 +354,7 @@ pub async fn generate_missing(app: AppRef) {
                 Ok(accent) => Some((id, accent)),
                 Err(e) => {
                     eprintln!("thumbnail {id}: {e}");
+                    note_failure(&app2, &id, v, &e);
                     None
                 }
             }

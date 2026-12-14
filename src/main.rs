@@ -546,7 +546,8 @@ async fn headless_sync(app: AppRef) -> Result<()> {
             println!("  {line}");
             last = line;
         }
-        if !running && !app.downloads.is_active_or_queued() {
+        // A paused queue (the login expired) will not finish on its own; the exit check below reports it.
+        if !running && (!app.downloads.is_active_or_queued() || app.downloads.is_paused()) {
             break;
         }
     }
