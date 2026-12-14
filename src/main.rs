@@ -9,6 +9,7 @@ mod custom;
 mod db;
 mod downloads;
 mod external;
+mod fsx;
 mod import;
 mod items;
 mod labels;
@@ -75,6 +76,10 @@ const HELP: &str = "Usage: BoothManager.exe [command] [options]
 ";
 
 fn parse_args() -> Result<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args> {
     let mut a = Args {
         root: None,
         port: None,
@@ -85,7 +90,7 @@ fn parse_args() -> Result<Args> {
         diagnose: false,
         save_html: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut copy = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--root" => a.root = Some(it.next().context("--root needs a folder")?.into()),
@@ -96,13 +101,16 @@ fn parse_args() -> Result<Args> {
             "diagnose" => a.diagnose = true,
             "--save-html" => a.save_html = true,
             "import" => a.import = Some((it.next().context("import needs a folder")?, import::Mode::Move)),
-            "--copy" => {
-                if let Some((_, m)) = a.import.as_mut() {
-                    *m = import::Mode::Copy;
-                }
-            }
+            // Anywhere on the line: `--copy import X` must not move (and delete) the originals.
+            "--copy" => copy = true,
             "-h" | "--help" | "/?" => a.help = true,
             other => anyhow::bail!("unknown argument: {other} (see --help)"),
+        }
+    }
+    if copy {
+        match a.import.as_mut() {
+            Some((_, m)) => *m = import::Mode::Copy,
+            None => anyhow::bail!("--copy only applies to import"),
         }
     }
     Ok(a)
@@ -197,7 +205,7 @@ async fn wait_for_quit(_app: AppRef) {
 
 async fn start(args: Args) -> Result<Started> {
     let paths = Paths::new(args.root.clone().unwrap_or_else(default_root))?;
-    let mut cfg = Config::load(&paths.config);
+    let (mut cfg, cfg_warning) = Config::load(&paths.config);
     cfg.clamp();
     if !paths.config.exists() {
         cfg.save(&paths.config)?;
@@ -230,8 +238,18 @@ async fn start(args: Args) -> Result<Started> {
         Some(found.context("no free port to listen on")?)
     };
 
+    // One BoothManager per library: a window and a scheduled `sync` on the same folder would both download
+    // into the same files and overwrite each other's config.
+    if !lock_library(&paths).context("locking the library folder")? {
+        return in_use_elsewhere(&args, &cfg, &paths, listener_and_port.as_ref().map(|(_, p)| *p)).await;
+    }
+
     let conn = db::open(&paths.db).context("opening database/library.db")?;
     let app = App::new(paths, conn, cfg.clone());
+    if let Some(w) = cfg_warning {
+        // Shown in the sync banner until dismissed (a toast would be gone before the window connects).
+        app.sync.lock().unwrap().last_error = Some(w);
+    }
 
     if args.headless_sync {
         let _ = db::compact_fts(&app.db(), &app.lang());
@@ -312,17 +330,84 @@ async fn start(args: Args) -> Result<Started> {
     Ok(Started::Serving { app, url, ui: args.ui })
 }
 
+/// Held (never read) for the whole process. Windows releases it when the process ends, even on a crash.
+static LIBRARY_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// Takes the library's single-instance lock: `database/instance.lock` opened without sharing.
+/// False if another BoothManager holds it.
+fn lock_library(paths: &Paths) -> std::io::Result<bool> {
+    let p = paths.data.join("instance.lock");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&p) {
+            Ok(f) => {
+                let _ = LIBRARY_LOCK.set(f);
+                Ok(true)
+            }
+            // ERROR_SHARING_VIOLATION
+            Err(e) if e.raw_os_error() == Some(32) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
+        let _ = LIBRARY_LOCK.set(f);
+        Ok(true)
+    }
+}
+
+/// Another BoothManager has this library open. Hands over to it where that makes sense, otherwise explains.
+async fn in_use_elsewhere(args: &Args, cfg: &Config, paths: &Paths, own_port: Option<u16>) -> Result<Started> {
+    // It may be busy (startup scan, reindex), so give it longer to answer than the quick probe at startup.
+    let id = config::root_instance_id(&paths.root);
+    let mut running = None;
+    for port in cfg.port..=cfg.port.saturating_add(19) {
+        if Some(port) == own_port {
+            continue;
+        }
+        // A free port has nobody to ask (and a refused loopback connect stalls ~2 s on Windows).
+        if tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() {
+            continue;
+        }
+        if probe_instance(port, &id, Duration::from_secs(8)).await {
+            running = Some(port);
+            break;
+        }
+    }
+    match running {
+        Some(port) if !args.is_command() => Ok(Started::Existing(format!("http://127.0.0.1:{port}/"))),
+        Some(port) if args.headless_sync => {
+            let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
+            let r = c.post(format!("http://127.0.0.1:{port}/api/sync")).header("X-BM", "1").send().await;
+            if r.is_ok_and(|r| r.status().is_success()) {
+                println!("BoothManager is open on this library, so the sync was started there instead.");
+                Ok(Started::Done)
+            } else {
+                anyhow::bail!("BoothManager is open on this library and did not accept the sync request.")
+            }
+        }
+        _ => anyhow::bail!(
+            "This library is in use by another BoothManager (an open window or a scheduled sync).\n\
+             Close it, or wait for the sync to finish, and try again."
+        ),
+    }
+}
+
 async fn already_running(port: u16, instance_id: &str) -> bool {
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(2)).build();
+    probe_instance(port, instance_id, Duration::from_secs(2)).await
+}
+
+/// True if the server on `port` is the BoothManager for this library folder.
+async fn probe_instance(port: u16, instance_id: &str, timeout: Duration) -> bool {
+    let c = reqwest::Client::builder().no_proxy().timeout(timeout).build();
     let Ok(c) = c else { return false };
     match c.get(format!("http://127.0.0.1:{port}/api/status")).send().await {
         Ok(r) => r
             .json::<serde_json::Value>()
             .await
-            .map(|v| {
-                v.get("version").is_some()
-                    && v.get("instance_id").and_then(|x| x.as_str()).is_none_or(|id| id == instance_id)
-            })
+            .map(|v| v.get("version").is_some() && v.get("instance_id").and_then(|x| x.as_str()) == Some(instance_id))
             .unwrap_or(false),
         Err(_) => false,
     }
@@ -330,7 +415,7 @@ async fn already_running(port: u16, instance_id: &str) -> bool {
 
 /// Asks a running instance to bring its window to the front. False if it has no window.
 async fn focus_existing(url: &str) -> bool {
-    let Ok(c) = reqwest::Client::builder().timeout(Duration::from_secs(2)).build() else { return false };
+    let Ok(c) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build() else { return false };
     match c.post(format!("{url}api/window/focus")).header("X-BM", "1").send().await {
         Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("ok")?.as_bool()).unwrap_or(false),
         Err(_) => false,
@@ -460,5 +545,35 @@ async fn headless_sync(app: AppRef) -> Result<()> {
     match err {
         Some(e) => anyhow::bail!(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        parse_args_from(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn copy_flag_anywhere() {
+        for line in [&["import", "D:/BD", "--copy"][..], &["--copy", "import", "D:/BD"][..]] {
+            let a = parse(line).unwrap();
+            assert_eq!(a.import.map(|(_, m)| m), Some(import::Mode::Copy), "{line:?}");
+        }
+        assert_eq!(parse(&["import", "D:/BD"]).unwrap().import.map(|(_, m)| m), Some(import::Mode::Move));
+        assert!(parse(&["--copy"]).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn one_instance_per_library() {
+        let dir = std::env::temp_dir().join(format!("bm-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(dir.clone()).unwrap();
+        assert!(lock_library(&paths).unwrap());
+        // A second BoothManager (here: a second open of the same file) is refused while the first runs.
+        assert!(!lock_library(&paths).unwrap());
     }
 }

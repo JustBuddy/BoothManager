@@ -313,11 +313,14 @@ impl Booth {
     }
 
     /// Public item JSON (`booth.pm/en/items/<id>.json`). `Ok(None)` = item deleted/private.
+    ///
+    /// Only 404/410 count as gone. A 403 or a non-JSON page is usually a block, challenge or maintenance page
+    /// (for every item at once), so it is an error: marking items delisted on it would hide them for 30 days.
     pub async fn item_json(&self, id: u64) -> Result<Option<String>> {
         let url = format!("https://booth.pm/en/items/{id}.json");
         let resp = self.get(&url, false).await?;
         let st = resp.status();
-        if st == StatusCode::NOT_FOUND || st == StatusCode::GONE || st == StatusCode::FORBIDDEN {
+        if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
             return Ok(None);
         }
         if !st.is_success() {
@@ -331,7 +334,7 @@ impl Booth {
             .to_ascii_lowercase();
         let body = resp.text().await?;
         if !ct.contains("json") || serde_json::from_str::<serde_json::Value>(&body).is_err() {
-            return Ok(None);
+            bail!("BOOTH sent a page instead of the details of item {id} (blocked or under maintenance?)");
         }
         Ok(Some(body))
     }

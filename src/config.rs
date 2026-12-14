@@ -227,13 +227,35 @@ pub const DEFAULT_ADULT_KEYWORDS: &[&str] = &[
 ];
 
 impl Config {
-    pub fn load(path: &Path) -> Config {
-        match std::fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-                eprintln!("warning: {} is invalid ({e}); using defaults", path.display());
-                Config::default()
-            }),
-            Err(_) => Config::default(),
+    /// Loads the config. An unreadable file is moved aside to `config.json.bad` first (so the next save cannot
+    /// destroy the login and API keys in it) and a warning for the user is returned with the defaults.
+    pub fn load(path: &Path) -> (Config, Option<String>) {
+        let s = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
+            Err(e) => {
+                // Not corrupt, just unreadable right now (locked, permissions): keep the file and don't save over it.
+                return (Config::default(), Some(format!("{} could not be read ({e}); using default settings.", path.display())));
+            }
+        };
+        match serde_json::from_str(&s) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                let bad = path.with_extension("json.bad");
+                let kept = std::fs::copy(path, &bad).is_ok();
+                let msg = if kept {
+                    format!(
+                        "{} could not be read ({e}), so BoothManager started with default settings. \
+                         The old file was kept as {}; fix it there and rename it back, or log in again.",
+                        path.display(),
+                        bad.display()
+                    )
+                } else {
+                    format!("{} could not be read ({e}); using default settings.", path.display())
+                };
+                eprintln!("warning: {msg}");
+                (Config::default(), Some(msg))
+            }
         }
     }
 
@@ -310,6 +332,24 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_config_is_kept() {
+        let dir = std::env::temp_dir().join(format!("bm-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let broken = b"{ \"port\": 4170, }";
+        std::fs::write(&path, broken).unwrap();
+        let (cfg, warning) = Config::load(&path);
+        assert_eq!(cfg.port, Config::default().port);
+        assert!(warning.is_some_and(|w| w.contains("config.json.bad")));
+        assert_eq!(std::fs::read(dir.join("config.json.bad")).unwrap(), broken);
+
+        let (_, warning) = Config::load(&dir.join("missing.json"));
+        assert!(warning.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn validates_ids() {

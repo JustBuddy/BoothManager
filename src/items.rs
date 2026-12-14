@@ -33,7 +33,10 @@ pub fn image_file_name(url: &str) -> Option<String> {
 pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
     let v: Value = serde_json::from_str(raw)?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let name = s("name").unwrap_or_default();
+    // A JSON error body (or a truncated `_BoothPage.json`) must not blank the item's name.
+    let Some(name) = s("name").filter(|n| !n.trim().is_empty()) else {
+        anyhow::bail!("item JSON for {id} has no name");
+    };
     let price = s("price");
     let (pv, pc) = price.as_deref().map(parse_price).unwrap_or((None, None));
     let cat = v.get("category");

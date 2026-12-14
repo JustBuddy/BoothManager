@@ -660,26 +660,14 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
                 continue;
             }
         }
-        // Brief retry on rename for transient Windows antivirus/indexer file locks.
-        let mut rename_err = None;
-        for try_n in 0..5 {
-            match tokio::fs::rename(&part, &path).await {
-                Ok(()) => {
-                    rename_err = None;
-                    break;
-                }
-                Err(e) => {
-                    rename_err = Some(e);
-                    if try_n < 4 {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                }
-            }
-        }
-        if let Some(e) = rename_err {
-            return Err(e.into());
-        }
-        mark_of_the_web(&path).await;
+        // Never replaces a file that appeared under this name meanwhile (an import, a file the user put there):
+        // the download then lands as "name (n)" instead. Retries briefly on antivirus/indexer locks.
+        let placed = {
+            let (part, path) = (part.clone(), path.clone());
+            tokio::task::spawn_blocking(move || crate::fsx::place(&part, &path)).await??
+        };
+        let name = placed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+        mark_of_the_web(&placed).await;
         return finish(app, id, &item_id, &name, bytes);
     }
     if let Some(be) = last_err.downcast_ref::<crate::booth::BoothError>() {

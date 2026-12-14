@@ -211,19 +211,6 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     Some(if reserved { format!("_{cleaned}") } else { cleaned })
 }
 
-/// `name`, or `name (1).ext`, `name (2).ext`, ... if taken. Never overwrites.
-fn free_path(dir: &Path, name: &str) -> PathBuf {
-    let p = dir.join(name);
-    if !p.exists() {
-        return p;
-    }
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
-        _ => (name, ""),
-    };
-    (1..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
-}
-
 /// Streams an uploaded image or file into a custom item's folder. Images are renamed `image<N>.<ext>`
 /// so the wizard's order (the first one is the cover) survives the natural sort used for galleries.
 pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Option<u32>, body: axum::body::Body) -> Result<Value> {
@@ -278,11 +265,17 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
             return Err(e);
         }
     };
-    let target = free_path(&dir, &name);
-    if let Err(e) = tokio::fs::rename(&part, &target).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(e.into());
-    }
+    let target = {
+        let (tmp, want) = (part.clone(), dir.join(&name));
+        // Never replaces an existing file; a different one with this name gets "name (n)".
+        match tokio::task::spawn_blocking(move || crate::fsx::place(&tmp, &want)).await? {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e.into());
+            }
+        }
+    };
     Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size }))
 }
 
@@ -343,11 +336,17 @@ pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Re
     let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
     let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
     tokio::fs::write(&part, &bytes).await?;
-    let target = free_path(&dir, &name);
-    if let Err(e) = tokio::fs::rename(&part, &target).await {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(e.into());
-    }
+    let target = {
+        let (tmp, want) = (part.clone(), dir.join(&name));
+        // Never replaces an existing file; a different one with this name gets "name (n)".
+        match tokio::task::spawn_blocking(move || crate::fsx::place(&tmp, &want)).await? {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e.into());
+            }
+        }
+    };
     Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": bytes.len() }))
 }
 

@@ -177,6 +177,7 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
     app.set_phase("import", format!("{verb} {total} items into Assets…"), 0, total);
     let mut imported = Vec::new();
     let mut failed = 0;
+    let mut kept = 0;
     for (i, e) in es.iter().enumerate() {
         if app.cancelled() {
             bail!("cancelled after {} items", imported.len());
@@ -186,7 +187,10 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
             Entry::Zip(id, p) => (id, extract_zip(p, &app.paths.item_dir(id), mode)),
         };
         match res {
-            Ok(()) => imported.push(id.clone()),
+            Ok(k) => {
+                kept += k;
+                imported.push(id.clone());
+            }
             Err(err) => {
                 failed += 1;
                 eprintln!("import {id}: {err:#}");
@@ -269,6 +273,13 @@ pub fn run(app: &AppRef, out: &Path, mode: Mode) -> Result<String> {
     if failed > 0 {
         msg.push_str(&format!(" ({failed} failed, see the console window)"));
     }
+    if kept > 0 {
+        let what = if mode == Mode::Move { "were left in the import folder" } else { "were not copied" };
+        msg.push_str(&format!(
+            ". {kept} file{} {what}: Assets already has a different file with the same name",
+            if kept == 1 { "" } else { "s" }
+        ));
+    }
     Ok(msg)
 }
 
@@ -333,7 +344,9 @@ fn import_web_data(app: &AppRef, web: &Path) -> Result<usize> {
 }
 
 /// Moves (rename when possible) or copies an item folder, merging into an existing one without overwriting.
-fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<()> {
+/// Moves or copies an item folder into Assets. Returns how many files were left out because Assets
+/// already has a different file with the same name (those stay in the source).
+fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<usize> {
     if overlapping(src, dst) {
         bail!("{} and {} overlap; refusing to import a folder onto itself", src.display(), dst.display());
     }
@@ -342,14 +355,14 @@ fn transfer_dir(src: &Path, dst: &Path, mode: Mode) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         if fs::rename(src, dst).is_ok() {
-            return Ok(());
+            return Ok(0);
         }
     }
-    copy_tree(src, dst, mode == Mode::Move).with_context(|| format!("{} -> {}", src.display(), dst.display()))?;
+    let kept = copy_tree(src, dst, mode == Mode::Move).with_context(|| format!("{} -> {}", src.display(), dst.display()))?;
     if mode == Mode::Move {
         remove_empty_dirs(src);
     }
-    Ok(())
+    Ok(kept)
 }
 
 fn import_tmp_path(target: &Path) -> PathBuf {
@@ -380,8 +393,11 @@ fn safe_zip_rel_path(rel: &Path) -> bool {
     any
 }
 
-fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
+/// Copies `src` into `dst` without replacing anything. A source file is removed (`remove_src`) only once
+/// `dst` holds the same bytes. Returns how many files were left out because a different file has that name.
+fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<usize> {
     fs::create_dir_all(dst)?;
+    let mut kept = 0;
     for e in fs::read_dir(src)? {
         let e = e?;
         let ft = e.file_type()?;
@@ -391,25 +407,31 @@ fn copy_tree(src: &Path, dst: &Path, remove_src: bool) -> io::Result<()> {
         let from = e.path();
         let to = dst.join(e.file_name());
         if ft.is_dir() {
-            copy_tree(&from, &to, remove_src)?;
+            kept += copy_tree(&from, &to, remove_src)?;
         } else if ft.is_file() {
-            let src_len = e.metadata()?.len();
-            let dst_len = fs::metadata(&to).ok().map(|m| m.len());
-            let same = dst_len == Some(src_len);
-            if dst_len.is_none() {
+            let in_place = if to.exists() {
+                crate::fsx::same_content(&from, &to)?
+            } else {
                 let tmp = import_tmp_path(&to);
-                let res = fs::copy(&from, &tmp).and_then(|_| fs::rename(&tmp, &to));
-                if let Err(err) = res {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
+                match fs::copy(&from, &tmp).and_then(|_| crate::fsx::rename_no_replace(&tmp, &to)) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp);
+                        if err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(err);
+                        }
+                        crate::fsx::same_content(&from, &to)?
+                    }
                 }
-            }
-            if remove_src && (same || fs::metadata(&to)?.len() == src_len) {
+            };
+            if !in_place {
+                kept += 1;
+            } else if remove_src {
                 fs::remove_file(&from)?;
             }
         }
     }
-    Ok(())
+    Ok(kept)
 }
 
 fn remove_empty_dirs(p: &Path) {
@@ -423,7 +445,9 @@ fn remove_empty_dirs(p: &Path) {
     let _ = fs::remove_dir(p); // only succeeds when empty
 }
 
-fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
+/// Extracts a BoothDownloader item zip into Assets without replacing anything. In Move mode the zip is deleted
+/// only when every entry is now in Assets. Returns how many entries were left out (the zip then stays).
+fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<usize> {
     const MAX_ENTRIES: usize = 5_000;
     const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024 * 1024; // 20 GiB
     let f = fs::File::open(zip_path)?;
@@ -435,24 +459,25 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
     let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     created_dirs.insert(dst.to_path_buf());
     let mut total_bytes = 0u64;
+    let mut kept = 0;
     for i in 0..z.len() {
         let entry = z.by_index(i)?;
         // Skip symlinks stored in zip archives.
         if entry.unix_mode().is_some_and(|m| (m & 0o170000) == 0o120000) {
+            kept += 1;
             continue;
         }
-        let Some(rel) = entry.enclosed_name() else { continue };
-        if !safe_zip_rel_path(&rel) {
+        let Some(rel) = entry.enclosed_name().filter(|r| safe_zip_rel_path(r)) else {
+            if !entry.is_dir() {
+                kept += 1;
+            }
             continue;
-        }
+        };
         let target = dst.join(rel);
         if entry.is_dir() {
             if created_dirs.insert(target.clone()) {
                 fs::create_dir_all(&target)?;
             }
-            continue;
-        }
-        if target.exists() {
             continue;
         }
         if let Some(parent) = target.parent() {
@@ -465,19 +490,16 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
             bail!("Archive exceeds maximum extracted size.");
         }
         let tmp = import_tmp_path(&target);
-        let copied = {
+        let copied = (|| {
             let out = fs::File::create(&tmp)?;
             let mut writer = io::BufWriter::with_capacity(256 * 1024, out);
             let mut limited = io::Read::take(entry, remaining.saturating_add(1));
             let n = io::copy(&mut limited, &mut writer)?;
             io::Write::flush(&mut writer)?;
             Ok::<u64, io::Error>(n)
-        };
-        match copied {
-            Ok(n) if n <= remaining => {
-                total_bytes += n;
-                fs::rename(&tmp, &target)?;
-            }
+        })();
+        let n = match copied {
+            Ok(n) if n <= remaining => n,
             Ok(_) => {
                 let _ = fs::remove_file(&tmp);
                 bail!("Archive exceeds maximum extracted size.");
@@ -486,12 +508,27 @@ fn extract_zip(zip_path: &Path, dst: &Path, mode: Mode) -> Result<()> {
                 let _ = fs::remove_file(&tmp);
                 return Err(e.into());
             }
+        };
+        total_bytes += n;
+        match crate::fsx::rename_no_replace(&tmp, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                // Already in Assets: fine if it is the same file, otherwise keep the zip so nothing is lost.
+                if !crate::fsx::same_content(&tmp, &target).unwrap_or(false) {
+                    kept += 1;
+                }
+                let _ = fs::remove_file(&tmp);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
         }
     }
-    if mode == Mode::Move {
+    if mode == Mode::Move && kept == 0 {
         fs::remove_file(zip_path)?;
     }
-    Ok(())
+    Ok(kept)
 }
 
 pub fn parse_mode(s: &str) -> Mode {
@@ -524,6 +561,65 @@ mod tests {
         transfer_dir(&src, &dst, Mode::Move).unwrap();
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"x");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_keeps_files_that_differ() {
+        let root = std::env::temp_dir().join(format!("bm-import-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (src, dst) = (root.join("src").join("1"), root.join("Assets").join("1"));
+        fs::create_dir_all(src.join("Binary")).unwrap();
+        fs::create_dir_all(dst.join("Binary")).unwrap();
+        // Same name and size, different bytes: used to be deleted from the source without being copied.
+        fs::write(src.join("Binary").join("tex.png"), b"AAAA").unwrap();
+        fs::write(dst.join("Binary").join("tex.png"), b"BBBB").unwrap();
+        // Identical: the source copy can go.
+        fs::write(src.join("Binary").join("same.zip"), b"same").unwrap();
+        fs::write(dst.join("Binary").join("same.zip"), b"same").unwrap();
+        // New: moved in.
+        fs::write(src.join("Binary").join("new.zip"), b"new").unwrap();
+
+        assert_eq!(transfer_dir(&src, &dst, Mode::Move).unwrap(), 1);
+        assert_eq!(fs::read(dst.join("Binary").join("tex.png")).unwrap(), b"BBBB");
+        assert_eq!(fs::read(src.join("Binary").join("tex.png")).unwrap(), b"AAAA");
+        assert!(!src.join("Binary").join("same.zip").exists());
+        assert_eq!(fs::read(dst.join("Binary").join("new.zip")).unwrap(), b"new");
+        assert!(!src.join("Binary").join("new.zip").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_zip(path: &Path, files: &[(&str, &[u8])]) {
+        let mut z = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, data) in files {
+            z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut z, data).unwrap();
+        }
+        z.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_is_kept_unless_everything_arrived() {
+        let root = std::env::temp_dir().join(format!("bm-import-zip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dst = root.join("Assets").join("2");
+        fs::create_dir_all(dst.join("Binary")).unwrap();
+        fs::write(dst.join("Binary").join("Model.unitypackage"), b"newer").unwrap();
+
+        // One entry collides with a different file: the zip must stay, the existing file is untouched.
+        let z1 = root.join("2.zip");
+        write_zip(&z1, &[("Binary/Model.unitypackage", b"older"), ("Binary/readme.txt", b"hi")]);
+        assert_eq!(extract_zip(&z1, &dst, Mode::Move).unwrap(), 1);
+        assert!(z1.exists());
+        assert_eq!(fs::read(dst.join("Binary").join("Model.unitypackage")).unwrap(), b"newer");
+        assert_eq!(fs::read(dst.join("Binary").join("readme.txt")).unwrap(), b"hi");
+
+        // Everything already there with the same bytes: the zip can go.
+        let z2 = root.join("2b.zip");
+        write_zip(&z2, &[("Binary/Model.unitypackage", b"newer"), ("Binary/readme.txt", b"hi")]);
+        assert_eq!(extract_zip(&z2, &dst, Mode::Move).unwrap(), 0);
+        assert!(!z2.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

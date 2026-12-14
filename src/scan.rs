@@ -4,7 +4,7 @@
 use crate::db::{now, parse_price};
 use crate::items::{apply_item_json, is_image, order_local_images, update_image_info};
 use crate::state::AppRef;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -194,8 +194,11 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                     }
                     let db_item = db_items.get(id);
                     let dls = db_dls.get(id);
-                    let scanned = scan_dir_fs(app, id, db_item, dls, known_shops);
-                    local_out.push((idx, scanned));
+                    match scan_dir_fs(app, id, db_item, dls, known_shops) {
+                        Ok(scanned) => local_out.push((idx, scanned)),
+                        // Leave the item as it is: an unreadable folder is not an empty or missing one.
+                        Err(e) => eprintln!("scan {id}: skipped, folder could not be read: {e}"),
+                    }
                     let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
                     if done.is_multiple_of(16) || done == total {
                         app.set_progress(done as u64, total as u64);
@@ -265,7 +268,7 @@ fn scan_dir_fs(
     db_item: Option<&DbItem>,
     dls: Option<&Vec<DlRow>>,
     known_shops: &HashSet<String>,
-) -> DiskScan {
+) -> std::io::Result<DiskScan> {
     let dir = app.paths.item_dir(id);
     let booth_id: Option<u64> = id.parse().ok();
     let mut has_binary = false;
@@ -277,8 +280,9 @@ fn scan_dir_fs(
 
     let exists = match std::fs::read_dir(&dir) {
         Ok(rd) => {
-            for e in rd.flatten() {
-                let Ok(ft) = e.file_type() else { continue };
+            for e in rd {
+                let e = e?;
+                let ft = e.file_type()?;
                 let Ok(name) = e.file_name().into_string() else { continue };
                 if ft.is_dir() {
                     if name == "Binary" {
@@ -301,13 +305,14 @@ fn scan_dir_fs(
             }
             true
         }
-        Err(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
     };
 
     let mut files = Vec::new();
     if exists && has_binary {
         let bin = dir.join("Binary");
-        list_files(&bin, &bin, &mut files);
+        list_files(&bin, &bin, &mut files)?;
     }
 
     let descriptor = if exists && has_descriptor {
@@ -362,7 +367,7 @@ fn scan_dir_fs(
         0
     };
 
-    DiskScan {
+    Ok(DiskScan {
         id: id.to_string(),
         exists,
         booth_id,
@@ -374,7 +379,7 @@ fn scan_dir_fs(
         created,
         img_present,
         img_bytes,
-    }
+    })
 }
 
 fn is_unchanged(
@@ -601,28 +606,37 @@ fn assets_look_gone(expected: usize, missing: usize) -> bool {
     expected >= 5 && missing * 10 >= expected * 9
 }
 
-fn list_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64, i64)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+/// Lists the files under `dir`. A missing `dir` has no files; any other read error is returned, because
+/// treating an unreadable folder as empty would reset the item's downloads (SMB hiccup, antivirus lock).
+fn list_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64, i64)>) -> std::io::Result<()> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir == base => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for e in rd {
+        let e = e?;
         let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
+        let ft = e.file_type()?;
         if ft.is_dir() {
-            list_files(&p, base, out);
+            list_files(&p, base, out)?;
         } else if ft.is_file() {
             let name = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
             if name.ends_with(".part") || name.ends_with(".bm-import.tmp") || name.split('/').any(|s| s.starts_with('.')) {
                 continue;
             }
-            let md = e.metadata().ok();
-            let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
+            let md = e.metadata()?;
+            let size = md.len();
             let mtime = md
-                .and_then(|m| m.modified().ok())
+                .modified()
+                .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             out.push((name, size, mtime));
         }
     }
+    Ok(())
 }
 
 pub fn scan_item(app: &AppRef, id: &str) -> Result<()> {
@@ -641,13 +655,17 @@ fn scan_item_with(app: &AppRef, id: &str, do_reindex: bool) -> Result<()> {
         anyhow::bail!("invalid item id");
     }
     let dir = app.paths.item_dir(id);
-    let exists = dir.is_dir();
+    let exists = match std::fs::metadata(&dir) {
+        Ok(m) => m.is_dir(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(anyhow::Error::from(e).context("item folder could not be read")),
+    };
     let booth_id: Option<u64> = id.parse().ok();
 
-    // Read the filesystem before taking the DB lock.
+    // Read the filesystem before taking the DB lock. An unreadable folder changes nothing.
     let mut files = Vec::new();
     if exists {
-        list_files(&dir.join("Binary"), &dir.join("Binary"), &mut files);
+        list_files(&dir.join("Binary"), &dir.join("Binary"), &mut files).context("item folder could not be read")?;
     }
     let descriptor: Option<Value> = std::fs::read_to_string(dir.join("item_descriptor.json"))
         .ok()
@@ -899,6 +917,27 @@ fn apply_descriptor(db: &rusqlite::Connection, id: &str, d: &Value) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_folder_is_an_error_not_empty() {
+        let dir = std::env::temp_dir().join(format!("bm-listfiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.zip"), b"a").unwrap();
+        std::fs::write(dir.join("sub").join("b.zip"), b"b").unwrap();
+        let mut out = Vec::new();
+        list_files(&dir, &dir, &mut out).unwrap();
+        out.sort();
+        assert_eq!(out.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a.zip", "sub/b.zip"]);
+
+        // No Binary folder at all: no files.
+        let missing = dir.join("missing");
+        assert!(list_files(&missing, &missing, &mut Vec::new()).is_ok());
+        // A folder that can't be read (here: not a folder) must not look like an empty one.
+        let file = dir.join("a.zip");
+        assert!(list_files(&file, &file, &mut Vec::new()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn app_with(dir_name: &str, ids: &[&str]) -> (AppRef, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("bm-{dir_name}-{}", std::process::id()));
