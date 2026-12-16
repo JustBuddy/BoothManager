@@ -147,12 +147,83 @@ fn dir_size(p: &Path) -> u64 {
 pub async fn delete_all(app: &AppRef) -> Result<()> {
     stop(app).await;
     let dir = app.paths.local_translation.clone();
-    tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    if !dir.exists() {
+        return Ok(());
+    }
+    let lock = try_lock_dir(&dir)?.ok_or_else(|| anyhow!("another BoothManager window is downloading a model"))?;
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        // Everything but the lock file, which stays open (and so in place) until the end.
+        for e in std::fs::read_dir(&dir)?.flatten() {
+            if e.file_name() == LOCK_FILE {
+                continue;
+            }
+            let p = e.path();
+            if p.is_dir() {
+                std::fs::remove_dir_all(&p)?;
+            } else {
+                std::fs::remove_file(&p)?;
+            }
+        }
+        drop(lock);
+        let _ = std::fs::remove_file(dir.join(LOCK_FILE));
+        let _ = std::fs::remove_dir(&dir);
+        Ok(())
     })
-    .await??;
-    Ok(())
+    .await?;
+    match res {
+        // Libraries on network drives share the folder: another window's model may be loaded right now.
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+            bail!("another BoothManager window is using the model; try again when its translation run is done")
+        }
+        r => Ok(r?),
+    }
+}
+
+/// Lock file in `Paths::local_translation`: libraries on network drives share that folder, so BoothManager windows
+/// of different libraries take turns downloading and unpacking into it.
+const LOCK_FILE: &str = ".lock";
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Holds the folder's lock while alive: the lock file opened without sharing, which Windows releases when the
+/// handle closes, crashes included, so a lock can never be left behind.
+struct DirLock(#[allow(dead_code)] std::fs::File);
+
+/// The lock, or None while another process holds it.
+fn try_lock_dir(dir: &Path) -> Result<Option<DirLock>> {
+    std::fs::create_dir_all(dir)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        o.share_mode(0);
+    }
+    match o.open(dir.join(LOCK_FILE)) {
+        Ok(f) => Ok(Some(DirLock(f))),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Waits for the lock, showing why in the translation status. Gives up when the run is no longer wanted.
+async fn lock_dir(app: &AppRef) -> Result<DirLock> {
+    let mut waiting = false;
+    loop {
+        if let Some(l) = try_lock_dir(&app.paths.local_translation)? {
+            if waiting {
+                set_waiting(app, None);
+            }
+            return Ok(l);
+        }
+        if !still_wanted(app) {
+            bail!("stopped");
+        }
+        if !waiting {
+            waiting = true;
+            set_waiting(app, Some("Waiting for another BoothManager window to finish downloading".into()));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Gets everything ready for a run: downloads what is missing (progress in the translation status) and starts the
@@ -160,10 +231,15 @@ pub async fn delete_all(app: &AppRef) -> Result<()> {
 pub async fn prepare(app: &AppRef) -> Result<()> {
     let cfg = app.cfg();
     let t = tier(&cfg.local_quality).unwrap_or(&TIERS[0]);
-    let exe = ensure_runtime(app).await?;
     let model = model_path(app, t);
-    if !model.is_file() {
-        download(app, &hf_url(t), &model, t.sha256, t.size, &format!("{} translation model", t.label)).await?;
+    let exe = runtime_dir(app).join("llama-server.exe");
+    if !exe.is_file() || !model.is_file() {
+        // Checked again under the lock: another window may have finished the download meanwhile.
+        let _lock = lock_dir(app).await?;
+        ensure_runtime(app).await?;
+        if !model.is_file() {
+            download(app, &hf_url(t), &model, t.sha256, t.size, &format!("{} translation model", t.label)).await?;
+        }
     }
     let mut guard = app.local.server.lock().await;
     if let Some(s) = guard.as_mut() {
@@ -411,7 +487,8 @@ fn random_key() -> String {
 async fn start(app: &AppRef, exe: &Path, model: &Path, gpu: bool) -> Result<Server> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let key = random_key();
-    let log_path = app.paths.local_translation.join("llama-server.log");
+    // One log per library: libraries on network drives share the folder.
+    let log_path = app.paths.local_translation.join(format!("llama-server-{}.log", app.instance_id));
     let log = std::fs::File::create(&log_path)?;
     let mut cmd = tokio::process::Command::new(exe);
     cmd.arg("-m")
@@ -697,6 +774,18 @@ mod tests {
         assert!(p.ends_with("\n\n竜胆用 改変セット"));
         assert_eq!(language_name("ZH-TW"), "Traditional Chinese");
         assert_eq!(language_name("xx"), "xx");
+    }
+
+    #[test]
+    fn folder_lock_is_exclusive_until_dropped() {
+        let dir = std::env::temp_dir().join(format!("bm_local_lock_{}", std::process::id()));
+        let first = try_lock_dir(&dir).unwrap().expect("free lock");
+        if cfg!(windows) {
+            assert!(try_lock_dir(&dir).unwrap().is_none(), "a second holder must wait");
+        }
+        drop(first);
+        assert!(try_lock_dir(&dir).unwrap().is_some(), "released when dropped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

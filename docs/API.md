@@ -268,7 +268,8 @@ Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares 
   DeepL and Langbly bill), so the UI can warn before sending them.
   `local: {tiers: [{id, label, note, size, downloaded}], runtime_size: number, runtime_downloaded: boolean, disk_bytes: number}`
   describes the local provider: its quality tiers (model download size in bytes, whether it is downloaded), the llama.cpp
-  runtime, and how much `database/local-translation` holds. The runtime and the selected model download when a run
+  runtime, and how much the model folder holds (`database/local-translation`, or `%LOCALAPPDATA%\BoothManager\local-translation`
+  for a library on a network drive, shared by all such libraries on the PC). The runtime and the selected model download when a run
   first needs them; meanwhile the status has `running: true`, an empty `phase` and the progress in `waiting`.
 - `POST /api/translate/start` → `{ok: true}`. Starts a translation run; if one is running, it picks up new texts when done.
   400 while translation is off.

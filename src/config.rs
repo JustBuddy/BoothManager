@@ -99,10 +99,15 @@ pub fn is_network_path(path: &Path) -> bool {
     })
 }
 
-/// A per-library folder under `%LOCALAPPDATA%\BoothManager` for state that must stay on a local disk.
-fn local_profile_dir(root: &Path) -> Option<PathBuf> {
+/// `%LOCALAPPDATA%\BoothManager`: state that must stay on a local disk when the library is on a network drive.
+fn local_app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-    Some(PathBuf::from(base).join("BoothManager").join(root_instance_id(root)))
+    Some(PathBuf::from(base).join("BoothManager"))
+}
+
+/// A per-library folder under `%LOCALAPPDATA%\BoothManager`.
+fn local_profile_dir(root: &Path) -> Option<PathBuf> {
+    Some(local_app_dir()?.join(root_instance_id(root)))
 }
 
 /// A stable id for a library folder, telling running instances (and their local profiles) apart.
@@ -142,9 +147,10 @@ pub struct Paths {
     /// on a network drive, since WebView2 stalls (and may corrupt its profile) on a share.
     #[cfg_attr(not(all(windows, feature = "window")), allow(dead_code))]
     pub webview: PathBuf,
-    /// The local translation runtime and models (`database/local-translation`, created on first use). On a local
-    /// folder for a library on a network drive too: gigabytes of model are read at every start, and Windows may refuse
-    /// to run the downloaded `llama-server.exe` from a share.
+    /// The Local LLM runtime and models (created on first use): `database/local-translation`, or for a library on a
+    /// network drive `%LOCALAPPDATA%\BoothManager\local-translation`, one folder per PC that every library on a share
+    /// uses (`crate::local` locks it while downloading). Gigabytes of model are read at every start, and Windows may
+    /// refuse to run the downloaded `llama-server.exe` from a share.
     pub local_translation: PathBuf,
 }
 
@@ -152,13 +158,18 @@ impl Paths {
     pub fn new(root: PathBuf) -> Result<Self> {
         let assets = root.join("Assets");
         let data = root.join("database");
-        let webview = if is_network_path(&root) {
+        let network = is_network_path(&root);
+        let webview = if network {
             local_profile_dir(&root).unwrap_or_else(|| data.clone())
         } else {
             data.clone()
         };
+        let local_translation = match local_app_dir() {
+            Some(dir) if network => dir.join("local-translation"),
+            _ => data.join("local-translation"),
+        };
         let p = Paths {
-            local_translation: webview.join("local-translation"),
+            local_translation,
             db: data.join("library.db"),
             config: data.join("config.json"),
             thumbs: data.join("thumbs"),

@@ -119,6 +119,8 @@ database/
   local-translation/      Local LLM runtime and models (only once you use it)
 ```
 
+For a library on a network drive, the Local LLM files go to `%LOCALAPPDATA%\BoothManager\local-translation\` on each PC instead: models are gigabytes, and Windows may refuse to run the downloaded runtime from a share. All libraries on network drives share that one folder.
+
 ## Search tips
 
 Plain text searches names, translations, shops, tags, descriptions and aliases. You can narrow it down with these operators:
