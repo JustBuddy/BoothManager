@@ -223,7 +223,7 @@ async fn run(app: &AppRef) -> Result<u64> {
             }
             let res = match cfg.translate_provider.as_str() {
                 "deepl" => deepl(app, &batch_chunks, &lang).await,
-                _ => langbly(app, &batch_chunks, &lang).await,
+                _ => langbly(app, &batch_chunks, &lang, Kind::Descriptions).await,
             };
             match res {
                 Ok(out_chunks) => {
@@ -405,7 +405,7 @@ async fn translate_lines(app: &AppRef, lines: &[String], lang: &str) -> Result<V
     let cfg = app.cfg();
     match cfg.translate_provider.as_str() {
         "deepl" => return deepl(app, lines, lang).await,
-        "langbly" => return langbly(app, lines, lang).await,
+        "langbly" => return langbly(app, lines, lang, Kind::Names).await,
         _ => {}
     }
     let joined = lines.join("\n");
@@ -425,7 +425,9 @@ async fn translate_lines(app: &AppRef, lines: &[String], lang: &str) -> Result<V
 async fn translate_one(app: &AppRef, text: &str, lang: &str) -> Result<String> {
     match app.cfg().translate_provider.as_str() {
         "deepl" => return Ok(deepl(app, &[text.to_string()], lang).await?.pop().unwrap_or_default()),
-        "langbly" => return Ok(langbly(app, &[text.to_string()], lang).await?.pop().unwrap_or_default()),
+        "langbly" => {
+            return Ok(langbly(app, &[text.to_string()], lang, Kind::Descriptions).await?.pop().unwrap_or_default())
+        }
         _ => {}
     }
     google(app, text, lang).await
@@ -518,18 +520,131 @@ async fn google_segments(app: &AppRef, text: &str, lang: &str) -> Result<Vec<(St
     bail!("Google Translate keeps refusing requests (rate limited)")
 }
 
-/// Langbly (langbly.com): a Google Translate v2 compatible API with a free monthly quota.
-async fn langbly(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<String>> {
+/// What a batch sent to Langbly holds; it picks the `context` the model is given.
+#[derive(Clone, Copy)]
+enum Kind {
+    Names,
+    Descriptions,
+}
+
+/// Langbly is an LLM behind a Google v2 style API and takes a free-text `context` (max 500 chars). Tested wordings:
+/// asking to "keep" names left Japanese in the output, and extending the rule to shop and product names romanized
+/// descriptive shop names ("Yamababa no Musuko no Dōgu-ya") instead of translating them.
+const LANGBLY_CONTEXT_NAMES: &str = "Item titles and shop names from BOOTH (booth.pm), a Japanese marketplace for VRChat \
+avatars, avatar outfits, hair, textures, shaders, accessories and Unity assets. Titles often name the avatars an item \
+fits; avatar names are names, not words, so romanize them instead of translating their meaning.";
+const LANGBLY_CONTEXT_DESCRIPTIONS: &str = "Item descriptions from BOOTH (booth.pm), a Japanese marketplace for VRChat \
+avatars, avatar outfits, hair, textures, shaders, accessories and Unity assets. They often list compatible avatars, \
+contents, terms of use, update notes and sale prices. Avatar names are names, not words, so romanize them instead of \
+translating their meaning.";
+/// Appended for English targets; without it the model sometimes left names in Japanese.
+const LANGBLY_CONTEXT_EN: &str = " Translate everything else into natural English. Answer in English only.";
+
+/// BOOTH terms the model gets wrong without help, sent to Langbly as a glossary for English targets. Mostly avatar names
+/// that are also ordinary words (竜胆 came out as "Gentian", セレスティア as "Cecilia"), spelled as their creators do.
+const LANGBLY_GLOSSARY_EN: &[(&str, &str)] = &[
+    // Not "VRChat Assumed" or "VRChat Scenario". The whole phrase: a bare 想定→"for" came back as "VRChat for ...".
+    ("VRChat想定", "for VRChat"),
+    ("VRC想定", "for VRC"),
+    ("メカクレ", "eye-covering bangs"),
+    ("素体", "base body"),
+    ("まめふれんず", "Mamefriends"),
+    ("まるぼでぃ", "Marubody"),
+    ("桔梗", "Kikyo"),
+    ("萌", "Moe"),
+    ("竜胆", "Rindo"),
+    ("セレスティア", "Selestia"),
+    ("ミルティナ", "Milltina"),
+    ("クマリ", "Kumaly"),
+    // Two different avatars: 舞夜 (Maya) and まよ (Mayo).
+    ("舞夜", "Maya"),
+    ("まよ", "Mayo"),
+    ("愛莉", "Airi"),
+    ("しなの", "Shinano"),
+    ("マヌカ", "Manuka"),
+    ("森羅", "Shinra"),
+    ("ルルネ", "Rurune"),
+    ("ラシューシャ", "Lasyusha"),
+    ("まめひなた", "Mamehinata"),
+    ("キプフェル", "Kipfel"),
+    ("ミルフィ", "Milfy"),
+    ("瑞希", "Mizuki"),
+    ("ルミナ", "Lumina"),
+    ("ルキフェル", "Lucifer"),
+    ("ヴェール", "Velle"),
+    ("神結くれは", "Kamusubi Kureha"),
+];
+
+fn is_english(lang: &str) -> bool {
+    lang.to_ascii_lowercase().starts_with("en")
+}
+
+/// Splits a batch into requests: texts grouped by the glossary entries (indexes into `LANGBLY_GLOSSARY_EN`) they
+/// contain, in order of first appearance. The model applies a request's glossary to every text in it, not just to the
+/// texts that contain a term: with 舞夜→Maya in the request, "まよちゃん" came back as "Maya-chan". So a text only
+/// travels with its own terms, and texts without any go without a glossary. Non-English targets get one group.
+fn langbly_groups(texts: &[String], lang: &str) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let english = is_english(lang);
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (i, t) in texts.iter().enumerate() {
+        let terms: Vec<usize> = if english {
+            LANGBLY_GLOSSARY_EN.iter().enumerate().filter(|(_, (src, _))| t.contains(src)).map(|(g, _)| g).collect()
+        } else {
+            Vec::new()
+        };
+        match groups.iter_mut().find(|(g, _)| *g == terms) {
+            Some((_, members)) => members.push(i),
+            None => groups.push((terms, vec![i])),
+        }
+    }
+    groups
+}
+
+/// The request body for one group: its texts, the BOOTH context, and the group's glossary entries.
+fn langbly_body(texts: &[&String], lang: &str, kind: Kind, terms: &[usize]) -> Value {
+    let mut context = match kind {
+        Kind::Names => LANGBLY_CONTEXT_NAMES,
+        Kind::Descriptions => LANGBLY_CONTEXT_DESCRIPTIONS,
+    }
+    .to_string();
+    if is_english(lang) {
+        context.push_str(LANGBLY_CONTEXT_EN);
+    }
+    let mut body = serde_json::json!({ "q": texts, "target": lang, "format": "text", "context": context });
+    if !terms.is_empty() {
+        let glossary = terms
+            .iter()
+            .map(|&g| serde_json::json!({ "source": LANGBLY_GLOSSARY_EN[g].0, "target": LANGBLY_GLOSSARY_EN[g].1 }))
+            .collect();
+        body["glossary"] = Value::Array(glossary);
+    }
+    body
+}
+
+/// Langbly (langbly.com): a Google Translate v2 compatible API with a free monthly quota. One request per glossary
+/// group (see `langbly_groups`), answers put back in the order of `texts`.
+async fn langbly(app: &AppRef, texts: &[String], lang: &str, kind: Kind) -> Result<Vec<String>> {
     let key = app.cfg().langbly_key.ok_or_else(|| anyhow!("Langbly is selected but no API key is set"))?;
-    let body = serde_json::json!({ "q": texts, "target": lang, "format": "text" });
+    let mut out = vec![String::new(); texts.len()];
+    for (terms, members) in langbly_groups(texts, lang) {
+        let group: Vec<&String> = members.iter().map(|&i| &texts[i]).collect();
+        let body = langbly_body(&group, lang, kind, &terms);
+        for (i, t) in members.into_iter().zip(langbly_request(app, &key, &body, group.len()).await?) {
+            out[i] = t;
+        }
+    }
+    Ok(out)
+}
+
+async fn langbly_request(app: &AppRef, key: &str, body: &Value, count: usize) -> Result<Vec<String>> {
     for attempt in 0..8u32 {
         let resp = match app
             .booth
             .anon
             .post("https://api.langbly.com/language/translate/v2")
             .header("Authorization", format!("Bearer {key}"))
-            .header("X-API-Key", &key)
-            .json(&body)
+            .header("X-API-Key", key)
+            .json(body)
             .send()
             .await
         {
@@ -566,8 +681,8 @@ async fn langbly(app: &AppRef, texts: &[String], lang: &str) -> Result<Vec<Strin
             .and_then(Value::as_array)
             .map(|a| a.iter().map(|t| unescape_html(t.get("translatedText").and_then(Value::as_str).unwrap_or(""))).collect())
             .unwrap_or_default();
-        if out.len() != texts.len() {
-            bail!("Langbly returned {} translations for {} texts", out.len(), texts.len());
+        if out.len() != count {
+            bail!("Langbly returned {} translations for {count} texts", out.len());
         }
         return Ok(out);
     }
@@ -653,6 +768,56 @@ mod tests {
     }
     fn lines(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn langbly_body_carries_booth_context_and_only_matching_glossary() {
+        // Langbly refuses context over 500 chars and glossaries over 200 entries.
+        assert!(LANGBLY_CONTEXT_NAMES.chars().count() + LANGBLY_CONTEXT_EN.chars().count() <= 500);
+        assert!(LANGBLY_CONTEXT_DESCRIPTIONS.chars().count() + LANGBLY_CONTEXT_EN.chars().count() <= 500);
+        assert!(LANGBLY_GLOSSARY_EN.len() <= 200);
+
+        let texts = lines(&[
+            "まよちゃん専用ヘア",
+            "道にまよう子猫",
+            "オリジナル3Ｄモデル「舞夜」",
+            "【まよ対応】ニット",
+            "シンプルリング",
+            "VRChat想定 【舞夜対応】",
+        ]);
+        let term = |src: &str| LANGBLY_GLOSSARY_EN.iter().position(|(s, _)| *s == src).unwrap();
+        let groups = langbly_groups(&texts, "en");
+        // A text never shares a request with another text's terms; texts without terms go without a glossary.
+        assert_eq!(
+            groups,
+            [
+                (vec![term("まよ")], vec![0, 1, 3]),
+                (vec![term("舞夜")], vec![2]),
+                (vec![], vec![4]),
+                (vec![term("VRChat想定"), term("舞夜")], vec![5]),
+            ]
+        );
+
+        let group: Vec<&String> = groups[3].1.iter().map(|&i| &texts[i]).collect();
+        let b = langbly_body(&group, "en", Kind::Names, &groups[3].0);
+        assert_eq!(b["context"], format!("{LANGBLY_CONTEXT_NAMES}{LANGBLY_CONTEXT_EN}"));
+        assert_eq!(b["format"], "text");
+        assert_eq!(b["q"], serde_json::json!(["VRChat想定 【舞夜対応】"]));
+        let g: Vec<(&str, &str)> = b["glossary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["source"].as_str().unwrap(), e["target"].as_str().unwrap()))
+            .collect();
+        assert_eq!(g, [("VRChat想定", "for VRChat"), ("舞夜", "Maya")]);
+
+        let plain: Vec<&String> = groups[2].1.iter().map(|&i| &texts[i]).collect();
+        let d = langbly_body(&plain, "en-US", Kind::Descriptions, &groups[2].0);
+        assert_eq!(d["context"], format!("{LANGBLY_CONTEXT_DESCRIPTIONS}{LANGBLY_CONTEXT_EN}"));
+        assert!(d.get("glossary").is_none(), "no matching terms, no glossary");
+        // The glossary spells terms in English, so other targets get one request with only the context.
+        assert_eq!(langbly_groups(&texts, "de"), [(vec![], (0..texts.len()).collect::<Vec<_>>())]);
+        assert_eq!(langbly_body(&plain, "de", Kind::Names, &[])["context"], LANGBLY_CONTEXT_NAMES);
     }
 
     #[test]
