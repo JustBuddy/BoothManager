@@ -58,6 +58,9 @@ pub fn router(app: AppRef) -> Router {
         .route("/api/pick-folder", post(pick_folder))
         .route("/api/translate", get(translate_info))
         .route("/api/translate/start", post(translate_start))
+        .route("/api/translate/redo-names", post(translate_redo_names))
+        .route("/api/translate/redo-descriptions", post(translate_redo_descriptions))
+        .route("/api/translate/local/delete", post(translate_local_delete))
         .route("/api/update/check", post(update_check))
         .route("/api/quit", post(quit))
         .route("/api/events", get(events))
@@ -1117,7 +1120,8 @@ fn settings_json(app: &AppRef) -> Value {
         "sync_interval_hours": c.sync_interval_hours,
         "translate": {
             "enabled": c.translate_enabled, "provider": c.translate_provider,
-            "target_lang": c.translate_target, "deepl_key_set": c.deepl_key.is_some(), "langbly_key_set": c.langbly_key.is_some()
+            "target_lang": c.translate_target, "deepl_key_set": c.deepl_key.is_some(), "langbly_key_set": c.langbly_key.is_some(),
+            "local_quality": c.local_quality, "local_gpu": c.local_gpu
         },
         "adult_keywords": c.adult_keywords,
         "check_updates": c.check_updates,
@@ -1247,7 +1251,7 @@ async fn rescan_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
 /// Translation status plus how much is still untranslated (Settings -> Translation).
 async fn translate_info(State(app): State<AppRef>) -> ApiResult {
     let a = app.clone();
-    let (names, descriptions) = tokio::task::spawn_blocking(move || crate::translate::missing(&a))
+    let missing = tokio::task::spawn_blocking(move || crate::translate::missing(&a))
         .await
         .map_err(|e| bad(&e.to_string()))??;
     let cfg = app.cfg();
@@ -1255,8 +1259,44 @@ async fn translate_info(State(app): State<AppRef>) -> ApiResult {
         "enabled": cfg.translate_enabled,
         "provider": cfg.translate_provider,
         "status": app.translate.lock().unwrap().clone(),
-        "missing": { "names": names, "descriptions": descriptions },
+        "missing": missing,
+        "local": crate::local::info(&app),
     })))
+}
+
+/// "Re-translate names": queues all translated item and shop names for translation again and starts a run.
+async fn translate_redo_names(State(app): State<AppRef>) -> ApiResult {
+    if !app.cfg().translate_enabled {
+        return Err(bad("Turn translation on first."));
+    }
+    let a = app.clone();
+    let names = tokio::task::spawn_blocking(move || crate::translate::redo_names(&a))
+        .await
+        .map_err(|e| bad(&e.to_string()))??;
+    crate::translate::spawn(&app);
+    Ok(Json(json!({ "ok": true, "names": names })))
+}
+
+/// "Re-translate descriptions": queues all translated descriptions for translation again and starts a run.
+async fn translate_redo_descriptions(State(app): State<AppRef>) -> ApiResult {
+    if !app.cfg().translate_enabled {
+        return Err(bad("Turn translation on first."));
+    }
+    let a = app.clone();
+    let descriptions = tokio::task::spawn_blocking(move || crate::translate::redo_descriptions(&a))
+        .await
+        .map_err(|e| bad(&e.to_string()))??;
+    crate::translate::spawn(&app);
+    Ok(Json(json!({ "ok": true, "descriptions": descriptions })))
+}
+
+/// "Delete downloaded models": removes the local translation runtime and models. Refused during a run.
+async fn translate_local_delete(State(app): State<AppRef>) -> ApiResult {
+    if app.translating.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(bad("Wait until the translation run is finished."));
+    }
+    crate::local::delete_all(&app).await.map_err(|e| bad(&format!("Could not delete the models: {e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// "Translate now": starts a run (or makes the running one pick up everything new).
@@ -1331,6 +1371,7 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
         let old_lang = c.translate_target.clone();
         let old_enabled = c.translate_enabled;
         let old_provider = c.translate_provider.clone();
+        let old_local = (c.local_quality.clone(), c.local_gpu);
         let old_updates = c.check_updates;
         if let Some(v) = b.get("auto_download").cloned() {
             c.auto_download = serde_json::from_value::<AutoDownload>(v).map_err(|_| bad("invalid auto_download"))?;
@@ -1354,6 +1395,12 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
             if let Some(v) = t.get("target_lang").and_then(Value::as_str) {
                 c.translate_target = v.trim().to_string();
             }
+            if let Some(v) = t.get("local_quality").and_then(Value::as_str) {
+                c.local_quality = v.to_string();
+            }
+            if let Some(v) = t.get("local_gpu").and_then(Value::as_bool) {
+                c.local_gpu = v;
+            }
         }
         if let Some(v) = b.get("deepl_key").and_then(Value::as_str) {
             c.deepl_key = (!v.trim().is_empty()).then(|| v.trim().to_string());
@@ -1375,7 +1422,8 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
         }
         c.clamp();
         // Also restart after a provider or key change: a run that stopped for a missing key resumes.
-        let restart = !old_enabled || c.translate_target != old_lang || c.translate_provider != old_provider
+        let local_changed = old_local != (c.local_quality.clone(), c.local_gpu);
+        let restart = !old_enabled || c.translate_target != old_lang || c.translate_provider != old_provider || local_changed
             || b.get("deepl_key").is_some() || b.get("langbly_key").is_some();
         (c.translate_target != old_lang, c.translate_enabled && restart, !old_updates && c.check_updates)
     };

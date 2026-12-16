@@ -76,6 +76,8 @@ pub struct App {
     /// Set when translation was requested while a run was busy: the run starts over afterwards.
     pub translate_again: AtomicBool,
     pub translate: Mutex<TranslateStatus>,
+    /// The local translation server while a run uses it.
+    pub local: crate::local::Local,
     pub update: Mutex<UpdateStatus>,
     pub thumb_sem: tokio::sync::Semaphore,
 }
@@ -112,6 +114,7 @@ impl App {
             translating: AtomicBool::new(false),
             translate_again: AtomicBool::new(false),
             translate: Mutex::new(TranslateStatus::default()),
+            local: Default::default(),
             update: Mutex::new(update),
             thumb_sem: tokio::sync::Semaphore::new(4),
         })

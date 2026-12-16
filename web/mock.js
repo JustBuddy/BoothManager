@@ -193,16 +193,50 @@ function listItems(p) {
 const settings = {
   has_cookie: P.get('nologin') !== '1', cookie_hint: P.get('nologin') !== '1' ? '\u2026a1b2' : null, logged_in: P.get('nologin') !== '1' ? true : null,
   auto_download: 'new_items', max_downloads: 3, sync_on_start: true, sync_interval_hours: 6,
-  translate: { enabled: true, provider: 'google', target_lang: 'EN', deepl_key_set: false, langbly_key_set: false },
+  translate: { enabled: true, provider: 'google', target_lang: 'EN', deepl_key_set: false, langbly_key_set: false, local_quality: 'balanced', local_gpu: true },
   adult_keywords: ['R18', 'NSFW', 'adult'], data_dir: 'C:\\BoothManager\\database', assets_dir: 'C:\\BoothManager\\Assets', port: 4170,
 };
 const sync = { running: false, phase: 'idle', message: '', done: 0, total: 0, last_finished: now() - 7200, last_error: null };
+// Translation: a fake run that works off `trMissing` over a few seconds.
+const tr = { running: false, phase: '', done: 0, total: 0, failed: 0, waiting: null, last_finished: now() - 3600, last_count: 42, last_error: null };
+const trMissing = { names: 3, names_redo: 0, descriptions: 5, descriptions_redo: 0, redo_descriptions_texts: 0, redo_descriptions_chars: 0 };
+// What a re-translate of descriptions would send: the translated ones (none until a run finished).
+// The local provider's tiers (GET /api/translate -> local); nothing is downloaded in the mock until a delete resets it.
+let localDownloaded = { runtime: true, fast: true };
+const localInfo = () => {
+  const tiers = [
+    { id: 'fast', label: 'Fast', note: 'Small and quick.', size: 1350000000 },
+    { id: 'balanced', label: 'Balanced', note: 'Better descriptions.', size: 1910000000 },
+    { id: 'best', label: 'Best', note: 'The most natural translations.', size: 5150000000 },
+  ].map((t) => ({ ...t, downloaded: !!localDownloaded[t.id] }));
+  const disk = tiers.filter((t) => t.downloaded).reduce((a, t) => a + t.size, localDownloaded.runtime ? 72000000 : 0);
+  return { tiers, runtime_size: 30733061, runtime_downloaded: !!localDownloaded.runtime, disk_bytes: disk };
+};
+const redoDescEstimate = () => trMissing.descriptions_redo ? { redo_descriptions_texts: 0, redo_descriptions_chars: 0 } : { redo_descriptions_texts: 12, redo_descriptions_chars: 18450 };
+function startTranslate() {
+  if (tr.running) return;
+  const total = trMissing.names + trMissing.names_redo + trMissing.descriptions + trMissing.descriptions_redo;
+  if (!total) return;
+  Object.assign(tr, { running: true, phase: 'names', done: 0, total, failed: 0, last_error: null });
+  pushStatus();
+  const tick = setInterval(() => {
+    tr.done = Math.min(tr.total, tr.done + Math.max(1, Math.ceil(tr.total / 12)));
+    tr.phase = tr.done > trMissing.names + trMissing.names_redo ? 'descriptions' : 'names';
+    if (tr.done >= tr.total) {
+      clearInterval(tick);
+      Object.assign(tr, { running: false, phase: '', last_finished: now(), last_count: tr.total });
+      Object.assign(trMissing, { names: 0, names_redo: 0, descriptions: 0, descriptions_redo: 0 });
+      emit('item', { id: '*' });
+    }
+    pushStatus();
+  }, 400);
+}
 let paused = false;
 const allDls = () => [...dls.entries()].flatMap(([id, l]) => l.map((d) => ({ d, it: itemById(id) })));
 function status() {
   const a = allDls();
   return {
-    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, sync: { ...sync },
+    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, sync: { ...sync }, translate: { ...tr },
     downloads: { active: a.filter((x) => x.d.state === 'downloading').length, queued: a.filter((x) => x.d.state === 'queued').length, failed: a.filter((x) => x.d.state === 'failed').length, speed_bps: speedTotal(), paused },
     counts: { items: items.length, updates: items.filter((x) => x._hasUpdate).length, not_downloaded: items.filter((x) => ['none', 'partial'].includes(dlState(x))).length },
   };
@@ -389,6 +423,28 @@ async function route(method, path, p, body) {
   }
   if (method === 'POST' && path === '/api/sync') return json({ started: startSync() });
   if (method === 'POST' && path === '/api/sync/cancel') { if (sync.running) stopSync(true); return json({ ok: true }); }
+  if (method === 'GET' && path === '/api/translate') {
+    return json({ enabled: settings.translate.enabled, provider: settings.translate.provider, status: { ...tr }, missing: { ...trMissing, ...redoDescEstimate() }, local: localInfo() });
+  }
+  if (method === 'POST' && path === '/api/translate/local/delete') {
+    if (tr.running) return err('Wait until the translation run is finished.');
+    localDownloaded = {};
+    return json({ ok: true });
+  }
+  if (method === 'POST' && path === '/api/translate/redo-descriptions') {
+    if (!settings.translate.enabled) return err('Turn translation on first.');
+    trMissing.descriptions_redo = redoDescEstimate().redo_descriptions_texts;
+    const descriptions = trMissing.descriptions + trMissing.descriptions_redo;
+    startTranslate();
+    return json({ ok: true, descriptions });
+  }
+  if (method === 'POST' && (path === '/api/translate/start' || path === '/api/translate/redo-names')) {
+    if (!settings.translate.enabled) return err('Turn translation on first.');
+    if (path.endsWith('redo-names')) trMissing.names_redo = items.filter((x) => x.name_en).length;
+    const names = trMissing.names + trMissing.names_redo;
+    startTranslate();
+    return json(path.endsWith('redo-names') ? { ok: true, names } : { ok: true });
+  }
   if (method === 'GET' && path === '/api/settings') return json(settings);
   if (method === 'POST' && path === '/api/settings') {
     const { deepl_key, langbly_key, translate, ...rest } = body;

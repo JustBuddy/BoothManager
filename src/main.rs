@@ -14,6 +14,7 @@ mod import;
 mod items;
 mod labels;
 mod library;
+mod local;
 mod names;
 mod query;
 mod relations;

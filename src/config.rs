@@ -142,6 +142,10 @@ pub struct Paths {
     /// on a network drive, since WebView2 stalls (and may corrupt its profile) on a share.
     #[cfg_attr(not(all(windows, feature = "window")), allow(dead_code))]
     pub webview: PathBuf,
+    /// The local translation runtime and models (`database/local-translation`, created on first use). On a local
+    /// folder for a library on a network drive too: gigabytes of model are read at every start, and Windows may refuse
+    /// to run the downloaded `llama-server.exe` from a share.
+    pub local_translation: PathBuf,
 }
 
 impl Paths {
@@ -154,6 +158,7 @@ impl Paths {
             data.clone()
         };
         let p = Paths {
+            local_translation: webview.join("local-translation"),
             db: data.join("library.db"),
             config: data.join("config.json"),
             thumbs: data.join("thumbs"),
@@ -197,6 +202,10 @@ pub struct Config {
     pub translate_target: String,
     pub deepl_key: Option<String>,
     pub langbly_key: Option<String>,
+    /// Model tier of the "local" provider: an id from `crate::local::TIERS`.
+    pub local_quality: String,
+    /// Let the local provider use the graphics card (Vulkan); off runs on the CPU only.
+    pub local_gpu: bool,
     pub adult_keywords: Vec<String>,
     pub check_updates: bool,
     pub port: u16,
@@ -215,6 +224,8 @@ impl Default for Config {
             translate_target: "en".into(),
             deepl_key: None,
             langbly_key: None,
+            local_quality: crate::local::DEFAULT_TIER.into(),
+            local_gpu: true,
             adult_keywords: DEFAULT_ADULT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
             check_updates: true,
             port: 4170,
@@ -278,8 +289,11 @@ impl Config {
     pub fn clamp(&mut self) {
         self.max_downloads = self.max_downloads.clamp(1, 8);
         self.sync_interval_hours = self.sync_interval_hours.min(24 * 7);
-        if !matches!(self.translate_provider.as_str(), "deepl" | "langbly") {
+        if !matches!(self.translate_provider.as_str(), "deepl" | "langbly" | "local") {
             self.translate_provider = "google".into();
+        }
+        if crate::local::tier(&self.local_quality).is_none() {
+            self.local_quality = crate::local::DEFAULT_TIER.into();
         }
         self.translate_target = self.translate_target.trim().to_ascii_lowercase();
         if self.translate_target.is_empty() {

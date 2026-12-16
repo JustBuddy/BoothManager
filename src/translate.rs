@@ -1,4 +1,5 @@
-//! Background translation of Japanese names, shop names and descriptions (Google free endpoint, Langbly or DeepL).
+//! Background translation of Japanese names, shop names and descriptions (Google free endpoint, Langbly, DeepL, or a
+//! model on this PC, see `crate::local`).
 
 use crate::db::now;
 use crate::state::AppRef;
@@ -75,6 +76,8 @@ pub fn spawn(app: &AppRef) {
             None if count > 0 => app.toast("success", format!("Translated {count} texts")),
             None => {}
         }
+        // Free the model's memory; the next run loads it again in a few seconds.
+        crate::local::stop(&app).await;
         app.translating.store(false, Ordering::SeqCst);
         app.mark_status();
         app.emit("item", serde_json::json!({ "id": "*" }));
@@ -88,13 +91,47 @@ pub fn spawn(app: &AppRef) {
 /// Texts that still need a translation: (short names and shop names, long descriptions), each with an item id.
 type Pending = (Vec<(String, String)>, Vec<(String, String)>);
 
+/// kv key holding the time of the last "Re-translate names" (`what` = "names") or "Re-translate descriptions"
+/// (`what` = "descriptions") for a language: those translations older than that count as missing again. Kept in the
+/// database so a run cut short (app closed, quota) carries on the next time.
+fn redo_key(what: &str, lang: &str) -> String {
+    format!("retranslate_{what}:{lang}")
+}
+
+fn redo_before(db: &rusqlite::Connection, what: &str, lang: &str) -> i64 {
+    crate::db::kv_get(db, &redo_key(what, lang)).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Queues every translated item and shop name in the target language for translation again (Settings ->
+/// Translation -> Re-translate names). The current translations stay in place until the new ones replace them.
+/// Returns how many names are queued.
+pub fn redo_names(app: &AppRef) -> Result<usize> {
+    let lang = app.lang();
+    crate::db::kv_set(&app.db(), &redo_key("names", &lang), &now().to_string())?;
+    Ok(pending(app, &lang)?.0.len())
+}
+
+/// Like `redo_names`, for descriptions (Settings -> Translation -> Re-translate descriptions). Descriptions are long,
+/// so with a paid or quota-limited provider this is the expensive one; the UI shows `Missing::redo_descriptions_chars`
+/// before asking. Returns how many descriptions are queued (untranslated ones included).
+pub fn redo_descriptions(app: &AppRef) -> Result<usize> {
+    let lang = app.lang();
+    crate::db::kv_set(&app.db(), &redo_key("descriptions", &lang), &now().to_string())?;
+    Ok(pending(app, &lang)?.1.len())
+}
+
 fn pending(app: &AppRef, lang: &str) -> Result<Pending> {
     let db = app.db();
-    let have: std::collections::HashSet<String> = {
-        let mut st = db.prepare("SELECT src FROM translations WHERE lang=?")?;
-        let v = st.query_map([lang], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+    let names_before = redo_before(&db, "names", lang);
+    let descs_before = redo_before(&db, "descriptions", lang);
+    // Source text -> when it was translated.
+    let have: std::collections::HashMap<String, i64> = {
+        let mut st = db.prepare("SELECT src, COALESCE(at, 0) FROM translations WHERE lang=?")?;
+        let v = st.query_map([lang], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(|r| r.ok()).collect();
         v
     };
+    let have_name = |s: &str| have.get(s).is_some_and(|&at| at >= names_before);
+    let have_desc = |s: &str| have.get(s).is_some_and(|&at| at >= descs_before);
     let mut st = db.prepare("SELECT id, name, shop_name, description FROM items ORDER BY COALESCE(library_order, 1e9)")?;
     let rows: Vec<(String, String, Option<String>, Option<String>)> =
         st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.filter_map(|r| r.ok()).collect();
@@ -103,12 +140,12 @@ fn pending(app: &AppRef, lang: &str) -> Result<Pending> {
     let mut seen = std::collections::HashSet::new();
     for (id, name, shop, desc) in rows {
         for s in [Some(name), shop].into_iter().flatten() {
-            if needs_translation(&s) && seen.insert(s.clone()) && !have.contains(&s) {
+            if needs_translation(&s) && seen.insert(s.clone()) && !have_name(&s) {
                 short.push((s, id.clone()));
             }
         }
         if let Some(d) = desc {
-            if needs_translation(&d) && seen.insert(d.clone()) && !have.contains(&d) {
+            if needs_translation(&d) && seen.insert(d.clone()) && !have_desc(&d) {
                 long.push((d, id.clone()));
             }
         }
@@ -116,10 +153,50 @@ fn pending(app: &AppRef, lang: &str) -> Result<Pending> {
     Ok((short, long))
 }
 
-/// How many names and descriptions are still untranslated (for Settings).
-pub fn missing(app: &AppRef) -> Result<(usize, usize)> {
-    let (s, l) = pending(app, &app.lang())?;
-    Ok((s.len(), l.len()))
+/// What is still to do, for Settings (`GET /api/translate` -> `missing`).
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Missing {
+    /// Names without any translation yet.
+    pub names: usize,
+    /// Translated names queued by "Re-translate names".
+    pub names_redo: usize,
+    /// Descriptions without any translation yet.
+    pub descriptions: usize,
+    /// Translated descriptions queued by "Re-translate descriptions".
+    pub descriptions_redo: usize,
+    /// What "Re-translate descriptions" would send on top of `descriptions`: the already translated descriptions that
+    /// are not queued yet, and their length in characters (what DeepL and Langbly bill or count against the quota).
+    pub redo_descriptions_texts: usize,
+    pub redo_descriptions_chars: usize,
+}
+
+pub fn missing(app: &AppRef) -> Result<Missing> {
+    let lang = app.lang();
+    let (s, l) = pending(app, &lang)?;
+    let db = app.db();
+    let mut st = db.prepare_cached("SELECT 1 FROM translations WHERE src=? AND lang=?")?;
+    let names_redo = s.iter().filter(|(src, _)| st.exists(params![src, lang]).unwrap_or(false)).count();
+    let descriptions_redo = l.iter().filter(|(src, _)| st.exists(params![src, lang]).unwrap_or(false)).count();
+    // Translated descriptions that are not queued: the ones a re-translate would add.
+    let queued: std::collections::HashSet<&str> = l.iter().map(|(src, _)| src.as_str()).collect();
+    let mut st = db.prepare_cached(
+        "SELECT DISTINCT i.description FROM items i JOIN translations t ON t.src = i.description AND t.lang = ?",
+    )?;
+    let (mut texts, mut chars) = (0, 0);
+    for d in st.query_map([&lang], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()) {
+        if needs_translation(&d) && !queued.contains(d.as_str()) {
+            texts += 1;
+            chars += d.chars().count();
+        }
+    }
+    Ok(Missing {
+        names: s.len() - names_redo,
+        names_redo,
+        descriptions: l.len() - descriptions_redo,
+        descriptions_redo,
+        redo_descriptions_texts: texts,
+        redo_descriptions_chars: chars,
+    })
 }
 
 fn progress(app: &AppRef, phase: &str, done: usize, total: usize, failed: u64) {
@@ -151,6 +228,15 @@ async fn run(app: &AppRef) -> Result<u64> {
     let total = short.len() + long.len();
     if total == 0 {
         return Ok(0);
+    }
+    if cfg.translate_provider == "local" {
+        if let Err(e) = crate::local::prepare(app).await {
+            // Turned off or switched provider during the download: not an error, the part file resumes later.
+            if !crate::local::still_wanted(app) {
+                return Ok(0);
+            }
+            return Err(e);
+        }
     }
     let mut done = 0usize;
     let mut stored = 0u64;
@@ -321,7 +407,8 @@ async fn run(app: &AppRef) -> Result<u64> {
 
 async fn translate_text(app: &AppRef, src: &str, lang: &str) -> Result<String> {
     let mut out = String::new();
-    for p in split_text(src, 1500) {
+    let max = if app.cfg().translate_provider == "local" { crate::local::CHUNK_CHARS } else { 1500 };
+    for p in split_text(src, max) {
         let t = translate_one(app, &p, lang).await?;
         out.push_str(&t);
         if !t.ends_with('\n') && p.ends_with('\n') {
@@ -406,6 +493,7 @@ async fn translate_lines(app: &AppRef, lines: &[String], lang: &str) -> Result<V
     match cfg.translate_provider.as_str() {
         "deepl" => return deepl(app, lines, lang).await,
         "langbly" => return langbly(app, lines, lang, Kind::Names).await,
+        "local" => return crate::local::translate(app, lines, lang, true).await,
         _ => {}
     }
     let joined = lines.join("\n");
@@ -428,6 +516,7 @@ async fn translate_one(app: &AppRef, text: &str, lang: &str) -> Result<String> {
         "langbly" => {
             return Ok(langbly(app, &[text.to_string()], lang, Kind::Descriptions).await?.pop().unwrap_or_default())
         }
+        "local" => return Ok(crate::local::translate(app, &[text.to_string()], lang, false).await?.pop().unwrap_or_default()),
         _ => {}
     }
     google(app, text, lang).await
@@ -520,8 +609,10 @@ async fn google_segments(app: &AppRef, text: &str, lang: &str) -> Result<Vec<(St
     bail!("Google Translate keeps refusing requests (rate limited)")
 }
 
-/// What a batch sent to Langbly holds; it picks the `context` the model is given.
-#[derive(Clone, Copy)]
+/// What a batch sent to Langbly holds. Only names get the BOOTH context and glossary: tested on descriptions, both
+/// made the model restructure long text (bilingual Korean/Japanese lines merged, once a whole description collapsed
+/// into one line) for little gain, since descriptions mostly spell avatar names in Latin letters anyway.
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Names,
     Descriptions,
@@ -533,10 +624,6 @@ enum Kind {
 const LANGBLY_CONTEXT_NAMES: &str = "Item titles and shop names from BOOTH (booth.pm), a Japanese marketplace for VRChat \
 avatars, avatar outfits, hair, textures, shaders, accessories and Unity assets. Titles often name the avatars an item \
 fits; avatar names are names, not words, so romanize them instead of translating their meaning.";
-const LANGBLY_CONTEXT_DESCRIPTIONS: &str = "Item descriptions from BOOTH (booth.pm), a Japanese marketplace for VRChat \
-avatars, avatar outfits, hair, textures, shaders, accessories and Unity assets. They often list compatible avatars, \
-contents, terms of use, update notes and sale prices. Avatar names are names, not words, so romanize them instead of \
-translating their meaning.";
 /// Appended for English targets; without it the model sometimes left names in Japanese.
 const LANGBLY_CONTEXT_EN: &str = " Translate everything else into natural English. Answer in English only.";
 
@@ -575,6 +662,11 @@ const LANGBLY_GLOSSARY_EN: &[(&str, &str)] = &[
     ("神結くれは", "Kamusubi Kureha"),
 ];
 
+/// The BOOTH glossary for English targets, also given to local models for names.
+pub fn glossary_en() -> &'static [(&'static str, &'static str)] {
+    LANGBLY_GLOSSARY_EN
+}
+
 fn is_english(lang: &str) -> bool {
     lang.to_ascii_lowercase().starts_with("en")
 }
@@ -582,12 +674,13 @@ fn is_english(lang: &str) -> bool {
 /// Splits a batch into requests: texts grouped by the glossary entries (indexes into `LANGBLY_GLOSSARY_EN`) they
 /// contain, in order of first appearance. The model applies a request's glossary to every text in it, not just to the
 /// texts that contain a term: with 舞夜→Maya in the request, "まよちゃん" came back as "Maya-chan". So a text only
-/// travels with its own terms, and texts without any go without a glossary. Non-English targets get one group.
-fn langbly_groups(texts: &[String], lang: &str) -> Vec<(Vec<usize>, Vec<usize>)> {
-    let english = is_english(lang);
+/// travels with its own terms, and texts without any go without a glossary. Descriptions and non-English targets get
+/// one group without terms.
+fn langbly_groups(texts: &[String], lang: &str, kind: Kind) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let glossary = kind == Kind::Names && is_english(lang);
     let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     for (i, t) in texts.iter().enumerate() {
-        let terms: Vec<usize> = if english {
+        let terms: Vec<usize> = if glossary {
             LANGBLY_GLOSSARY_EN.iter().enumerate().filter(|(_, (src, _))| t.contains(src)).map(|(g, _)| g).collect()
         } else {
             Vec::new()
@@ -600,17 +693,16 @@ fn langbly_groups(texts: &[String], lang: &str) -> Vec<(Vec<usize>, Vec<usize>)>
     groups
 }
 
-/// The request body for one group: its texts, the BOOTH context, and the group's glossary entries.
+/// The request body for one group: its texts and, for names, the BOOTH context and the group's glossary entries.
 fn langbly_body(texts: &[&String], lang: &str, kind: Kind, terms: &[usize]) -> Value {
-    let mut context = match kind {
-        Kind::Names => LANGBLY_CONTEXT_NAMES,
-        Kind::Descriptions => LANGBLY_CONTEXT_DESCRIPTIONS,
+    let mut body = serde_json::json!({ "q": texts, "target": lang, "format": "text" });
+    if kind == Kind::Names {
+        let mut context = LANGBLY_CONTEXT_NAMES.to_string();
+        if is_english(lang) {
+            context.push_str(LANGBLY_CONTEXT_EN);
+        }
+        body["context"] = Value::String(context);
     }
-    .to_string();
-    if is_english(lang) {
-        context.push_str(LANGBLY_CONTEXT_EN);
-    }
-    let mut body = serde_json::json!({ "q": texts, "target": lang, "format": "text", "context": context });
     if !terms.is_empty() {
         let glossary = terms
             .iter()
@@ -626,7 +718,7 @@ fn langbly_body(texts: &[&String], lang: &str, kind: Kind, terms: &[usize]) -> V
 async fn langbly(app: &AppRef, texts: &[String], lang: &str, kind: Kind) -> Result<Vec<String>> {
     let key = app.cfg().langbly_key.ok_or_else(|| anyhow!("Langbly is selected but no API key is set"))?;
     let mut out = vec![String::new(); texts.len()];
-    for (terms, members) in langbly_groups(texts, lang) {
+    for (terms, members) in langbly_groups(texts, lang, kind) {
         let group: Vec<&String> = members.iter().map(|&i| &texts[i]).collect();
         let body = langbly_body(&group, lang, kind, &terms);
         for (i, t) in members.into_iter().zip(langbly_request(app, &key, &body, group.len()).await?) {
@@ -771,10 +863,89 @@ mod tests {
     }
 
     #[test]
+    fn redo_names_queues_translated_names_but_not_descriptions() {
+        let root = std::env::temp_dir().join(format!("bm_translate_redo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        {
+            let db = app.db();
+            db.execute_batch(
+                "INSERT INTO items(id, booth_id, source, name, shop_name, description, added_at, in_library)
+                   VALUES('1', 1, 'library', '竜胆用 改変セット', 'ぞうさん屋', '説明です。', 1, 1),
+                         ('2', 2, 'library', '新しい衣装', NULL, NULL, 1, 1);
+                 INSERT INTO translations(src, lang, text, provider, at) VALUES
+                   ('竜胆用 改変セット', 'en', 'Gentian Customization Set', 'langbly', 100),
+                   ('ぞうさん屋', 'en', 'Zou-san-ya', 'langbly', 100),
+                   ('説明です。', 'en', 'A description.', 'langbly', 100);",
+            )
+            .unwrap();
+        }
+        let m = |names, names_redo| Missing {
+            names,
+            names_redo,
+            redo_descriptions_texts: 1,
+            redo_descriptions_chars: 5,
+            ..Default::default()
+        };
+        // Only the untranslated name is missing.
+        assert_eq!(missing(&app).unwrap(), m(1, 0));
+        // Both translated names are queued again; the description is left alone.
+        assert_eq!(redo_names(&app).unwrap(), 3);
+        assert_eq!(missing(&app).unwrap(), m(1, 2));
+        // A new translation of a queued name takes it off the list; the old one stayed in place until then.
+        app.db()
+            .execute("UPDATE translations SET text='Rindo Customization Set', at=? WHERE src='竜胆用 改変セット'", [now() + 1])
+            .unwrap();
+        assert_eq!(missing(&app).unwrap(), m(1, 1));
+        // Per language: other targets are unaffected.
+        assert_eq!(pending(&app, "de").unwrap().0.len(), 3);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redo_descriptions_queues_translated_descriptions_but_not_names() {
+        let root = std::env::temp_dir().join(format!("bm_translate_redo_desc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        {
+            let db = app.db();
+            db.execute_batch(
+                "INSERT INTO items(id, booth_id, source, name, shop_name, description, added_at, in_library)
+                   VALUES('1', 1, 'library', '衣装', NULL, '説明です。', 1, 1),
+                         ('2', 2, 'library', '髪型', NULL, '新しい説明', 1, 1),
+                         ('3', 3, 'library', 'Hair', NULL, 'English only', 1, 1);
+                 INSERT INTO translations(src, lang, text, provider, at) VALUES
+                   ('衣装', 'en', 'Outfit', 'deepl', 100),
+                   ('髪型', 'en', 'Hairstyle', 'deepl', 100),
+                   ('説明です。', 'en', 'A description.', 'deepl', 100);",
+            )
+            .unwrap();
+        }
+        // One description is untranslated; a re-translate would add the other one (5 characters).
+        let before = missing(&app).unwrap();
+        assert_eq!(
+            before,
+            Missing { descriptions: 1, redo_descriptions_texts: 1, redo_descriptions_chars: 5, ..Default::default() }
+        );
+        // Both Japanese descriptions are queued (the English one never is); names are left alone.
+        assert_eq!(redo_descriptions(&app).unwrap(), 2);
+        assert_eq!(missing(&app).unwrap(), Missing { descriptions: 1, descriptions_redo: 1, ..Default::default() });
+        // A new translation takes it off the list.
+        app.db().execute("UPDATE translations SET at=? WHERE src='説明です。'", [now() + 1]).unwrap();
+        assert_eq!(missing(&app).unwrap().descriptions_redo, 0);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn langbly_body_carries_booth_context_and_only_matching_glossary() {
         // Langbly refuses context over 500 chars and glossaries over 200 entries.
         assert!(LANGBLY_CONTEXT_NAMES.chars().count() + LANGBLY_CONTEXT_EN.chars().count() <= 500);
-        assert!(LANGBLY_CONTEXT_DESCRIPTIONS.chars().count() + LANGBLY_CONTEXT_EN.chars().count() <= 500);
         assert!(LANGBLY_GLOSSARY_EN.len() <= 200);
 
         let texts = lines(&[
@@ -786,7 +957,7 @@ mod tests {
             "VRChat想定 【舞夜対応】",
         ]);
         let term = |src: &str| LANGBLY_GLOSSARY_EN.iter().position(|(s, _)| *s == src).unwrap();
-        let groups = langbly_groups(&texts, "en");
+        let groups = langbly_groups(&texts, "en", Kind::Names);
         // A text never shares a request with another text's terms; texts without terms go without a glossary.
         assert_eq!(
             groups,
@@ -812,12 +983,17 @@ mod tests {
         assert_eq!(g, [("VRChat想定", "for VRChat"), ("舞夜", "Maya")]);
 
         let plain: Vec<&String> = groups[2].1.iter().map(|&i| &texts[i]).collect();
-        let d = langbly_body(&plain, "en-US", Kind::Descriptions, &groups[2].0);
-        assert_eq!(d["context"], format!("{LANGBLY_CONTEXT_DESCRIPTIONS}{LANGBLY_CONTEXT_EN}"));
-        assert!(d.get("glossary").is_none(), "no matching terms, no glossary");
+        let n = langbly_body(&plain, "en-US", Kind::Names, &groups[2].0);
+        assert_eq!(n["context"], format!("{LANGBLY_CONTEXT_NAMES}{LANGBLY_CONTEXT_EN}"));
+        assert!(n.get("glossary").is_none(), "no matching terms, no glossary");
         // The glossary spells terms in English, so other targets get one request with only the context.
-        assert_eq!(langbly_groups(&texts, "de"), [(vec![], (0..texts.len()).collect::<Vec<_>>())]);
+        let all = [(vec![], (0..texts.len()).collect::<Vec<_>>())];
+        assert_eq!(langbly_groups(&texts, "de", Kind::Names), all);
         assert_eq!(langbly_body(&plain, "de", Kind::Names, &[])["context"], LANGBLY_CONTEXT_NAMES);
+        // Descriptions go plain: one request, no context, no glossary.
+        assert_eq!(langbly_groups(&texts, "en", Kind::Descriptions), all);
+        let d = langbly_body(&group, "en", Kind::Descriptions, &[]);
+        assert!(d.get("context").is_none() && d.get("glossary").is_none());
     }
 
     #[test]

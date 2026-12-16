@@ -4195,17 +4195,19 @@ async function saveSetting(patch) {
 }
 const saveTranslate = (changes) => {
   const t = S.settings?.translate || {};
-  return saveSetting({ translate: { enabled: !!t.enabled, provider: t.provider || 'google', target_lang: t.target_lang || 'EN', ...changes } });
+  return saveSetting({ translate: { enabled: !!t.enabled, provider: t.provider || 'google', target_lang: t.target_lang || 'EN', local_quality: t.local_quality, local_gpu: t.local_gpu !== false, ...changes } });
 };
 function field(label, desc, control) {
-  return h('div', { class: 'field' }, h('div', { class: 'f-l' }, h('div', { class: 'f-t', text: label }), desc ? h('div', { class: 'muted small', text: desc }) : null), h('div', { class: 'f-c' }, control));
+  // `desc` is text, or a node the caller keeps updating (e.g. a live estimate).
+  const d = !desc ? null : desc instanceof Node ? h('div', { class: 'muted small' }, desc) : h('div', { class: 'muted small', text: desc });
+  return h('div', { class: 'field' }, h('div', { class: 'f-l' }, h('div', { class: 'f-t', text: label }), d), h('div', { class: 'f-c' }, control));
 }
 function switchEl(checked, onChange, label) {
   const b = h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!checked), 'aria-label': label }, h('span', { class: 'knob' }));
   b.addEventListener('click', () => { checked = !checked; b.setAttribute('aria-checked', String(checked)); onChange(checked); });
   return b;
 }
-const secTitle = (t, sub) => [h('h3', { class: 'set-title', text: t }), sub ? h('p', { class: 'muted set-sub', text: sub }) : null];
+const secTitle = (t, sub) => [h('h3', { class: sub ? 'set-title' : 'set-title solo', text: t }), sub ? h('p', { class: 'muted set-sub', text: sub }) : null];
 
 function secAccount() {
   const s = S.settings || {};
@@ -4279,8 +4281,8 @@ function secDownloads() {
   range.addEventListener('input', () => { out.textContent = range.value; commit(); });
   return h('div', {}, secTitle('Downloads'),
     h('div', { class: 'lbl sec', text: 'Automatic downloads' }), radios,
-    h('div', { class: 'lbl sec', text: 'Parallel downloads' }), h('div', { class: 'row range-row' }, range, out),
-    h('p', { class: 'muted small', text: 'How many files are downloaded at the same time (1 to 8).' }));
+    h('div', { class: 'lbl sec', text: 'Speed' }),
+    field('Parallel downloads', 'How many files are downloaded at the same time (1 to 8).', h('div', { class: 'row range-row' }, range, out)));
 }
 
 function secSync() {
@@ -4383,17 +4385,23 @@ const TR = { el: null, info: null };
 async function loadTrInfo() {
   try { TR.info = await api('/api/translate', { quiet: true }); } catch { /* keep the last one */ }
   renderTrStatus();
+  renderLocalBox();
 }
 function renderTrStatus() {
   if (!TR.el || !TR.el.isConnected) return;
   const on = !!((S.settings || {}).translate || {}).enabled;
   const st = S.status?.translate || TR.info?.status || {};
   const miss = TR.info?.missing;
-  const missText = miss ? [miss.names && plural(miss.names, 'name', 'names'), miss.descriptions && plural(miss.descriptions, 'description', 'descriptions')].filter(Boolean).join(' and ') : '';
+  const missText = miss ? [
+    miss.names && plural(miss.names, 'name', 'names'),
+    miss.names_redo && plural(miss.names_redo, 'name to re-translate', 'names to re-translate'),
+    miss.descriptions && plural(miss.descriptions, 'description', 'descriptions'),
+    miss.descriptions_redo && plural(miss.descriptions_redo, 'description to re-translate', 'descriptions to re-translate'),
+  ].filter(Boolean).join(', ').replace(/, ([^,]*)$/, ' and $1') : '';
   let head, sub = null, cls = '';
   if (st.running) {
-    head = st.phase === 'descriptions' ? 'Translating descriptions' : 'Translating names';
-    sub = st.waiting || `${(st.done || 0).toLocaleString()} of ${(st.total || 0).toLocaleString()} texts` + (st.failed ? ` (${st.failed} failed, retried next run)` : '');
+    head = !st.phase ? 'Preparing translation' : st.phase === 'descriptions' ? 'Translating descriptions' : 'Translating names';
+    sub = st.waiting || (!st.phase ? 'Getting the translation model ready...' : '') || `${(st.done || 0).toLocaleString()} of ${(st.total || 0).toLocaleString()} texts` + (st.failed ? ` (${st.failed} failed, retried next run)` : '');
     cls = ' busy';
   } else if (!on) {
     head = 'Translation is off';
@@ -4402,11 +4410,11 @@ function renderTrStatus() {
     head = 'Translation stopped';
     sub = st.last_error + (missText ? `. Still untranslated: ${missText}.` : '');
     cls = ' err';
-  } else if (miss && !miss.names && !miss.descriptions) {
+  } else if (miss && !miss.names && !miss.names_redo && !miss.descriptions && !miss.descriptions_redo) {
     head = 'Everything is translated';
     cls = ' ok';
   } else {
-    head = miss ? `Not translated yet: ${missText}` : 'Checking...';
+    head = miss ? `To translate: ${missText}` : 'Checking...';
     sub = miss ? 'Translation runs after each sync and import, or right now with Translate now.' : null;
   }
   const when = !st.running && st.last_finished ? `Last run ${fmtTime(st.last_finished)}` + (st.last_count ? `, ${plural(st.last_count, 'text', 'texts')} translated` : '') + '.' : null;
@@ -4417,10 +4425,18 @@ function renderTrStatus() {
     setBar(lv.bar, st.done, st.total);
     return;
   }
+  const busy = trBlocked(on, st);
+  if (TR.redo) setBlocked(TR.redo, busy);
+  if (TR.localDel) setBlocked(TR.localDel, localDelBlocked());
+  if (TR.redoDesc) {
+    setBlocked(TR.redoDesc, busy || (!miss ? 'Checking...' : !miss.redo_descriptions_texts
+      ? (miss.descriptions_redo ? 'All translated descriptions are already queued.' : 'There are no translated descriptions yet.') : ''));
+    TR.redoDescNote.textContent = redoDescNote(miss);
+  }
   const key = JSON.stringify([!!on, !!st.running, cls, head, sub, when]);
   if (!st.running && TR.el._key === key) return;
   TR.el._key = key;
-  const start = h('button', { type: 'button', class: 'btn', disabled: !on || st.running, onclick: async () => {
+  const start = h('button', { type: 'button', class: 'btn', disabled: !!busy, title: busy, onclick: async () => {
     try { await post('/api/translate/start'); } catch { /* toasted */ }
   } }, icon('sync'), h('span', { text: st.running ? 'Translating...' : 'Translate now' }));
   if (st.running) {
@@ -4438,9 +4454,102 @@ function renderTrStatus() {
   }
 }
 
+const TR_NAMES = { google: 'Google', langbly: 'Langbly', deepl: 'DeepL', local: 'the local LLM' };
+// Disables a button and says why in its tooltip; an empty reason enables it again without one.
+function setBlocked(b, reason) {
+  b.disabled = !!reason;
+  b.title = reason || '';
+}
+// Why the translation actions are unavailable right now ('' when they are available).
+function trBlocked(on, st) {
+  if (!on) return 'Turn on translation first.';
+  if (st.running) return 'A translation run is in progress. This is available again when it finishes.';
+  return '';
+}
+function localDelBlocked() {
+  if ((S.status?.translate || TR.info?.status)?.running) return 'The models are in use until the translation run finishes.';
+  if (!TR.info?.local?.disk_bytes) return 'Nothing is downloaded yet.';
+  return '';
+}
+const gb = (n) => (n / 1e9).toFixed(1) + ' GB';
+// Settings for the local provider: quality tier, GPU, downloaded size. Filled from GET /api/translate -> local.
+function renderLocalBox() {
+  const box = TR.localBox;
+  if (!box || !box.isConnected) return;
+  const t = (S.settings || {}).translate || {};
+  const L = TR.info?.local;
+  if (!L) { fill(box, h('p', { class: 'muted small', text: 'Checking downloaded models...' })); return; }
+  const key = JSON.stringify([t.local_quality, t.local_gpu, L]);
+  if (box._key === key) return;
+  box._key = key;
+  const cur = L.tiers.find((x) => x.id === t.local_quality) || L.tiers[0];
+  const q = h('select', { class: 'sel', 'aria-label': 'Translation quality', onchange: async () => { await saveTranslate({ local_quality: q.value }); renderLocalBox(); } },
+    ...L.tiers.map((x) => h('option', { value: x.id, text: `${x.label} (${gb(x.size)}${x.downloaded ? ', downloaded' : ''})` })));
+  q.value = cur.id;
+  const pending = (cur.downloaded ? 0 : cur.size) + (L.runtime_downloaded ? 0 : L.runtime_size);
+  const dl = pending
+    ? `Downloads about ${gb(pending)} in the background the first time it translates, then works offline.`
+    : 'Downloaded. Translates offline.';
+  TR.localDel = h('button', { type: 'button', class: 'btn ghost danger-t', text: 'Delete models', onclick: async () => {
+    if (!await confirmDialog('Delete downloaded models?', `Frees ${fmtBytes(L.disk_bytes)}. The model downloads again the next time it translates.`, 'Delete models', true)) return;
+    TR.localDel.disabled = true;
+    try { await post('/api/translate/local/delete'); toast('success', 'Local translation models deleted.'); } catch { /* toasted */ }
+    loadTrInfo();
+  } });
+  setBlocked(TR.localDel, localDelBlocked());
+  fill(box,
+    field('Quality', `${cur.note} ${dl}`, q),
+    field('Use graphics card', 'Much faster with a graphics card (any brand). Falls back to the processor when there is none.', switchEl(t.local_gpu !== false, (v) => saveTranslate({ local_gpu: v }), 'Use graphics card')),
+    field('Downloaded models', L.disk_bytes ? `${fmtBytes(L.disk_bytes)} on disk.` : 'Nothing downloaded yet.', TR.localDel));
+}
+// What re-translating all descriptions costs with each provider. Descriptions are long: a library of a few thousand
+// items easily holds millions of characters, more than a month of a free DeepL or Langbly quota.
+function redoDescCost(provider, chars) {
+  const amount = chars ? `about ${chars.toLocaleString()} characters` : 'every description again';
+  if (provider === 'deepl') return `This sends ${amount} to DeepL. The free API allows 500,000 characters a month, and DeepL Pro bills every character.`;
+  if (provider === 'langbly') return `This sends ${amount} to Langbly and counts against your monthly character quota (500,000 on the free plan).`;
+  if (provider === 'google') return `This sends ${amount} to Google's free endpoint, which rate-limits heavy use, so it can take hours and pause in between.`;
+  return 'Runs on this PC at no cost, but takes a while for a large library.';
+}
+function redoDescNote(miss) {
+  const t = (S.settings || {}).translate || {};
+  if (!miss) return 'Translate all descriptions again with the current provider.';
+  if (!miss.redo_descriptions_texts) return miss.descriptions_redo ? 'All translated descriptions are already queued.' : 'No translated descriptions yet.';
+  const n = plural(miss.redo_descriptions_texts, 'translated description', 'translated descriptions');
+  const chars = miss.redo_descriptions_chars.toLocaleString();
+  return KEYED[t.provider]
+    ? `${n}, about ${chars} characters. Can use up a lot of your ${TR_NAMES[t.provider]} quota or cost money.`
+    : `${n}, about ${chars} characters. Current translations stay until replaced.`;
+}
+
 function secTranslation() {
   const t = (S.settings || {}).translate || {};
   TR.el = h('div', { class: 'tr-status', 'aria-live': 'polite' });
+  TR.redoDescNote = h('span', { text: redoDescNote(TR.info?.missing) });
+  TR.redoDesc = h('button', { type: 'button', class: 'btn' + (KEYED[t.provider] ? ' danger-t' : ''), disabled: !t.enabled || !TR.info?.missing?.redo_descriptions_texts, onclick: async () => {
+    const miss = TR.info?.missing || {};
+    const name = TR_NAMES[t.provider] || 'the current provider';
+    const what = `All ${plural(miss.redo_descriptions_texts || 0, 'translated description is', 'translated descriptions are')} translated again with ${name}. Current translations stay visible until the new ones replace them.`;
+    if (!await confirmDialog(KEYED[t.provider] ? 'Re-translate all descriptions? This can be costly' : 'Re-translate all descriptions?',
+      `${what} ${redoDescCost(t.provider, miss.redo_descriptions_chars)}`, 'Re-translate descriptions', !!KEYED[t.provider])) return;
+    TR.redoDesc.disabled = true;
+    try {
+      const r = await post('/api/translate/redo-descriptions');
+      toast('info', `Re-translating ${plural(r.descriptions, 'description', 'descriptions')}.`);
+    } catch { /* toasted */ }
+    loadTrInfo();
+  } }, icon('sync'), h('span', { text: 'Re-translate' }));
+  TR.redo = h('button', { type: 'button', class: 'btn', disabled: !t.enabled, onclick: async () => {
+    const name = TR_NAMES[t.provider] || 'the current provider';
+    const quota = KEYED[t.provider] ? ` This counts against your ${name} character quota (names are short).` : '';
+    if (!await confirmDialog('Re-translate all names?', `All item and shop names are translated again with ${name}. Current translations stay visible until the new ones replace them.${quota}`, 'Re-translate')) return;
+    TR.redo.disabled = true;
+    try {
+      const r = await post('/api/translate/redo-names');
+      toast('info', `Re-translating ${plural(r.names, 'name', 'names')}.`);
+    } catch { /* toasted */ }
+    loadTrInfo();
+  } }, icon('sync'), h('span', { text: 'Re-translate' }));
   const root = h('div', {}, secTitle('Translation', 'Translates item names, shop names and descriptions so you can browse in your own language.'),
     TR.el);
   const prov = h('select', { class: 'sel', 'aria-label': 'Translation provider', onchange: async () => {
@@ -4449,7 +4558,8 @@ function secTranslation() {
   } },
     h('option', { value: 'google', text: 'Google (free, no key)' }),
     h('option', { value: 'langbly', text: 'Langbly' }),
-    h('option', { value: 'deepl', text: 'DeepL' }));
+    h('option', { value: 'deepl', text: 'DeepL' }),
+    h('option', { value: 'local', text: 'Local LLM (free, offline)' }));
   prov.value = t.provider || 'google';
   const lang = h('input', { type: 'text', class: 'in narrow', value: (t.target_lang || 'en').toUpperCase(), maxlength: 12, 'aria-label': 'Target language code', spellcheck: 'false' });
   lang.addEventListener('change', () => { const v = lang.value.trim().toUpperCase() || 'EN'; lang.value = v; saveTranslate({ target_lang: v }); });
@@ -4478,11 +4588,15 @@ function secTranslation() {
       h('p', { class: 'muted small', text: (isSet ? `A ${k.name} key is stored. ` : `No ${k.name} key stored yet; translation stays paused until you add one. `) + 'The key is write-only and never shown again. ' + k.hint }),
     ];
   }
+  TR.localBox = prov.value === 'local' ? h('div', { class: 'local-tr' }) : null;
   add(root, [
     field('Enable translation', 'Translations run in the background after each sync and import, and when items are added.', switchEl(t.enabled, (v) => saveTranslate({ enabled: v }), 'Enable translation')),
     field('Provider', 'Only new texts use a newly chosen provider; existing translations are kept.', prov),
     field('Target language', 'A language code such as EN, DE or FR.', lang),
     keyBox,
+    TR.localBox,
+    field('Re-translate names', 'Translate all item and shop names again with the current provider. Current translations stay until replaced.', TR.redo),
+    field('Re-translate descriptions', TR.redoDescNote, TR.redoDesc),
     h('div', { class: 'lbl sec', text: 'Display' }),
     field('English titles', 'Show translated item and shop names instead of the originals when available.', switchEl(prefs.english, (v) => {
       setEnglish(v); flashSaved();
@@ -4495,7 +4609,7 @@ function secTranslation() {
     }, 'Translated descriptions by default')),
   ]);
   // Render initial card synchronously (using cached info or "Checking...") so fields below don't jump when /api/translate returns.
-  queueMicrotask(() => { renderTrStatus(); loadTrInfo(); });
+  queueMicrotask(() => { renderTrStatus(); renderLocalBox(); loadTrInfo(); });
   return root;
 }
 
@@ -4531,7 +4645,7 @@ function secInterface() {
     uiToggle('Show linked item count on cards', 'Display how many related items (avatars or assets) each item is linked to.', 'cardRels'),
     h('div', { class: 'lbl sec', text: 'Motion' }),
     uiToggle('Reduce motion', 'Disable UI animations and transitions inside BoothManager.', 'reduceMotion'),
-    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn sm ghost', text: 'Reset interface defaults', onclick: () => {
+    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn', text: 'Reset interface defaults', onclick: () => {
       Object.assign(prefs, {
         size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap,
         cardTint: DEFAULT_PREFS.cardTint, cardGlow: DEFAULT_PREFS.cardGlow, animGifs: DEFAULT_PREFS.animGifs,
@@ -4607,7 +4721,7 @@ function secPaths() {
   const row = (label, value) => {
     const inp = h('input', { type: 'text', class: 'in mono', readonly: true, value: value || '', 'aria-label': label });
     return h('div', { class: 'field col' }, h('div', { class: 'f-t', text: label }),
-      h('div', { class: 'row' }, inp, h('button', { type: 'button', class: 'btn sm', text: 'Copy', onclick: async () => {
+      h('div', { class: 'row' }, inp, h('button', { type: 'button', class: 'btn', text: 'Copy', onclick: async () => {
         try { await navigator.clipboard.writeText(inp.value); toast('success', 'Copied.'); } catch { inp.select(); toast('info', 'Press Ctrl+C to copy.'); }
       } })));
   };
@@ -4685,7 +4799,7 @@ function renderUpdateCard() {
   const keepScroll = prevDetails && UPD.el._tag === u.tag ? (UPD.el.querySelector('.upd-body')?.scrollTop || 0) : 0;
   UPD.el._key = key;
   UPD.el._tag = u.tag || null;
-  const checkBtn = h('button', { type: 'button', class: 'btn sm', disabled: !!u.checking, onclick: async () => {
+  const checkBtn = h('button', { type: 'button', class: 'btn', disabled: !!u.checking, onclick: async () => {
     try {
       const r = await post('/api/update/check');
       if (S.status && r) S.status.update = r;
@@ -4756,7 +4870,7 @@ function secAbout() {
           h('a', { href: 'https://github.com/JustBuddy/BoothManager/releases', target: '_blank', rel: 'noopener noreferrer', text: 'GitHub Releases' })))),
     UPD.el,
     field('Check for updates automatically', 'Checks GitHub Releases on startup and every 12 hours.', switchEl(s.check_updates !== false, (v) => saveSetting({ check_updates: v }), 'Check for updates automatically')),
-    h('p', { class: 'muted sec', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; network traffic only goes to booth.pm, GitHub for update checks (which you can turn off above), and your chosen translation service if enabled.' }),
+    h('p', { class: 'muted sec', text: 'A portable manager for your BOOTH purchases. Everything stays on this PC; network traffic only goes to booth.pm, GitHub for update checks (which you can turn off above), your chosen translation service if enabled, and for the Local LLM a one-time download of its model (Hugging Face) and runtime (GitHub).' }),
     h('p', { class: 'muted small', text: 'Not affiliated with BOOTH or pixiv.' }),
     oflBox,
     h('div', { class: 'lbl sec', text: 'Keyboard' }),
@@ -4764,7 +4878,7 @@ function secAbout() {
     kb('Enter / Space', 'Open the selected card'), kb('F2', 'Rename the item title while focused'),
     kb('Ctrl+click', 'Select several cards (Shift+click for a range)'), kb('Ctrl+A', 'Select every card'),
     kb('Esc', 'Close menus/windows, clear search, or clear selection'), kb('Left / Right', 'Previous / next image in an item or viewer'),
-    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn ghost danger-t', onclick: async (e) => {
+    h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn danger-t', onclick: async (e) => {
       const b = e.currentTarget;
       const st = S.status || {};
       const busy = st.sync?.running || st.downloads?.active || st.downloads?.queued;
@@ -4780,7 +4894,7 @@ function secLabels() {
   renderLabelSettings();
   const input = h('input', { type: 'text', class: 'in', placeholder: 'New label, e.g. Outfits or To try', maxlength: 40, spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New label name' });
   let adding = false;
-  const addBtn = h('button', { type: 'button', class: 'btn primary sm', onclick: add }, icon('plus'), h('span', { text: 'Add label' }));
+  const addBtn = h('button', { type: 'button', class: 'btn primary', onclick: add }, icon('plus'), h('span', { text: 'Add label' }));
   async function add() {
     const name = input.value.trim();
     if (!name || adding) { input.focus(); return; }

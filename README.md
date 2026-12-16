@@ -79,7 +79,8 @@ BoothManager brings two ideas together in one package: downloading your library,
 
 ### Translation
 - Optionally translates names, shop names and descriptions with Google (free), Langbly or DeepL, in the background.
-- **Settings → Translation** shows progress, how much is left, and the reason if a run stopped.
+- **Local LLM** translates on your own PC, free and offline after a one-time download. Pick Fast, Balanced or Best quality (Tencent's Hy-MT3 translation model, 1.3 to 5.1 GB); the model and its llama.cpp runtime download in the background the first time it translates. It uses any graphics card through Vulkan and falls back to the processor.
+- **Settings → Translation** shows progress, how much is left, and the reason if a run stopped. Re-translate names or descriptions with the current provider at any time; descriptions show their character count first, since they can use up a paid quota.
 
 ### Adding items
 - Paste a BOOTH link to add an item you didn't buy, such as a free download.
@@ -115,6 +116,7 @@ database/
   library.db              the index: items, files, links, translations
   config.json             your settings and BOOTH session cookie
   thumbs/                 generated thumbnails
+  local-translation/      Local LLM runtime and models (only once you use it)
 ```
 
 ## Search tips

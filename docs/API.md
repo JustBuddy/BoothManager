@@ -252,17 +252,32 @@ Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares 
     max_downloads: number,                              // parallel downloads, 1..8
     sync_on_start: boolean,
     sync_interval_hours: number,                        // 0 = off
-    translate: { enabled: boolean, provider: "google" | "langbly" | "deepl", target_lang: string, deepl_key_set: boolean, langbly_key_set: boolean },
+    translate: { enabled: boolean, provider: "google" | "langbly" | "deepl" | "local", target_lang: string, deepl_key_set: boolean, langbly_key_set: boolean,
+                 local_quality: "fast" | "balanced" | "best", local_gpu: boolean },  // local_*: the "local" provider (model on this PC)
     adult_keywords: string[],
     check_updates: boolean,                             // check GitHub Releases automatically
     data_dir: string, assets_dir: string, port: number
   }
   ```
 - `POST /api/settings` body: any subset of the writable fields above, plus `deepl_key?: string`, `langbly_key?: string` (empty string removes the key) → settings
-- `GET /api/translate` → `{enabled: boolean, provider: string, status: TranslateStatus, missing: {names: number, descriptions: number}}`.
-  `missing` counts texts that still have no translation in the target language.
+- `GET /api/translate` → `{enabled: boolean, provider: string, status: TranslateStatus, missing: {names: number, names_redo: number,
+  descriptions: number, descriptions_redo: number, redo_descriptions_texts: number, redo_descriptions_chars: number}}`.
+  `missing` counts texts that still have no translation in the target language; `names_redo` and `descriptions_redo` count
+  translated texts queued by a re-translate. `redo_descriptions_texts` / `redo_descriptions_chars` say what
+  `redo-descriptions` would add on top: the translated descriptions not queued yet and their length in characters (what
+  DeepL and Langbly bill), so the UI can warn before sending them.
+  `local: {tiers: [{id, label, note, size, downloaded}], runtime_size: number, runtime_downloaded: boolean, disk_bytes: number}`
+  describes the local provider: its quality tiers (model download size in bytes, whether it is downloaded), the llama.cpp
+  runtime, and how much `database/local-translation` holds. The runtime and the selected model download when a run
+  first needs them; meanwhile the status has `running: true`, an empty `phase` and the progress in `waiting`.
 - `POST /api/translate/start` → `{ok: true}`. Starts a translation run; if one is running, it picks up new texts when done.
   400 while translation is off.
+- `POST /api/translate/redo-names` → `{ok: true, names: number}`. Queues every item and shop name for translation again with the
+  current provider and starts a run. Old translations stay until replaced. Descriptions are not touched. 400 while translation is off.
+- `POST /api/translate/redo-descriptions` → `{ok: true, descriptions: number}`. The same for descriptions (`descriptions` counts
+  everything queued, untranslated ones included); names are not touched. 400 while translation is off.
+- `POST /api/translate/local/delete` → `{ok: true}`. Stops the local translation server and deletes the downloaded runtime and
+  models. 400 during a translation run.
 - `POST /api/login` body `{cookie: string}` → `{ok: boolean, logged_in: boolean, error?: string}`
   (validates against Booth and stores it; accepts the raw `_plaza_session_nktz7u` value or a whole `Cookie:` header string).
   If the settings file can't be written, the login still works for this session and a warning toast says it will be lost on restart.
