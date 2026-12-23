@@ -1,6 +1,6 @@
 [package]
 name = "boothmanager"
-version = "0.1.0-alpha.22"
+version = "0.1.0-alpha.23"
 edition = "2021"
 description = "Portable downloader and library manager for your BOOTH purchases"
 license = "MIT"
