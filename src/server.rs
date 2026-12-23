@@ -20,6 +20,7 @@ use std::convert::Infallible;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::services::ServeDir;
 
+#[derive(Debug)]
 pub struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -608,18 +609,28 @@ async fn add_item_inner(app: AppRef, b: Value) -> ApiResult {
     let Some(raw) = app.booth.item_json(booth_id).await? else {
         return Err(ApiError(StatusCode::NOT_FOUND, "Booth has no item with that id (deleted or private).".into()));
     };
+    Ok(Json(add_booth_item_from_json(&app, booth_id, &raw).await?))
+}
+
+async fn add_booth_item_from_json(app: &AppRef, booth_id: u64, raw: &str) -> Result<Value, ApiError> {
+    let id = booth_id.to_string();
     let inserted = app.db().execute(
         "INSERT OR IGNORE INTO items(id, booth_id, source, name, added_at, in_library) VALUES(?1, ?2, 'manual', ?3, ?4, 0)",
         params![id, booth_id as i64, format!("#{id}"), now()],
     )?;
     if inserted == 0 {
-        let mut d = query::detail(&app, &id)?;
+        let mut d = query::detail(app, &id)?;
         d["existing"] = json!(true);
-        return Ok(Json(d));
+        return Ok(d);
     }
-    if let Err(e) = crate::items::apply_and_download(&app, &id, &raw).await {
+    if let Err(e) = crate::items::apply_and_download(app, &id, raw).await {
         let _ = app.db().execute("DELETE FROM items WHERE id=? AND meta_at IS NULL", [&id]);
         return Err(e.into());
+    }
+    // Create an empty Binary/ folder so unowned (or not-yet-downloaded) Booth items still have a
+    // ready folder for local extra files.
+    if let Err(e) = tokio::fs::create_dir_all(app.paths.item_dir(&id).join("Binary")).await {
+        eprintln!("add {id}: could not create Binary folder: {e}");
     }
     {
         let (app2, id2) = (app.clone(), id.clone());
@@ -634,14 +645,14 @@ async fn add_item_inner(app: AppRef, b: Value) -> ApiResult {
     // Queue the files right away when the download policy allows it (needs a login).
     let mut queued = 0;
     if app.booth.has_cookie() && !matches!(app.cfg().auto_download, crate::config::AutoDownload::Off) {
-        queued = downloads::enqueue_where(&app, "i.id=?1", &[&id]);
+        queued = downloads::enqueue_where(app, "i.id=?1", &[&id]);
     }
     // Translate the new title and description like a sync would.
-    crate::translate::spawn(&app);
+    crate::translate::spawn(app);
     app.emit("item", json!({ "id": "*" }));
-    let mut d = query::detail(&app, &id)?;
+    let mut d = query::detail(app, &id)?;
     d["queued"] = json!(queued);
-    Ok(Json(d))
+    Ok(d)
 }
 
 /// Deletes a custom item or one added by link, moving its folder in Assets to the Recycle Bin.
@@ -1499,4 +1510,60 @@ async fn logout(State(app): State<AppRef>) -> ApiResult {
     app.mark_status();
     Ok(Json(json!({ "ok": true })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Paths};
+    use crate::state::App;
+
+    #[tokio::test]
+    async fn add_unowned_booth_item_creates_empty_binary_folder() {
+        let root = std::env::temp_dir().join(format!("bm_server_add_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let cfg = Config { translate_enabled: false, ..Default::default() };
+        let app = App::new(paths, conn, cfg);
+
+        let raw = r#"{
+            "name": "Paid Unowned Outfit",
+            "price": "1,500 JPY",
+            "images": [],
+            "variations": [
+                { "id": 1, "name": "Standard", "price": 1500, "downloadable": null }
+            ]
+        }"#;
+        let detail = add_booth_item_from_json(&app, 7654321, raw).await.unwrap();
+        let dir = app.paths.item_dir("7654321");
+        let bin = dir.join("Binary");
+        assert!(dir.join("_BoothPage.json").is_file());
+        assert!(bin.is_dir(), "expected empty Binary folder to be created");
+        let dir_names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(dir_names, vec!["Binary"]);
+        assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 0);
+        assert_eq!(detail["source"], "manual");
+        assert_eq!(detail["queued"], 0);
+        assert_eq!(detail["dl_state"], "no_files");
+        assert_eq!(detail["local_files"].as_array().unwrap().len(), 0);
+        let first_dl: Option<i64> = app.db().query_row("SELECT first_download_at FROM items WHERE id='7654321'", [], |r| r.get(0)).unwrap();
+        assert!(first_dl.is_none());
+
+        // Dropping a local extra file into that Binary folder is picked up on rescan.
+        std::fs::write(bin.join("extra.unitypackage"), b"pkg").unwrap();
+        crate::scan::scan(&app, Some("7654321")).unwrap();
+        let updated = query::detail(&app, "7654321").unwrap();
+        assert_eq!(updated["local_files"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["local_files"][0]["name"], "extra.unitypackage");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 

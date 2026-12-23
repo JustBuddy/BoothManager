@@ -165,8 +165,9 @@ interface ItemDetail extends ItemSummary {
 - `POST /api/items/:id/refresh` → `{ok: true, delisted: boolean}`. Refetches metadata and images from Booth (items with a Booth id only),
   then rescans the item folder. `delisted` is true when Booth no longer offers the item (a warning toast is shown as well). 404 for unknown items.
 - `POST /api/items/add` body `{url: string}` → `ItemDetail & {queued?: number, existing?: true}`. Adds a Booth item by link or bare id
-  (source `manual`, e.g. a free item outside the purchase library): fetches details and images, links relations and, when logged in and
-  auto-download is on, queues its files. An item that is already in the library comes back with `existing: true` and is left unchanged.
+  (source `manual`, e.g. a free item or unowned item outside the purchase library): fetches details and images, creates an empty `Binary/`
+  folder for local extra files, links relations and, when logged in and auto-download is on, queues its files. An item that is already in
+  the library comes back with `existing: true` and is left unchanged.
   Once started, the add runs to completion even if the request is dropped.
   400 for input that is not a Booth item link, 404 when Booth has no such item.
 - `POST /api/items/:id/remove` → `{ok: true}`. Deletes a `custom`, `manual` or `local` item: its folder in `Assets/` goes to the
