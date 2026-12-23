@@ -323,6 +323,7 @@ impl App {
             "instance_id": self.instance_id,
             "logged_in": *self.logged_in.lock().unwrap(),
             "has_cookie": self.booth.has_cookie(),
+            "onboarding_done": self.config.read().unwrap().onboarding_done,
             "sync": sync,
             "downloads": dl,
             "translate": self.translate.lock().unwrap().clone(),

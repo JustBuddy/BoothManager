@@ -199,6 +199,10 @@ pub enum AutoDownload {
     Off,
 }
 
+fn default_onboarding_done() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -220,6 +224,10 @@ pub struct Config {
     pub adult_keywords: Vec<String>,
     pub check_updates: bool,
     pub port: u16,
+    /// Whether the first-run onboarding view has been completed or skipped.
+    /// Existing config files that predate this field deserialize as `true` so upgrades are not interrupted.
+    #[serde(default = "default_onboarding_done")]
+    pub onboarding_done: bool,
 }
 
 impl Default for Config {
@@ -240,6 +248,7 @@ impl Default for Config {
             adult_keywords: DEFAULT_ADULT_KEYWORDS.iter().map(|s| s.to_string()).collect(),
             check_updates: true,
             port: 4170,
+            onboarding_done: false,
         }
     }
 }
@@ -375,6 +384,25 @@ mod tests {
         let (_, warning) = Config::load(&dir.join("missing.json"));
         assert!(warning.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn onboarding_flag_defaults() {
+        // Fresh config starts with onboarding pending.
+        let fresh = Config::default();
+        assert!(!fresh.onboarding_done);
+
+        // Existing config file from before this field existed must not trigger onboarding on upgrade.
+        let upgraded: Config = serde_json::from_str(r#"{ "port": 4170 }"#).unwrap();
+        assert!(upgraded.onboarding_done);
+
+        // Persisted fresh config keeps onboarding_done = false until completed.
+        let saved = serde_json::to_string(&fresh).unwrap();
+        let reloaded: Config = serde_json::from_str(&saved).unwrap();
+        assert!(!reloaded.onboarding_done);
+
+        let completed: Config = serde_json::from_str(r#"{ "onboarding_done": true }"#).unwrap();
+        assert!(completed.onboarding_done);
     }
 
     #[test]

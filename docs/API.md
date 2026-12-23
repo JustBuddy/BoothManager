@@ -97,6 +97,7 @@ interface ItemDetail extends ItemSummary {
     instance_id: string,         // identifies this data folder; a second launch uses it to tell "same instance" from "other app on the port"
     logged_in: boolean | null,   // null = not checked yet / no cookie
     has_cookie: boolean,
+    onboarding_done: boolean,    // false on a fresh start until the user completes or skips initial setup
     sync: { running: boolean, phase: string, message: string, done: number, total: number,
             last_finished: number | null, last_error: string | null },  // last_error also reports a startup scan error or a broken config.json (kept as config.json.bad)
     downloads: { active: number, queued: number, failed: number, speed_bps: number, paused: boolean },
@@ -256,6 +257,7 @@ Moves or copies a BoothDownloader library into BoothManager's `Assets/`. Shares 
                  local_quality: "fast" | "balanced" | "best", local_gpu: boolean },  // local_*: the "local" provider (model on this PC)
     adult_keywords: string[],
     check_updates: boolean,                             // check GitHub Releases automatically
+    onboarding_done: boolean,                           // false on a fresh start until setup is completed or skipped
     data_dir: string, assets_dir: string, port: number
   }
   ```

@@ -208,6 +208,10 @@ async fn start(args: Args) -> Result<Started> {
     let paths = Paths::new(args.root.clone().unwrap_or_else(default_root))?;
     let (mut cfg, cfg_warning) = Config::load(&paths.config);
     cfg.clamp();
+    if cfg_warning.is_some() {
+        // Do not hide a corrupt/unreadable config warning behind the onboarding view.
+        cfg.onboarding_done = true;
+    }
     if !paths.config.exists() {
         cfg.save(&paths.config)?;
     }
@@ -313,7 +317,7 @@ async fn start(args: Args) -> Result<Started> {
                 sync::start(&app2, false);
             }
             translate::spawn(&app2);
-            if app2.cfg().check_updates {
+            if app2.cfg().check_updates && app2.cfg().onboarding_done {
                 let app3 = app2.clone();
                 tokio::spawn(async move {
                     let _ = update::check(&app3, false).await;
@@ -457,7 +461,7 @@ fn spawn_scheduler(app: &AppRef) {
                     sync::start(&app, false);
                 }
             }
-            if cfg.check_updates {
+            if cfg.check_updates && cfg.onboarding_done {
                 let (checked, attempted) = {
                     let u = app.update.lock().unwrap();
                     (u.checked_at.unwrap_or(0), u.last_attempt.unwrap_or(0))

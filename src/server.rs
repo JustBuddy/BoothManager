@@ -1125,6 +1125,7 @@ fn settings_json(app: &AppRef) -> Value {
         },
         "adult_keywords": c.adult_keywords,
         "check_updates": c.check_updates,
+        "onboarding_done": c.onboarding_done,
         "data_dir": app.paths.data.display().to_string(),
         "assets_dir": app.paths.assets.display().to_string(),
         "port": c.port,
@@ -1366,13 +1367,14 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
             return Err(bad("That Langbly API key contains invalid characters."));
         }
     }
-    let (lang_changed, translate_on, updates_on) = {
+    let (lang_changed, translate_on, updates_on, status_changed) = {
         let mut c = app.config.write().unwrap();
         let old_lang = c.translate_target.clone();
         let old_enabled = c.translate_enabled;
         let old_provider = c.translate_provider.clone();
         let old_local = (c.local_quality.clone(), c.local_gpu);
         let old_updates = c.check_updates;
+        let old_onboarding = c.onboarding_done;
         if let Some(v) = b.get("auto_download").cloned() {
             c.auto_download = serde_json::from_value::<AutoDownload>(v).map_err(|_| bad("invalid auto_download"))?;
         }
@@ -1420,15 +1422,23 @@ async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> Api
         if let Some(v) = b.get("check_updates").and_then(Value::as_bool) {
             c.check_updates = v;
         }
+        if let Some(v) = b.get("onboarding_done").and_then(Value::as_bool) {
+            c.onboarding_done = v;
+        }
         c.clamp();
         // Also restart after a provider or key change: a run that stopped for a missing key resumes.
         let local_changed = old_local != (c.local_quality.clone(), c.local_gpu);
         let restart = !old_enabled || c.translate_target != old_lang || c.translate_provider != old_provider || local_changed
             || b.get("deepl_key").is_some() || b.get("langbly_key").is_some();
-        (c.translate_target != old_lang, c.translate_enabled && restart, !old_updates && c.check_updates)
+        let finished_onboarding = !old_onboarding && c.onboarding_done;
+        let updates_on = c.check_updates && c.onboarding_done && (!old_updates || finished_onboarding);
+        (c.translate_target != old_lang, c.translate_enabled && restart, updates_on, c.onboarding_done != old_onboarding)
     };
     if let Err(e) = app.save_config() {
         app.toast("error", format!("Settings could not be saved: {e:#}"));
+    }
+    if status_changed {
+        app.mark_status();
     }
     if lang_changed {
         let app2 = app.clone();

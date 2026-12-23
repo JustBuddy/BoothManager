@@ -190,11 +190,16 @@ function listItems(p) {
 }
 
 /* ---------------- state ---------------- */
+const IS_ONBOARDING = P.get('onboarding') === '1';
 const settings = {
-  has_cookie: P.get('nologin') !== '1', cookie_hint: P.get('nologin') !== '1' ? '\u2026a1b2' : null, logged_in: P.get('nologin') !== '1' ? true : null,
-  auto_download: 'new_items', max_downloads: 3, sync_on_start: true, sync_interval_hours: 6,
-  translate: { enabled: true, provider: 'google', target_lang: 'EN', deepl_key_set: false, langbly_key_set: false, local_quality: 'balanced', local_gpu: true },
-  adult_keywords: ['R18', 'NSFW', 'adult'], data_dir: 'C:\\BoothManager\\database', assets_dir: 'C:\\BoothManager\\Assets', port: 4170,
+  has_cookie: !IS_ONBOARDING && P.get('nologin') !== '1',
+  cookie_hint: (!IS_ONBOARDING && P.get('nologin') !== '1') ? '\u2026a1b2' : null,
+  logged_in: (!IS_ONBOARDING && P.get('nologin') !== '1') ? true : null,
+  auto_download: IS_ONBOARDING ? 'all' : 'new_items', max_downloads: 3,
+  sync_on_start: !IS_ONBOARDING, sync_interval_hours: IS_ONBOARDING ? 0 : 6,
+  translate: { enabled: !IS_ONBOARDING, provider: 'google', target_lang: 'EN', deepl_key_set: false, langbly_key_set: false, local_quality: 'balanced', local_gpu: true },
+  adult_keywords: ['R18', 'NSFW', 'adult'], check_updates: true, onboarding_done: !IS_ONBOARDING,
+  data_dir: 'C:\\BoothManager\\database', assets_dir: 'C:\\BoothManager\\Assets', port: 4170,
 };
 const sync = { running: false, phase: 'idle', message: '', done: 0, total: 0, last_finished: now() - 7200, last_error: null };
 // Translation: a fake run that works off `trMissing` over a few seconds.
@@ -236,7 +241,7 @@ const allDls = () => [...dls.entries()].flatMap(([id, l]) => l.map((d) => ({ d, 
 function status() {
   const a = allDls();
   return {
-    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, sync: { ...sync }, translate: { ...tr },
+    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, onboarding_done: settings.onboarding_done, sync: { ...sync }, translate: { ...tr },
     downloads: { active: a.filter((x) => x.d.state === 'downloading').length, queued: a.filter((x) => x.d.state === 'queued').length, failed: a.filter((x) => x.d.state === 'failed').length, speed_bps: speedTotal(), paused },
     counts: { items: items.length, updates: items.filter((x) => x._hasUpdate).length, not_downloaded: items.filter((x) => ['none', 'partial'].includes(dlState(x))).length },
   };
@@ -448,10 +453,11 @@ async function route(method, path, p, body) {
   if (method === 'GET' && path === '/api/settings') return json(settings);
   if (method === 'POST' && path === '/api/settings') {
     const { deepl_key, langbly_key, translate, ...rest } = body;
-    for (const k of ['auto_download', 'max_downloads', 'sync_on_start', 'sync_interval_hours', 'adult_keywords']) if (k in rest) settings[k] = rest[k];
+    for (const k of ['auto_download', 'max_downloads', 'sync_on_start', 'sync_interval_hours', 'adult_keywords', 'check_updates', 'onboarding_done']) if (k in rest) settings[k] = rest[k];
     if (translate) Object.assign(settings.translate, translate);
     if (deepl_key !== undefined) settings.translate.deepl_key_set = !!deepl_key;
     if (langbly_key !== undefined) settings.translate.langbly_key_set = !!langbly_key;
+    pushStatus();
     return json(settings);
   }
   if (method === 'POST' && path === '/api/login') {
@@ -460,6 +466,7 @@ async function route(method, path, p, body) {
     if (c.length < 12) return json({ ok: false, logged_in: false, error: 'Booth rejected this cookie (mock: use 12+ characters).' });
     Object.assign(settings, { has_cookie: true, cookie_hint: '\u2026' + c.slice(-4), logged_in: true });
     pushStatus();
+    emit('toast', { level: 'success', message: 'Connected to BOOTH' });
     return json({ ok: true, logged_in: true });
   }
   if (method === 'POST' && path === '/api/logout') {
