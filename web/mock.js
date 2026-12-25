@@ -305,8 +305,8 @@ setInterval(() => {
 let syncTimer = null;
 function startSync() {
   if (sync.running) return false;
-  Object.assign(sync, { running: true, phase: 'login', message: 'Checking login...', done: 0, total: 0, last_error: null });
-  const phases = [['login', 'Checking login...', 0], ['library', 'Reading library pages', 12], ['gifts', 'Reading gifts', 3], ['metadata', 'Fetching item details', 60], ['images', 'Downloading images', 60], ['scan', 'Scanning files', 20], ['relations', 'Linking items', 0]];
+  Object.assign(sync, { running: true, phase: 'library', message: 'Reading library pages', done: 0, total: 0, last_error: null });
+  const phases = [['library', 'Reading library pages', 15], ['metadata', 'Fetching item details', 60], ['images', 'Downloading images', 60], ['scan', 'Scanning files', 20], ['relations', 'Linking items', 0]];
   let pi = 0, step = 0;
   pushStatus();
   syncTimer = setInterval(() => {

@@ -127,7 +127,7 @@ interface ItemDetail extends ItemSummary {
     last_error: string | null
   }
   ```
-  `phase` is one of `idle, login, library, gifts, free, metadata, images, scan, relations, downloads, translate, import`.
+  `phase` is one of `idle, library, metadata, images, scan, relations, downloads, translate, import`.
 - `POST /api/window/focus` → `{ ok: boolean }`: brings the app window to the front; `ok` is false when the instance has no window (browser or headless mode). Used by a second launch.
 - `POST /api/pick-folder` body `{title?: string, start?: string}` → `{ path: string | null }`: shows the Windows folder picker
   (owned by the app window, if there is one) and returns the chosen folder, or `null` on cancel. 409 while a picker is already open,
@@ -229,7 +229,7 @@ Custom items live in `Assets/<id>/` with an `item_descriptor.json` (BoothDownloa
 - `POST /api/downloads/all` → `{queued: number}`. Queues every available downloadable in the library. 400 without a login cookie.
 
 ### Sync
-- `POST /api/sync` body `{full?: boolean}` → `{started: boolean}`. A full sync refetches metadata for every item.
+- `POST /api/sync` body `{full?: boolean}` → `{started: boolean}`. A full sync refetches metadata for every item; otherwise only new, free and manually added items and the 20 most outdated ones (older than 30 days) are refetched.
   `BoothManager.exe sync` uses this to hand its sync to an app that already has the library open (one instance per library).
 - `POST /api/sync/cancel` → `{ok: true}`
 

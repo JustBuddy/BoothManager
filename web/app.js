@@ -1296,7 +1296,7 @@ async function openCustomWizard(edit = null, prefetched = null) {
 }
 
 const PHASES = {
-  idle: 'Idle', login: 'Checking login', library: 'Reading library', gifts: 'Reading gifts', free: 'Reading free items',
+  idle: 'Idle', library: 'Reading library',
   metadata: 'Fetching details', images: 'Fetching images', scan: 'Scanning files',
   relations: 'Linking items', downloads: 'Downloading', translate: 'Translating', import: 'Importing',
 };

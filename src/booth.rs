@@ -14,6 +14,11 @@ pub const SESSION_COOKIE: &str = "_plaza_session_nktz7u";
 const UA: &str = concat!("BoothManager/", env!("CARGO_PKG_VERSION"));
 const SETTINGS_URL: &str = "https://accounts.booth.pm/settings";
 
+/// Be polite to BOOTH: at most ~3 page/JSON requests per second across the whole app…
+const REQUEST_GAP: Duration = Duration::from_millis(350);
+/// …except the library pages, of which there are only a few dozen: ~5 per second.
+const LIBRARY_GAP: Duration = Duration::from_millis(200);
+
 #[derive(Debug)]
 pub enum BoothError {
     NotLoggedIn,
@@ -151,15 +156,14 @@ impl Booth {
         }
     }
 
-    /// Be polite to BOOTH: at most ~3 page/JSON requests per second across the whole app.
+    /// Starts a request at least `gap` after the previous one, whatever that was for.
     /// Reserves a slot under the lock and sleeps outside it so concurrent tasks aren't head-of-line blocked.
-    async fn throttle(&self) {
-        let min = Duration::from_millis(350);
+    async fn throttle(&self, gap: Duration) {
         let wait = {
             let mut last = self.last_request.lock().await;
             let now = Instant::now();
             let slot = match *last {
-                Some(prev) if prev + min > now => prev + min,
+                Some(prev) if prev + gap > now => prev + gap,
                 _ => now,
             };
             *last = Some(slot);
@@ -172,10 +176,14 @@ impl Booth {
 
     /// GET with retries on 429/5xx/network errors. `auth` sends the session cookie and disables redirects.
     async fn get(&self, url: &str, auth: bool) -> Result<Response> {
+        self.get_paced(url, auth, REQUEST_GAP).await
+    }
+
+    async fn get_paced(&self, url: &str, auth: bool, gap: Duration) -> Result<Response> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            self.throttle().await;
+            self.throttle(gap).await;
             let client = if auth { &self.http } else { &self.anon };
             let res = client.get(url).header(COOKIE, self.cookie_header(auth)).send().await;
             match res {
@@ -205,7 +213,7 @@ impl Booth {
         let mut current = candidate.to_string();
         let mut url = SETTINGS_URL.to_string();
         for _ in 0..5 {
-            self.throttle().await;
+            self.throttle(REQUEST_GAP).await;
             let resp = self
                 .http
                 .get(&url)
@@ -261,20 +269,19 @@ impl Booth {
     /// Fetches an authenticated HTML page (library, gifts, orders). Redirects mean the session expired.
     pub async fn fetch_account_page(&self, url: &str) -> Result<Option<String>> {
         self.require_cookie()?;
-        let resp = self.get(url, true).await?;
-        let st = resp.status();
-        if st.is_redirection() {
+        let mut resp = self.get_paced(url, true, LIBRARY_GAP).await?;
+        if resp.status().is_redirection() {
             let loc = location(&resp, url).unwrap_or_default();
             if !url::Url::parse(&loc).is_ok_and(|u| is_https_accounts(&u) && !u.path().contains("sign_in")) {
                 return Err(BoothError::NotLoggedIn.into());
             }
             // e.g. locale redirect: follow once
-            let resp = self.get(&loc, true).await?;
-            if !resp.status().is_success() {
+            resp = self.get_paced(&loc, true, LIBRARY_GAP).await?;
+            if resp.status().is_redirection() {
                 return Err(BoothError::NotLoggedIn.into());
             }
-            return Ok(Some(resp.text().await?));
         }
+        let st = resp.status();
         if st == StatusCode::NOT_FOUND {
             return Ok(None);
         }
