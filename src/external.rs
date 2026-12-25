@@ -1,8 +1,9 @@
 //! Fetching item metadata from external stores (Gumroad, Jinxxy, Payhip) to pre-fill custom items.
 
+use crate::booth::{header, read_limited};
+use crate::library::text_of;
 use crate::state::AppRef;
-use anyhow::{anyhow, bail, Result};
-use futures_util::StreamExt;
+use anyhow::{anyhow, bail, Context, Result};
 use reqwest::StatusCode;
 use scraper::{ElementRef, Html, Node, Selector};
 use serde::Serialize;
@@ -51,6 +52,28 @@ pub struct FetchedItem {
     pub warning: Option<String>,
 }
 
+impl FetchedItem {
+    /// An item with nothing filled in yet.
+    fn empty(store: Store, url: String) -> Self {
+        FetchedItem {
+            store,
+            store_name: store.label(),
+            url,
+            name: String::new(),
+            author: None,
+            shop_url: None,
+            description: None,
+            tags: Vec::new(),
+            is_avatar: false,
+            is_adult: false,
+            price: None,
+            images: Vec::new(),
+            existing_id: None,
+            warning: None,
+        }
+    }
+}
+
 const JINXXY_RESERVED: &[&str] = &[
     "market", "marketplace", "explore", "search", "login", "logout", "signup", "register",
     "settings", "account", "cart", "checkout", "library", "inventory", "messages",
@@ -65,7 +88,7 @@ pub fn detect(raw: &str) -> Option<(Store, String)> {
     if s.is_empty() || s.contains(char::is_whitespace) {
         return None;
     }
-    let with_scheme = if s.starts_with("https://") || s.starts_with("http://") {
+    let with_scheme = if is_http_url(s) {
         s.to_string()
     } else {
         format!("https://{s}")
@@ -172,22 +195,7 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
     })?;
 
     if let Some(existing_id) = find_existing_by_url(app, &[&norm_url]) {
-        return Ok(FetchedItem {
-            store,
-            store_name: store.label(),
-            url: norm_url,
-            name: String::new(),
-            author: None,
-            shop_url: None,
-            description: None,
-            tags: Vec::new(),
-            is_avatar: false,
-            is_adult: false,
-            price: None,
-            images: Vec::new(),
-            existing_id: Some(existing_id),
-            warning: None,
-        });
+        return Ok(FetchedItem { existing_id: Some(existing_id), ..FetchedItem::empty(store, norm_url) });
     }
 
     let resp = app
@@ -203,67 +211,19 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
 
     let status = resp.status();
     let final_url = resp.url().to_string();
-    let cf_mitigated = resp
-        .headers()
-        .get("cf-mitigated")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let server = resp
-        .headers()
-        .get(reqwest::header::SERVER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut raw_bytes = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        // A read error mid-stream means a truncated page; don't parse it as if it were complete.
-        let chunk = chunk.map_err(|e| anyhow!("Could not finish reading the page from {}: {e}", store.label()))?;
-        if raw_bytes.len() + chunk.len() > MAX_HTML_BYTES {
-            bail!("{} returned a page larger than 15 MB.", store.label());
-        }
-        raw_bytes.extend_from_slice(&chunk);
-    }
+    let cf_mitigated = header(&resp, "cf-mitigated").map(str::to_string);
+    let server = header(&resp, reqwest::header::SERVER).map(str::to_string);
+    // A read error mid-stream means a truncated page; don't parse it as if it were complete.
+    let raw_bytes = read_limited(resp, MAX_HTML_BYTES)
+        .await
+        .map_err(|e| anyhow!("Could not finish reading the page from {}: {e}", store.label()))?
+        .with_context(|| format!("{} returned a page larger than 15 MB.", store.label()))?;
     let body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
     let (page_url, html) = if is_cloudflare_challenge(status, cf_mitigated.as_deref(), server.as_deref(), &body) {
-        #[cfg(all(windows, feature = "window"))]
-        {
-            if crate::window::has_window() {
-                match crate::window::fetch_page(&norm_url, store.label()).await {
-                    Ok((u, h)) => (u, h),
-                    Err(e) if e == "Cancelled." => bail!("Cancelled."),
-                    Err(e) => {
-                        return Ok(manual_fallback(
-                            store,
-                            norm_url,
-                            format!(
-                                "{} could not be loaded automatically ({e}). You can still fill in the details below.",
-                                store.label()
-                            ),
-                        ));
-                    }
-                }
-            } else {
-                return Ok(manual_fallback(
-                    store,
-                    norm_url,
-                    format!(
-                        "{} requires browser verification, so details could not be fetched automatically. You can still fill them in below.",
-                        store.label()
-                    ),
-                ));
-            }
-        }
-        #[cfg(not(all(windows, feature = "window")))]
-        {
-            return Ok(manual_fallback(
-                store,
-                norm_url,
-                format!(
-                    "{} requires browser verification, so details could not be fetched automatically. You can still fill them in below.",
-                    store.label()
-                ),
-            ));
+        match browser_page(store, &norm_url).await? {
+            Ok(page) => page,
+            Err(warning) => return Ok(FetchedItem { warning: Some(warning), ..FetchedItem::empty(store, norm_url) }),
         }
     } else if status == StatusCode::NOT_FOUND || status == StatusCode::GONE {
         bail!("{} has no item at that link.", store.label());
@@ -284,33 +244,33 @@ pub async fn fetch(app: &AppRef, raw_url: &str) -> Result<FetchedItem> {
     let app2 = app.clone();
     let norm2 = norm_url.clone();
     let item_url2 = item.url.clone();
-    if let Some(existing_id) = tokio::task::spawn_blocking(move || find_existing_by_url(&app2, &[&norm2, &item_url2]))
+    item.existing_id = tokio::task::spawn_blocking(move || find_existing_by_url(&app2, &[&norm2, &item_url2]))
         .await
         .ok()
-        .flatten()
-    {
-        item.existing_id = Some(existing_id);
-    }
+        .flatten();
     Ok(item)
 }
 
-fn manual_fallback(store: Store, url: String, warning: String) -> FetchedItem {
-    FetchedItem {
-        store,
-        store_name: store.label(),
-        url,
-        name: String::new(),
-        author: None,
-        shop_url: None,
-        description: None,
-        tags: Vec::new(),
-        is_avatar: false,
-        is_adult: false,
-        price: None,
-        images: Vec::new(),
-        existing_id: None,
-        warning: Some(warning),
+/// Loads a page behind a browser verification gate in the app window, as `(final_url, html)`.
+/// The inner `Err` is the warning to show when the details have to be filled in by hand.
+async fn browser_page(store: Store, url: &str) -> Result<std::result::Result<(String, String), String>> {
+    #[cfg(all(windows, feature = "window"))]
+    if crate::window::has_window() {
+        return match crate::window::fetch_page(url, store.label()).await {
+            Ok(page) => Ok(Ok(page)),
+            Err(e) if e == "Cancelled." => bail!("Cancelled."),
+            Err(e) => Ok(Err(format!(
+                "{} could not be loaded automatically ({e}). You can still fill in the details below.",
+                store.label()
+            ))),
+        };
     }
+    #[cfg(not(all(windows, feature = "window")))]
+    let _ = url;
+    Ok(Err(format!(
+        "{} requires browser verification, so details could not be fetched automatically. You can still fill them in below.",
+        store.label()
+    )))
 }
 
 // ---------- Gumroad ----------
@@ -353,7 +313,7 @@ pub fn parse_gumroad(html: &str, page_url: &str) -> Result<FetchedItem> {
     let url = prod
         .and_then(|p| str_field(p, "long_url"))
         .filter(|u| is_http_url(u))
-        .or_else(|| meta_content(&doc, "property", "og:url").filter(|u| is_http_url(u)))
+        .or_else(|| meta_url(&doc, "og:url"))
         .unwrap_or_else(|| page_url.to_string());
 
     let description = prod
@@ -365,21 +325,12 @@ pub fn parse_gumroad(html: &str, page_url: &str) -> Result<FetchedItem> {
         .or_else(|| meta_content(&doc, "name", "description"))
         .or_else(|| ld.as_ref().and_then(|l| str_field(l, "description")));
 
-    let price = ld_price(ld.as_ref()).or_else(|| {
-        let cents = prod?.get("price_cents").and_then(Value::as_i64)?;
-        let cur = prod?.get("currency_code").and_then(Value::as_str).unwrap_or("USD");
-        Some(format_cents(cents, cur))
-    });
+    let price = ld_price(ld.as_ref()).or_else(|| cents_price(prod?, "price_cents"));
 
     let mut images = Vec::new();
-    let mut seen = HashSet::new();
     // Gumroad stores a dedicated square cover in `thumbnail_url` separately from the page carousel `covers`.
     // Putting it first makes it the default square cover in the library grid while keeping all gallery covers after it.
-    if let Some(thumb) = prod.and_then(|p| str_field(p, "thumbnail_url")).filter(|s| is_http_url(s)) {
-        if seen.insert(thumb.clone()) {
-            images.push(thumb);
-        }
-    }
+    images.extend(prod.and_then(|p| str_field(p, "thumbnail_url")).filter(|s| is_http_url(s)));
     if let Some(covers) = prod.and_then(|p| p.get("covers")).and_then(Value::as_array) {
         let main_id = prod.and_then(|p| p.get("main_cover_id")).and_then(Value::as_str);
         // Put the main cover first if present, then the remaining image covers in order.
@@ -393,50 +344,31 @@ pub fn parse_gumroad(html: &str, page_url: &str) -> Result<FetchedItem> {
                 continue;
             }
             let u = str_field(c, "original_url").or_else(|| str_field(c, "url"));
-            if let Some(u) = u.filter(|s| is_http_url(s)) {
-                if seen.insert(u.clone()) {
-                    images.push(u);
-                }
-            }
+            images.extend(u.filter(|s| is_http_url(s)));
         }
     }
     if images.is_empty() {
-        for u in ld_images(ld.as_ref()) {
-            if seen.insert(u.clone()) {
-                images.push(u);
-            }
-        }
+        images = ld_images(ld.as_ref());
     }
     if images.is_empty() {
-        if let Some(u) = meta_content(&doc, "property", "og:image").filter(|s| is_http_url(s)) {
-            images.push(u);
-        }
+        images.extend(meta_url(&doc, "og:image"));
     }
 
-    let tags: Vec<String> = prod
-        .and_then(|p| p.get("tags"))
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default();
+    let tags = tag_list(prod);
 
     let is_adult = prod.and_then(|p| p.get("is_adult")).and_then(Value::as_bool).unwrap_or(false)
         || has_adult_tag(&tags);
 
     Ok(FetchedItem {
-        store: Store::Gumroad,
-        store_name: Store::Gumroad.label(),
-        url,
         name,
         author,
         shop_url,
         description,
         tags,
-        is_avatar: false,
         is_adult,
         price,
-        images,
-        existing_id: None,
-        warning: None,
+        images: unique(images),
+        ..FetchedItem::empty(Store::Gumroad, url)
     })
 }
 
@@ -488,17 +420,13 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
             .as_ref()
             .and_then(|l| str_field(l, "url"))
             .filter(|u| is_http_url(u))
-            .or_else(|| meta_content(&doc, "property", "og:url").filter(|u| is_http_url(u)))
+            .or_else(|| meta_url(&doc, "og:url"))
             .unwrap_or_else(|| page_url.to_string()),
     };
 
     let price = prod
         .as_ref()
-        .and_then(|p| {
-            let cents = p.get("base_price").and_then(Value::as_i64)?;
-            let cur = p.get("currency_code").and_then(Value::as_str).unwrap_or("USD");
-            Some(format_cents(cents, cur))
-        })
+        .and_then(|p| cents_price(p, "base_price"))
         .or_else(|| ld_price(ld.as_ref()));
 
     let description = prod
@@ -521,19 +449,7 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
         .or_else(|| ld.as_ref().and_then(|l| str_field(l, "description")))
         .or_else(|| meta_content(&doc, "property", "og:description"));
 
-    let tags: Vec<String> = prod
-        .as_ref()
-        .and_then(|p| p.get("tags"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let tags = tag_list(prod.as_ref());
 
     let is_avatar = prod
         .as_ref()
@@ -546,46 +462,24 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
         .is_some_and(|arr| arr.iter().filter_map(Value::as_str).any(is_adult_restriction))
         || has_adult_tag(&tags);
 
-    let mut images = Vec::new();
-    let mut seen = HashSet::new();
-    let mut push_preview = |obj: &Value| {
+    let preview_url = |obj: &Value| {
         let ct = obj.get("content_type").and_then(Value::as_str).unwrap_or("");
         if !ct.is_empty() && !ct.to_ascii_lowercase().starts_with("image/") {
-            return;
+            return None;
         }
-        if let Some(u) = str_field(obj, "url").filter(|s| is_http_url(s) && !looks_like_video(s)) {
-            if seen.insert(u.clone()) {
-                images.push(u);
-            }
-        }
+        str_field(obj, "url").filter(|s| is_http_url(s) && !looks_like_video(s))
     };
-    if let Some(p) = &prod {
-        if let Some(cover) = p.get("cover") {
-            push_preview(cover);
-        }
-        if let Some(previews) = p.get("previews").and_then(Value::as_array) {
-            for pr in previews {
-                push_preview(pr);
-            }
-        }
+    let cover = prod.as_ref().and_then(|p| p.get("cover"));
+    let previews = prod.as_ref().and_then(|p| p.get("previews")).and_then(Value::as_array);
+    let mut images: Vec<String> = cover.into_iter().chain(previews.into_iter().flatten()).filter_map(preview_url).collect();
+    if images.is_empty() {
+        images = ld_images(ld.as_ref()).into_iter().filter(|u| !looks_like_video(u)).collect();
     }
     if images.is_empty() {
-        for u in ld_images(ld.as_ref()) {
-            if !looks_like_video(&u) && seen.insert(u.clone()) {
-                images.push(u);
-            }
-        }
-    }
-    if images.is_empty() {
-        if let Some(u) = meta_content(&doc, "property", "og:image").filter(|s| is_http_url(s)) {
-            images.push(u);
-        }
+        images.extend(meta_url(&doc, "og:image"));
     }
 
     Ok(FetchedItem {
-        store: Store::Jinxxy,
-        store_name: Store::Jinxxy.label(),
-        url,
         name,
         author,
         shop_url,
@@ -594,9 +488,8 @@ pub fn parse_jinxxy(html: &str, page_url: &str) -> Result<FetchedItem> {
         is_avatar,
         is_adult,
         price,
-        images,
-        existing_id: None,
-        warning: None,
+        images: unique(images),
+        ..FetchedItem::empty(Store::Jinxxy, url)
     })
 }
 
@@ -633,8 +526,7 @@ pub fn parse_payhip(html: &str, page_url: &str) -> Result<FetchedItem> {
 
     let shop_url = ld_seller_url(ld.as_ref()).or_else(|| payhip_store_link(&doc, page_url));
 
-    let url = meta_content(&doc, "property", "og:url")
-        .filter(|u| is_http_url(u))
+    let url = meta_url(&doc, "og:url")
         .or_else(|| {
             let sel = Selector::parse("link[rel='canonical']").unwrap();
             doc.select(&sel)
@@ -668,24 +560,11 @@ pub fn parse_payhip(html: &str, page_url: &str) -> Result<FetchedItem> {
         .or_else(|| meta_content(&doc, "property", "og:description"))
         .or_else(|| meta_content(&doc, "name", "description"));
 
-    let mut images = Vec::new();
-    let mut seen = HashSet::new();
     let base = url::Url::parse(&url).ok();
-    let add_img = |raw: &str, images: &mut Vec<String>, seen: &mut HashSet<String>| {
-        let resolved = resolve_url(raw, base.as_ref());
-        if let Some(u) = resolved {
-            if !looks_like_video(&u) && !looks_like_ui_icon(&u) && seen.insert(u.clone()) {
-                images.push(u);
-            }
-        }
-    };
+    let image_url = |raw: &str| resolve_url(raw, base.as_ref()).filter(|u| !looks_like_video(u) && !looks_like_ui_icon(u));
 
-    for u in ld_images(ld.as_ref()) {
-        add_img(&u, &mut images, &mut seen);
-    }
-    if let Some(u) = meta_content(&doc, "property", "og:image") {
-        add_img(&u, &mut images, &mut seen);
-    }
+    let mut images: Vec<String> = ld_images(ld.as_ref()).iter().filter_map(|u| image_url(u)).collect();
+    images.extend(meta_content(&doc, "property", "og:image").and_then(|u| image_url(&u)));
     // Also collect product gallery images from DOM (carousels, lightboxes, product image containers).
     let gallery_sel = Selector::parse(
         ".product-image img, .product-images img, .product-gallery img, .carousel-item img, .slick-slide img, a[data-lightbox] img, .preview-image img, img[src*='pe56d.s3'], img[src*='payhip']",
@@ -695,47 +574,49 @@ pub fn parse_payhip(html: &str, page_url: &str) -> Result<FetchedItem> {
         for attr in ["data-zoom-image", "data-large", "data-src", "src"] {
             if let Some(v) = img.value().attr(attr) {
                 if !v.trim().is_empty() && !v.starts_with("data:") {
-                    add_img(v, &mut images, &mut seen);
+                    images.extend(image_url(v));
                     break;
                 }
             }
         }
     }
     if images.is_empty() {
-        if let Some(u) = meta_content(&doc, "name", "twitter:image") {
-            add_img(&u, &mut images, &mut seen);
-        }
+        images.extend(meta_content(&doc, "name", "twitter:image").and_then(|u| image_url(&u)));
     }
 
-    Ok(FetchedItem {
-        store: Store::Payhip,
-        store_name: Store::Payhip.label(),
-        url,
-        name,
-        author,
-        shop_url,
-        description,
-        tags: Vec::new(),
-        is_avatar: false,
-        is_adult: false,
-        price,
-        images,
-        existing_id: None,
-        warning: None,
-    })
+    Ok(FetchedItem { name, author, shop_url, description, price, images: unique(images), ..FetchedItem::empty(Store::Payhip, url) })
 }
 
 // ---------- shared parsers & helpers ----------
 
-fn str_field(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// A JSON string with surrounding whitespace removed; `None` when nothing is left.
+fn trimmed(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn is_http_url(s: &str) -> bool {
+fn str_field(v: &Value, key: &str) -> Option<String> {
+    trimmed(v.get(key))
+}
+
+/// Removes repeated entries, keeping the first of each.
+fn unique(mut v: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    v.retain(|u| seen.insert(u.clone()));
+    v
+}
+
+fn tag_list(prod: Option<&Value>) -> Vec<String> {
+    let tags = prod.and_then(|p| p.get("tags")).and_then(Value::as_array);
+    tags.into_iter().flatten().filter_map(|t| trimmed(Some(t))).collect()
+}
+
+fn cents_price(prod: &Value, key: &str) -> Option<String> {
+    let cents = prod.get(key).and_then(Value::as_i64)?;
+    let cur = prod.get("currency_code").and_then(Value::as_str).unwrap_or("USD");
+    Some(format_cents(cents, cur))
+}
+
+pub(crate) fn is_http_url(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
@@ -833,6 +714,11 @@ fn meta_content(doc: &Html, attr: &str, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A `<meta property=…>` value that is an http(s) URL.
+fn meta_url(doc: &Html, property: &str) -> Option<String> {
+    meta_content(doc, "property", property).filter(|u| is_http_url(u))
+}
+
 fn title_text(doc: &Html) -> Option<String> {
     let sel = Selector::parse("title").unwrap();
     let t: String = doc.select(&sel).next()?.text().collect();
@@ -842,14 +728,7 @@ fn title_text(doc: &Html) -> Option<String> {
 
 fn first_text(doc: &Html, css: &str) -> Option<String> {
     let sel = Selector::parse(css).ok()?;
-    for el in doc.select(&sel) {
-        let t: String = el.text().collect::<Vec<_>>().join(" ");
-        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !t.is_empty() {
-            return Some(t);
-        }
-    }
-    None
+    doc.select(&sel).map(|el| text_of(&el)).find(|t| !t.is_empty())
 }
 
 /// Turns a page title like `Name by Creator on Jinxxy` into `Name`. Only the trailing
@@ -925,7 +804,7 @@ fn extract_json_ld_products(doc: &Html) -> Vec<Value> {
     for el in doc.select(&sel) {
         let raw: String = el.text().collect();
         let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else { continue };
-        collect_products(&v, &mut out);
+        collect_products(&v, &mut out, 0);
     }
     out
 }
@@ -938,52 +817,46 @@ fn is_product_type(v: &Value) -> bool {
     }
 }
 
-fn collect_products(v: &Value, out: &mut Vec<Value>) {
-    fn walk(v: &Value, out: &mut Vec<Value>, depth: usize) {
-        if depth > MAX_WALK_DEPTH {
-            return;
-        }
-        match v {
-            Value::Array(arr) => {
-                for x in arr {
-                    walk(x, out, depth + 1);
-                }
-            }
-            Value::Object(map) => {
-                if is_product_type(v) {
-                    out.push(v.clone());
-                }
-                if let Some(graph) = map.get("@graph") {
-                    walk(graph, out, depth + 1);
-                }
-            }
-            _ => {}
-        }
+fn collect_products(v: &Value, out: &mut Vec<Value>, depth: usize) {
+    if depth > MAX_WALK_DEPTH {
+        return;
     }
-    walk(v, out, 0);
+    match v {
+        Value::Array(arr) => {
+            for x in arr {
+                collect_products(x, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            if is_product_type(v) {
+                out.push(v.clone());
+            }
+            if let Some(graph) = map.get("@graph") {
+                collect_products(graph, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn ld_author(ld: Option<&Value>) -> Option<String> {
     let l = ld?;
-    l.pointer("/offers/seller/name")
-        .or_else(|| l.pointer("/offers/0/seller/name"))
-        .or_else(|| l.pointer("/brand/name"))
-        .or_else(|| l.pointer("/author/name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    trimmed(
+        l.pointer("/offers/seller/name")
+            .or_else(|| l.pointer("/offers/0/seller/name"))
+            .or_else(|| l.pointer("/brand/name"))
+            .or_else(|| l.pointer("/author/name")),
+    )
 }
 
 fn ld_seller_url(ld: Option<&Value>) -> Option<String> {
     let l = ld?;
-    l.pointer("/offers/seller/url")
-        .or_else(|| l.pointer("/offers/0/seller/url"))
-        .or_else(|| l.pointer("/brand/url"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|u| is_http_url(u))
-        .map(str::to_string)
+    trimmed(
+        l.pointer("/offers/seller/url")
+            .or_else(|| l.pointer("/offers/0/seller/url"))
+            .or_else(|| l.pointer("/brand/url")),
+    )
+    .filter(|u| is_http_url(u))
 }
 
 fn ld_price(ld: Option<&Value>) -> Option<String> {
@@ -1004,30 +877,20 @@ fn ld_price(ld: Option<&Value>) -> Option<String> {
 
 fn ld_images(ld: Option<&Value>) -> Vec<String> {
     let Some(img) = ld.and_then(|l| l.get("image")) else { return Vec::new() };
-    let mut out = Vec::new();
-    match img {
-        Value::String(s) if is_http_url(s) => out.push(s.clone()),
-        Value::Object(o) => {
-            if let Some(u) = o.get("url").and_then(Value::as_str).filter(|u| is_http_url(u)) {
-                out.push(u.to_string());
-            }
-        }
-        Value::Array(arr) => {
-            for x in arr {
-                match x {
-                    Value::String(s) if is_http_url(s) => out.push(s.clone()),
-                    Value::Object(o) => {
-                        if let Some(u) = o.get("url").and_then(Value::as_str).filter(|u| is_http_url(u)) {
-                            out.push(u.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-    out
+    // A single URL or ImageObject, or a list of them.
+    let list = match img {
+        Value::Array(arr) => arr.as_slice(),
+        one => std::slice::from_ref(one),
+    };
+    list.iter()
+        .filter_map(|x| match x {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(o) => o.get("url").and_then(Value::as_str),
+            _ => None,
+        })
+        .filter(|u| is_http_url(u))
+        .map(str::to_string)
+        .collect()
 }
 
 // ---------- Next.js App Router RSC helpers (Jinxxy) ----------
@@ -1124,6 +987,10 @@ fn resolve_rsc_text_ref(stream: &str, ref_id: &str) -> Option<String> {
 /// Converts Lexical editor JSON (used by Jinxxy) into readable plain text.
 pub fn lexical_to_text(v: &Value) -> String {
     let mut out = String::new();
+    fn children(node: &Value) -> impl Iterator<Item = &Value> {
+        node.get("children").and_then(Value::as_array).into_iter().flatten()
+    }
+    // `list_idx` numbers the items of the enclosing list; it is only read while `list_type` is set.
     fn walk(node: &Value, out: &mut String, list_type: Option<&str>, list_idx: &mut usize, depth: usize) {
         if depth > MAX_WALK_DEPTH {
             return;
@@ -1139,33 +1006,18 @@ pub fn lexical_to_text(v: &Value) -> String {
             "tab" => out.push('\t'),
             "link" | "autolink" => {
                 let mut inner = String::new();
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    let mut dummy = 0;
-                    for c in children {
-                        walk(c, &mut inner, None, &mut dummy, depth + 1);
-                    }
+                for c in children(node) {
+                    walk(c, &mut inner, None, &mut 0, depth + 1);
                 }
-                let text = inner.trim();
                 let url = node.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
-                if !text.is_empty() && !url.is_empty() && !text.contains(url) && is_http_url(url) {
-                    out.push_str(text);
-                    out.push_str(" (");
-                    out.push_str(url);
-                    out.push(')');
-                } else if !text.is_empty() {
-                    out.push_str(text);
-                } else if is_http_url(url) {
-                    out.push_str(url);
-                }
+                push_link(out, inner.trim(), url);
             }
             "list" => {
                 ensure_blank_line(out);
                 let lt = node.get("listType").and_then(Value::as_str);
                 let mut idx = 0;
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    for c in children {
-                        walk(c, out, lt, &mut idx, depth + 1);
-                    }
+                for c in children(node) {
+                    walk(c, out, lt, &mut idx, depth + 1);
                 }
                 ensure_newline(out);
             }
@@ -1177,25 +1029,17 @@ pub fn lexical_to_text(v: &Value) -> String {
                 } else {
                     out.push_str("- ");
                 }
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    let mut nested = 0;
-                    for c in children {
-                        walk(c, out, None, &mut nested, depth + 1);
-                    }
+                for c in children(node) {
+                    walk(c, out, None, &mut 0, depth + 1);
                 }
                 ensure_newline(out);
             }
             "paragraph" | "heading" | "quote" | "code" => {
                 let before = out.len();
-                if !out.is_empty() {
-                    ensure_blank_line(out);
-                }
+                ensure_blank_line(out);
                 let start = out.len();
-                if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    let mut dummy = 0;
-                    for c in children {
-                        walk(c, out, None, &mut dummy, depth + 1);
-                    }
+                for c in children(node) {
+                    walk(c, out, None, &mut 0, depth + 1);
                 }
                 if out[start..].trim().is_empty() {
                     out.truncate(before);
@@ -1207,16 +1051,15 @@ pub fn lexical_to_text(v: &Value) -> String {
             _ => {
                 if let Some(root) = node.get("root") {
                     walk(root, out, None, list_idx, depth + 1);
-                } else if let Some(children) = node.get("children").and_then(Value::as_array) {
-                    for c in children {
+                } else {
+                    for c in children(node) {
                         walk(c, out, list_type, list_idx, depth + 1);
                     }
                 }
             }
         }
     }
-    let mut idx = 0;
-    walk(v, &mut out, None, &mut idx, 0);
+    walk(v, &mut out, None, &mut 0, 0);
     clean_text(&out)
 }
 
@@ -1224,6 +1067,15 @@ pub fn lexical_to_text(v: &Value) -> String {
 pub fn html_to_text(html: &str) -> String {
     let frag = Html::parse_fragment(html);
     let mut out = String::new();
+    fn walk_children(el: ElementRef<'_>, out: &mut String, depth: usize) {
+        for child in el.children() {
+            if let Some(ce) = ElementRef::wrap(child) {
+                walk_el(ce, out, depth);
+            } else if let Node::Text(t) = child.value() {
+                out.push_str(t);
+            }
+        }
+    }
     fn walk_el(el: ElementRef<'_>, out: &mut String, depth: usize) {
         if depth > MAX_WALK_DEPTH {
             return;
@@ -1243,29 +1095,9 @@ pub fn html_to_text(html: &str) -> String {
             }
             "a" => {
                 let mut inner = String::new();
-                for child in el.children() {
-                    match child.value() {
-                        Node::Text(t) => inner.push_str(t),
-                        Node::Element(_) => {
-                            if let Some(ce) = ElementRef::wrap(child) {
-                                walk_el(ce, &mut inner, depth + 1);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let text = inner.trim();
+                walk_children(el, &mut inner, depth + 1);
                 let href = el.value().attr("href").map(str::trim).unwrap_or("");
-                if !text.is_empty() && is_http_url(href) && !text.contains(href) {
-                    out.push_str(text);
-                    out.push_str(" (");
-                    out.push_str(href);
-                    out.push(')');
-                } else if !text.is_empty() {
-                    out.push_str(text);
-                } else if is_http_url(href) {
-                    out.push_str(href);
-                }
+                push_link(out, inner.trim(), href);
                 return;
             }
             "li" => {
@@ -1273,9 +1105,7 @@ pub fn html_to_text(html: &str) -> String {
                 out.push_str("- ");
             }
             "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "pre" | "section" | "article" | "ul" | "ol" => {
-                if !out.is_empty() {
-                    ensure_blank_line(out);
-                }
+                ensure_blank_line(out);
             }
             "tr" => ensure_newline(out),
             "td" | "th" if !out.is_empty() && !out.ends_with(['\n', ' ', '\t']) => {
@@ -1284,17 +1114,7 @@ pub fn html_to_text(html: &str) -> String {
             _ => {}
         }
 
-        for child in el.children() {
-            match child.value() {
-                Node::Text(t) => out.push_str(t),
-                Node::Element(_) => {
-                    if let Some(ce) = ElementRef::wrap(child) {
-                        walk_el(ce, out, depth + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
+        walk_children(el, out, depth + 1);
 
         if matches!(
             tag.as_str(),
@@ -1304,18 +1124,22 @@ pub fn html_to_text(html: &str) -> String {
         }
     }
 
-    for child in frag.root_element().children() {
-        match child.value() {
-            Node::Text(t) => out.push_str(t),
-            Node::Element(_) => {
-                if let Some(ce) = ElementRef::wrap(child) {
-                    walk_el(ce, &mut out, 0);
-                }
-            }
-            _ => {}
-        }
-    }
+    walk_children(frag.root_element(), &mut out, 0);
     clean_text(&out)
+}
+
+/// Appends a link as its text followed by the address, or whichever of the two says anything.
+fn push_link(out: &mut String, text: &str, url: &str) {
+    if !text.is_empty() && is_http_url(url) && !text.contains(url) {
+        out.push_str(text);
+        out.push_str(" (");
+        out.push_str(url);
+        out.push(')');
+    } else if !text.is_empty() {
+        out.push_str(text);
+    } else if is_http_url(url) {
+        out.push_str(url);
+    }
 }
 
 fn ensure_newline(out: &mut String) {
@@ -1325,10 +1149,7 @@ fn ensure_newline(out: &mut String) {
 }
 
 fn ensure_blank_line(out: &mut String) {
-    if out.is_empty() {
-        return;
-    }
-    if out.ends_with("\n\n") {
+    if out.is_empty() || out.ends_with("\n\n") {
         return;
     }
     if out.ends_with('\n') {
@@ -1339,21 +1160,14 @@ fn ensure_blank_line(out: &mut String) {
 }
 
 fn clean_text(raw: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut blank_run = 0usize;
-    for line in raw.replace("\r\n", "\n").split('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if !lines.is_empty() && blank_run == 0 {
-                lines.push(String::new());
-                blank_run += 1;
-            }
-        } else {
-            blank_run = 0;
-            lines.push(trimmed.to_string());
+    let mut lines: Vec<&str> = Vec::new();
+    for line in raw.split('\n').map(str::trim) {
+        // No leading blank lines and never two in a row.
+        if !line.is_empty() || lines.last().is_some_and(|l| !l.is_empty()) {
+            lines.push(line);
         }
     }
-    while lines.last().is_some_and(|l| l.is_empty()) {
+    if lines.last() == Some(&"") {
         lines.pop();
     }
     lines.join("\n")

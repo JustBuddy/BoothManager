@@ -678,7 +678,7 @@ pub async fn translate(app: &AppRef, texts: &[String], lang: &str, names: bool) 
 async fn complete(url: &str, key: &str, text: &str, lang: &str, names: bool) -> Result<String> {
     // For names and descriptions alike: without it, descriptions said "Celery" for 桔梗 in their avatar lists.
     // English only: the glossary also holds English phrases (素体 -> base body), wrong in any other language.
-    let glossary: Vec<(&str, &str)> = if lang.to_ascii_lowercase().starts_with("en") {
+    let glossary: Vec<(&str, &str)> = if crate::translate::is_english(lang) {
         crate::translate::glossary_en().iter().filter(|(s, _)| text.contains(s)).copied().collect()
     } else {
         Vec::new()

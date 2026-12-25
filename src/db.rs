@@ -153,7 +153,7 @@ fn add_column(conn: &Connection, table: &str, col: &str, ty: &str) -> Result<()>
 }
 
 pub fn kv_get(conn: &Connection, k: &str) -> Option<String> {
-    conn.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).optional().ok().flatten()
+    conn.query_row("SELECT v FROM kv WHERE k=?", [k], |r| r.get(0)).ok()
 }
 
 pub fn kv_set(conn: &Connection, k: &str, v: &str) -> Result<()> {
@@ -162,10 +162,7 @@ pub fn kv_set(conn: &Connection, k: &str, v: &str) -> Result<()> {
 }
 
 pub fn translation(conn: &Connection, src: &str, lang: &str) -> Option<String> {
-    conn.query_row("SELECT text FROM translations WHERE src=? AND lang=?", params![src, lang], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
+    conn.query_row("SELECT text FROM translations WHERE src=? AND lang=?", params![src, lang], |r| r.get(0)).ok()
 }
 
 /// Rebuilds the full-text row of one item (names, translations, shop, tags, description, aliases).
@@ -182,24 +179,17 @@ pub fn reindex(conn: &Connection, id: &str, lang: &str) -> Result<()> {
     let Some((name, shop, desc, tags, aliases, display)) = row else { return Ok(()) };
     let mut body = vec![id.to_string(), name.clone()];
     body.extend(display);
-    if let Some(t) = translation(conn, &name, lang) {
-        body.push(t);
-    }
+    body.extend(translation(conn, &name, lang));
     if let Some(s) = &shop {
         body.push(s.clone());
-        if let Some(t) = translation(conn, s, lang) {
-            body.push(t);
-        }
+        body.extend(translation(conn, s, lang));
     }
-    let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
-    body.extend(tags);
-    let aliases: Vec<String> = serde_json::from_str(&aliases).unwrap_or_default();
-    body.extend(aliases);
+    for list in [tags, aliases] {
+        body.extend(serde_json::from_str::<Vec<String>>(&list).unwrap_or_default());
+    }
     if let Some(d) = &desc {
         body.push(d.clone());
-        if let Some(t) = translation(conn, d, lang) {
-            body.push(t);
-        }
+        body.extend(translation(conn, d, lang));
     }
     conn.execute("INSERT INTO items_fts(id, body) VALUES(?, ?)", params![id, body.join("\n")])?;
     Ok(())
@@ -307,18 +297,9 @@ fn fts_bodies(conn: &Connection, lang: &str) -> Result<Vec<(String, String)>> {
                 }
                 push_part(&mut body_buf, s);
             }
-            if tags.len() > 2 {
-                if let Ok(t) = serde_json::from_str::<Vec<String>>(&tags) {
-                    for x in &t {
-                        push_part(&mut body_buf, x);
-                    }
-                }
-            }
-            if aliases.len() > 2 {
-                if let Ok(a) = serde_json::from_str::<Vec<String>>(&aliases) {
-                    for x in &a {
-                        push_part(&mut body_buf, x);
-                    }
+            for list in [&tags, &aliases] {
+                for x in serde_json::from_str::<Vec<String>>(list).unwrap_or_default() {
+                    push_part(&mut body_buf, &x);
                 }
             }
             if let Some(d) = &desc {
@@ -346,14 +327,11 @@ pub fn compact_fts(conn: &Connection, _lang: &str) -> Result<()> {
              CREATE VIRTUAL TABLE items_fts USING fts5(id UNINDEXED, body, tokenize='trigram');",
         )?;
         reindex_all(conn, _lang)?;
-        let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
-        let _ = kv_set(conn, "db_compact_v", COMPACT_V);
+    } else if kv_get(conn, "db_compact_v").as_deref() == Some(COMPACT_V) {
         return Ok(());
+    } else {
+        let _ = conn.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
     }
-    if kv_get(conn, "db_compact_v").as_deref() == Some(COMPACT_V) {
-        return Ok(());
-    }
-    let _ = conn.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", []);
     let _ = conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;");
     let _ = kv_set(conn, "db_compact_v", COMPACT_V);
     Ok(())

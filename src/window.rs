@@ -12,6 +12,9 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Icon, Theme, Window, WindowBuilder};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+};
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 enum UserEvent {
@@ -85,10 +88,7 @@ const FETCH_INIT_JS: &str = r#"(function(){
 /// Opens a visible WebView2 window for `url` so the user can pass browser verification if prompted,
 /// then returns `(final_url, html)` once the product page finishes loading.
 pub async fn fetch_page(url: &str, store_name: &str) -> Result<(String, String), String> {
-    if !ALIVE.load(Ordering::SeqCst) {
-        return Err("No desktop window is running.".to_string());
-    }
-    let proxy = PROXY.get().ok_or_else(|| "No desktop window is running.".to_string())?;
+    let proxy = PROXY.get().filter(|_| ALIVE.load(Ordering::SeqCst)).ok_or_else(|| "No desktop window is running.".to_string())?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let id = FETCH_SEQ.fetch_add(1, Ordering::SeqCst);
     let title = format!("{store_name} — BoothManager (complete verification if prompted)");
@@ -301,12 +301,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             }
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
                 if active_fetch.as_ref().is_some_and(|f| f.window.id() == window_id) {
-                    if let Some(mut f) = active_fetch.take() {
-                        f.window.set_visible(false);
-                        if let Some(tx) = f.tx.take() {
-                            let _ = tx.send(Err("Cancelled.".to_string()));
-                        }
-                    }
+                    finish_fetch(&mut active_fetch, Err("Cancelled.".to_string()));
                     return;
                 }
                 if window_id != main_id {
@@ -317,12 +312,7 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                 }
                 ALIVE.store(false, Ordering::SeqCst);
                 HWND.store(0, Ordering::SeqCst);
-                if let Some(mut f) = active_fetch.take() {
-                    f.window.set_visible(false);
-                    if let Some(tx) = f.tx.take() {
-                        let _ = tx.send(Err("Cancelled.".to_string()));
-                    }
-                }
+                finish_fetch(&mut active_fetch, Err("Cancelled.".to_string()));
                 let maximized = window.is_maximized();
                 let (width, height) = if !maximized && !window.is_minimized() {
                     let s = window.inner_size().to_logical::<f64>(window.scale_factor());
@@ -391,8 +381,8 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
                             return;
                         }
                         let Ok(v) = serde_json::from_str::<serde_json::Value>(req.body()) else { return };
-                        let Some(page_url) = v.get("url").and_then(|x| x.as_str()).map(str::to_string) else { return };
-                        let Some(html) = v.get("html").and_then(|x| x.as_str()).map(str::to_string) else { return };
+                        let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                        let (Some(page_url), Some(html)) = (field("url"), field("html")) else { return };
                         if let Some(p) = &ipc_proxy {
                             let _ = p.send_event(UserEvent::FetchResult { id, result: Ok((page_url, html)) });
                         }
@@ -410,28 +400,28 @@ pub fn run(rt: tokio::runtime::Runtime, app: AppRef, url: String) -> ! {
             }
             Event::UserEvent(UserEvent::FetchResult { id, result }) => {
                 if active_fetch.as_ref().is_some_and(|f| f.id == id) {
-                    if let Some(mut f) = active_fetch.take() {
-                        f.window.set_visible(false);
-                        if let Some(tx) = f.tx.take() {
-                            let _ = tx.send(result);
-                        }
-                    }
+                    finish_fetch(&mut active_fetch, result);
                     window.set_focus();
                 }
             }
             Event::UserEvent(UserEvent::CloseFetch(id))
                 if active_fetch.as_ref().is_some_and(|f| f.id == id) =>
             {
-                if let Some(mut f) = active_fetch.take() {
-                    f.window.set_visible(false);
-                    if let Some(tx) = f.tx.take() {
-                        let _ = tx.send(Err("Cancelled.".to_string()));
-                    }
-                }
+                finish_fetch(&mut active_fetch, Err("Cancelled.".to_string()));
             }
             _ => {}
         }
     })
+}
+
+/// Closes the verification window, if one is open, and answers whoever waits for it.
+fn finish_fetch(active: &mut Option<ActiveFetch>, result: Result<(String, String), String>) {
+    if let Some(mut f) = active.take() {
+        f.window.set_visible(false);
+        if let Some(tx) = f.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
 }
 
 fn busy(app: &AppRef) -> bool {
@@ -508,34 +498,26 @@ fn media_path(u: &str, origin: &str, assets: &Path) -> Option<PathBuf> {
     Some(crate::config::shell_path(&p))
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn message_box(hwnd: isize, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (t, c) = (wide(text), wide("BoothManager"));
+    unsafe { MessageBoxW(hwnd as _, t.as_ptr(), c.as_ptr(), style) }
 }
 
 fn confirm(hwnd: isize, text: &str) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO};
-    let (t, c) = (wide(text), wide("BoothManager"));
-    unsafe { MessageBoxW(hwnd as _, t.as_ptr(), c.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
+    message_box(hwnd, text, MB_YESNO | MB_ICONWARNING) == IDYES
 }
 
 /// Shows an error (there is no console in the windowed app).
 pub fn error_box(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let (t, c) = (wide(text), wide("BoothManager"));
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR);
-    }
+    message_box(0, text, MB_OK | MB_ICONERROR);
 }
 
 /// Without WebView2 the UI still works in the browser; the process keeps serving it until
 /// the user quits from Settings → About.
 fn fallback_to_browser(url: &str, why: &str) -> ! {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
     let msg = format!("{why}\n\nBoothManager will open in your web browser instead. Use Settings → About → Quit to close it.");
-    let (t, c) = (wide(&msg), wide("BoothManager"));
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONINFORMATION);
-    }
+    message_box(0, &msg, MB_OK | MB_ICONINFORMATION);
     let _ = open::that_detached(url);
     loop {
         std::thread::park();

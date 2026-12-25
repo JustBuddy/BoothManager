@@ -1,11 +1,11 @@
 //! Download queue: resolves signed URLs, resumes partial files, retries, reports progress.
 
-use crate::booth::is_not_logged_in;
+use crate::booth::{header, is_not_logged_in};
 use crate::db::now;
 use crate::state::AppRef;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 use futures_util::StreamExt;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -42,6 +42,14 @@ struct Inner {
     paused: bool,
     /// Paused because BOOTH rejected the login; logging in again resumes.
     paused_for_login: bool,
+}
+
+impl Inner {
+    fn signal_active(&self, ctl: u8) {
+        for a in self.active.values() {
+            a.ctl.store(ctl, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -146,9 +154,7 @@ pub fn emit_dl(app: &AppRef, id: i64) {
                 }))
             },
         )
-        .optional()
         .ok()
-        .flatten()
     };
     if let Some(v) = row {
         if v.get("state").and_then(Value::as_str) != Some("downloading") {
@@ -188,17 +194,22 @@ pub fn enqueue(app: &AppRef, ids: &[i64]) -> usize {
     }
     if !queued.is_empty() {
         app.mark_counts_dirty();
-        if queued.len() > 32 {
-            app.emit("item", json!({ "id": "*" }));
-            app.mark_status();
-        } else {
-            for id in &queued {
-                emit_dl(app, *id);
-            }
-        }
+        emit_many(app, &queued);
         app.downloads.notify.notify_one();
     }
     queued.len()
+}
+
+/// One event per download, or a single "everything changed" for a large batch.
+fn emit_many(app: &AppRef, ids: &[i64]) {
+    if ids.len() > 32 {
+        app.emit("item", json!({ "id": "*" }));
+        app.mark_status();
+    } else {
+        for &id in ids {
+            emit_dl(app, id);
+        }
+    }
 }
 
 pub fn enqueue_where(app: &AppRef, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> usize {
@@ -208,10 +219,10 @@ pub fn enqueue_where(app: &AppRef, where_sql: &str, args: &[&dyn rusqlite::ToSql
             "SELECT d.id FROM downloadables d JOIN items i ON i.id=d.item_id WHERE d.state IN ('available','failed') AND d.removed=0 AND ({where_sql})
              ORDER BY COALESCE(i.library_order, 1e9), d.position, d.id"
         );
-        let ids = match db.prepare(&sql) {
-            Ok(mut st) => st.query_map(args, |r| r.get(0)).map(|m| m.filter_map(|r| r.ok()).collect()).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let ids = db
+            .prepare(&sql)
+            .and_then(|mut st| Ok(st.query_map(args, |r| r.get(0))?.filter_map(|r| r.ok()).collect()))
+            .unwrap_or_default();
         ids
     };
     enqueue(app, &ids)
@@ -233,9 +244,7 @@ pub fn cancel(app: &AppRef, id: i64) {
         }
     };
     if was_queued {
-        let db = app.db();
-        let _ = db.execute("UPDATE downloadables SET state='available' WHERE id=? AND state='queued'", [id]);
-        drop(db);
+        let _ = app.db().execute("UPDATE downloadables SET state='available' WHERE id=? AND state='queued'", [id]);
         emit_dl(app, id);
     }
 }
@@ -243,24 +252,13 @@ pub fn cancel(app: &AppRef, id: i64) {
 pub fn cancel_all(app: &AppRef) {
     let queued: Vec<i64> = {
         let mut i = app.downloads.inner.lock().unwrap();
-        for a in i.active.values() {
-            a.ctl.store(CANCEL, Ordering::Relaxed);
-        }
+        i.signal_active(CANCEL);
         i.queued_set.clear();
         i.queue.drain(..).collect()
     };
-    let db = app.db();
-    let _ = db.execute("UPDATE downloadables SET state='available' WHERE state='queued'", []);
-    drop(db);
+    let _ = app.db().execute("UPDATE downloadables SET state='available' WHERE state='queued'", []);
     app.mark_counts_dirty();
-    if queued.len() > 32 {
-        app.emit("item", json!({ "id": "*" }));
-        app.mark_status();
-    } else {
-        for id in queued {
-            emit_dl(app, id);
-        }
-    }
+    emit_many(app, &queued);
 }
 
 /// Pauses the queue because the login expired. False if it was already paused.
@@ -271,9 +269,7 @@ fn pause_for_login(app: &AppRef) -> bool {
     }
     i.paused = true;
     i.paused_for_login = true;
-    for a in i.active.values() {
-        a.ctl.store(PAUSE, Ordering::Relaxed);
-    }
+    i.signal_active(PAUSE);
     drop(i);
     app.mark_status();
     true
@@ -296,9 +292,7 @@ pub fn set_paused(app: &AppRef, paused: bool) {
         i.paused = paused;
         i.paused_for_login = false;
         if paused {
-            for a in i.active.values() {
-                a.ctl.store(PAUSE, Ordering::Relaxed);
-            }
+            i.signal_active(PAUSE);
         }
     }
     app.downloads.notify.notify_one();
@@ -406,24 +400,31 @@ pub fn sanitize_filename(name: &str, fallback: &str) -> String {
 }
 
 fn names_equal(a: &str, b: &str) -> bool {
-    #[cfg(windows)]
-    {
+    if cfg!(windows) {
         a.eq_ignore_ascii_case(b)
-    }
-    #[cfg(not(windows))]
-    {
+    } else {
         a == b
     }
 }
 
-fn unique_name(dir: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
-    let exists_on_disk = |cand: &str| dir.join(cand).exists() || dir.join(format!("{cand}.part")).exists();
-    if !exists_on_disk(name) && !taken(name) {
-        return name.to_string();
-    }
+/// Splits a file name into its stem and extension (with the dot, or empty).
+fn split_name(name: &str) -> (&str, String) {
     let p = Path::new(name);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    (stem, ext)
+}
+
+fn part_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.part"))
+}
+
+fn unique_name(dir: &Path, name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let exists_on_disk = |cand: &str| dir.join(cand).exists() || part_path(dir, cand).exists();
+    if !exists_on_disk(name) && !taken(name) {
+        return name.to_string();
+    }
+    let (stem, ext) = split_name(name);
     for n in 1.. {
         let cand = format!("{stem} ({n}){ext}");
         if !exists_on_disk(&cand) && !taken(&cand) {
@@ -438,9 +439,7 @@ fn is_name_variant(name: &str, preferred: &str) -> bool {
     if names_equal(name, preferred) {
         return true;
     }
-    let p = Path::new(preferred);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(preferred);
-    let ext = p.extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+    let (stem, ext) = split_name(preferred);
     let Some(rest) = name.strip_prefix(stem).and_then(|r| r.strip_prefix(" (")) else { return false };
     let Some(num) = rest.strip_suffix(ext.as_str()).and_then(|r| r.strip_suffix(')')) else { return false };
     !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
@@ -450,11 +449,11 @@ fn is_name_variant(name: &str, preferred: &str) -> bool {
 fn pick_name(dir: &Path, preferred: &str, allow_untracked: bool, resume_from: Option<&str>, is_taken: &dyn Fn(&str) -> bool) -> String {
     // This download's own `.part` from an earlier run (pause, retry, restart): keep its name so it resumes.
     if let Some(prev) = resume_from {
-        if is_name_variant(prev, preferred) && !is_taken(prev) && !dir.join(prev).exists() && dir.join(format!("{prev}.part")).is_file() {
+        if is_name_variant(prev, preferred) && !is_taken(prev) && !dir.join(prev).exists() && part_path(dir, prev).is_file() {
             return prev.to_string();
         }
     }
-    if allow_untracked && dir.join(preferred).exists() && !dir.join(format!("{preferred}.part")).exists() && !is_taken(preferred) {
+    if allow_untracked && dir.join(preferred).exists() && !part_path(dir, preferred).exists() && !is_taken(preferred) {
         return preferred.to_string();
     }
     unique_name(dir, preferred, is_taken)
@@ -485,13 +484,19 @@ fn reserve_target_name(
     Ok((final_name.clone(), dir.join(&final_name)))
 }
 
+/// Fails with `Stopped` once the download was told to pause or cancel.
+fn check_stop(ctl: &AtomicU8) -> Result<()> {
+    let stop = ctl.load(Ordering::Relaxed);
+    if stop != RUN {
+        return Err(Stopped(stop).into());
+    }
+    Ok(())
+}
+
 async fn sleep_interruptible(dur: Duration, ctl: &Arc<AtomicU8>) -> Result<()> {
     let deadline = Instant::now() + dur;
     while Instant::now() < deadline {
-        let stop = ctl.load(Ordering::Relaxed);
-        if stop != RUN {
-            return Err(Stopped(stop).into());
-        }
+        check_stop(ctl)?;
         let rem = deadline.saturating_duration_since(Instant::now());
         tokio::time::sleep(rem.min(Duration::from_millis(200))).await;
     }
@@ -521,10 +526,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
     )?;
     let dir = app.paths.item_dir(&item_id).join("Binary");
     tokio::fs::create_dir_all(&dir).await?;
-    {
-        let db = app.db();
-        db.execute("UPDATE downloadables SET state='downloading', error=NULL WHERE id=?", [id])?;
-    }
+    app.db().execute("UPDATE downloadables SET state='downloading', error=NULL WHERE id=?", [id])?;
     emit_dl(app, id);
 
     let mut target: Option<(String, PathBuf)> = None;
@@ -533,13 +535,10 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         if attempt > 1 {
             sleep_interruptible(Duration::from_secs([0, 0, 3, 10, 30][attempt as usize]), ctl).await?;
         }
-        let stop = ctl.load(Ordering::Relaxed);
-        if stop != RUN {
-            return Err(Stopped(stop).into());
-        }
+        check_stop(ctl)?;
         let signed = match app.booth.resolve_downloadable(id).await {
             Ok(u) => u,
-            Err(e) if is_not_logged_in(&e) || e.downcast_ref::<crate::booth::BoothError>().is_some() => return Err(e),
+            Err(e) if e.is::<crate::booth::BoothError>() => return Err(e),
             Err(e) => {
                 last_err = e;
                 continue;
@@ -551,7 +550,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             target = Some(reserve_target_name(app, id, &item_id, &dir, &name, true, prev_name.as_deref())?);
         }
         let (name, path) = target.clone().unwrap();
-        let part = dir.join(format!("{name}.part"));
+        let part = part_path(&dir, &name);
         let mut existing = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
 
         let mut req = app.booth.anon.get(&signed);
@@ -580,10 +579,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         }
         // Files come from the storage host as binary types; a web page here is an error or landing page
         // (e.g. a removed file redirecting to the item), which must not be saved as the finished download.
-        let is_html = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+        let is_html = header(&resp, reqwest::header::CONTENT_TYPE)
             .is_some_and(|ct| ct.trim_start().to_ascii_lowercase().starts_with("text/html"));
         if is_html {
             last_err = anyhow!("BOOTH sent a web page instead of the file; it may have been removed");
@@ -594,9 +590,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             existing = 0;
         }
         let total = if resumed {
-            resp.headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
+            header(&resp, reqwest::header::CONTENT_RANGE)
                 .and_then(|v| v.rsplit('/').next())
                 .and_then(|v| v.parse::<u64>().ok())
                 .or_else(|| resp.content_length().map(|l| l + existing))
@@ -626,16 +620,13 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             }
             let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false, None)?;
             target = Some((new_name.clone(), new_path.clone()));
-            let new_part = dir.join(format!("{new_name}.part"));
+            let new_part = part_path(&dir, &new_name);
             (new_name, new_path, new_part)
         } else {
             (name, path, part)
         };
 
-        {
-            let db = app.db();
-            db.execute("UPDATE downloadables SET filename=?2, size=?3 WHERE id=?1", params![id, name, total.map(|t| t as i64)])?;
-        }
+        app.db().execute("UPDATE downloadables SET filename=?2, size=?3 WHERE id=?1", params![id, name, total.map(|t| t as i64)])?;
         // The `.part` now belongs to this size, so later retries in this call resume it.
         prev_size = total.map(|t| t as i64);
 
@@ -697,10 +688,7 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         file.sync_all().await.ok();
         drop(file);
         update_live(app, id, bytes, total, 0.0);
-        {
-            let db = app.db();
-            db.execute("UPDATE downloadables SET bytes_done=? WHERE id=?", params![bytes as i64, id])?;
-        }
+        app.db().execute("UPDATE downloadables SET bytes_done=? WHERE id=?", params![bytes as i64, id])?;
         if let Some(e) = stream_err {
             last_err = anyhow!("connection lost: {e}");
             continue;
@@ -720,9 +708,6 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         let name = placed.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
         mark_of_the_web(&placed).await;
         return finish(app, id, &item_id, &name, bytes);
-    }
-    if let Some(be) = last_err.downcast_ref::<crate::booth::BoothError>() {
-        bail!("{be}");
     }
     Err(last_err)
 }

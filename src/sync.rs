@@ -8,7 +8,7 @@ use crate::library::{parse_page, Card};
 use crate::state::AppRef;
 use anyhow::{bail, Result};
 use futures_util::stream::{self, StreamExt};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, params_from_iter, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
@@ -133,8 +133,11 @@ async fn run(app: &AppRef, full: bool) -> Result<String> {
         };
         let stale = now() - 30 * 86400;
         let mut st = db.prepare(sql)?;
-        let rows = if full { st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.filter_map(|r| r.ok()).collect() }
-                   else { st.query_map([stale], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?.filter_map(|r| r.ok()).collect() };
+        // Only the incremental query has the `?1`.
+        let rows = st
+            .query_map(params_from_iter((!full).then_some(stale)), |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
+            .filter_map(|r| r.ok())
+            .collect();
         rows
     };
     let total = todo.len() as u64;
@@ -354,12 +357,15 @@ fn record_cards(app: &AppRef, cards: &[(Card, &'static str)]) -> Result<(usize, 
         // Reconcile files not listed on the library card: free variations on the item page stay active,
         // removed files that are already on disk stay flagged, and removed ghosts with no local copy are pruned.
         if !card.downloads.is_empty() {
-            let known: Vec<(i64, bool, String)> = {
+            let unlisted: Vec<(i64, bool, String)> = {
                 let mut st = tx.prepare("SELECT id, in_page, state FROM downloadables WHERE item_id=?")?;
-                let v = st.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.filter_map(|r| r.ok()).collect();
+                let v = st
+                    .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .filter_map(|r| r.ok())
+                    .filter(|(k, _, _)| !listed.contains(k))
+                    .collect();
                 v
             };
-            let unlisted: Vec<(i64, bool, String)> = known.into_iter().filter(|(k, _, _)| !listed.contains(k)).collect();
             let page_ids = disk_page_ids.get(&id);
             for (k, in_page, state) in unlisted {
                 if in_page || page_ids.is_some_and(|s| s.contains(&k)) {
@@ -400,6 +406,10 @@ mod tests {
         let paths = Paths::new(root.clone()).unwrap();
         let conn = crate::db::open(&paths.db).unwrap();
         (App::new(paths, conn, Config::default()), root)
+    }
+
+    fn rows<T>(db: &rusqlite::Connection, sql: &str, map: fn(&rusqlite::Row) -> rusqlite::Result<T>) -> Vec<T> {
+        db.prepare(sql).unwrap().query_map([], map).unwrap().map(Result::unwrap).collect()
     }
 
     const PAID_WITH_FREE_VAR: &str = r#"{
@@ -445,15 +455,13 @@ mod tests {
         record_cards(&app, &[(card, "gift")]).unwrap();
 
         let db = app.db();
-        let rows: Vec<(i64, String, bool, bool, bool)> = db
-            .prepare("SELECT id, state, removed, in_page, in_card FROM downloadables WHERE item_id='8973619' ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let got: Vec<(i64, String, bool, bool, bool)> = rows(
+            &db,
+            "SELECT id, state, removed, in_page, in_card FROM downloadables WHERE item_id='8973619' ORDER BY id",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        );
         assert_eq!(
-            rows,
+            got,
             vec![
                 // Free variation stays active (not removed)
                 (9928351, "available".into(), false, true, false),
@@ -470,13 +478,8 @@ mod tests {
         // and the paid gift file (9935474, in_card=1) stays untouched.
         let updated_json = PAID_WITH_FREE_VAR.replace("9928351", "9999999");
         crate::items::apply_item_json(&db, "8973619", &updated_json).unwrap();
-        let ids: Vec<(i64, bool)> = db
-            .prepare("SELECT id, removed FROM downloadables WHERE item_id='8973619' ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let ids: Vec<(i64, bool)> =
+            rows(&db, "SELECT id, removed FROM downloadables WHERE item_id='8973619' ORDER BY id", |r| Ok((r.get(0)?, r.get(1)?)));
         assert_eq!(ids, vec![(9930000, true), (9935474, false), (9999999, false)]);
         drop(db);
         let _ = std::fs::remove_dir_all(&root);
@@ -516,15 +519,12 @@ mod tests {
         }
         crate::scan::scan_item(&app, "8973619").unwrap();
         let db = app.db();
-        let rows: Vec<(i64, String, bool, bool)> = db
-            .prepare("SELECT id, state, removed, in_page FROM downloadables WHERE item_id='8973619' ORDER BY id")
-            .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let got: Vec<(i64, String, bool, bool)> =
+            rows(&db, "SELECT id, state, removed, in_page FROM downloadables WHERE item_id='8973619' ORDER BY id", |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            });
         assert_eq!(
-            rows,
+            got,
             vec![
                 (9928351, "done".into(), false, true),
                 (9935474, "done".into(), false, false),

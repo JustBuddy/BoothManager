@@ -1,8 +1,11 @@
 //! Item metadata: applying Booth's item JSON, gallery images and local image listing.
 
+use crate::booth::{header, read_limited};
+use crate::custom::MAX_IMAGE_BYTES;
 use crate::db::{now, parse_price};
+use crate::library::DL_RE;
 use crate::state::AppRef;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use rusqlite::{params, Connection};
 use serde_json::Value;
@@ -112,7 +115,7 @@ pub fn page_downloadables_from_value(v: &Value) -> Vec<(i64, Option<String>)> {
         for key in ["no_musics", "musics"] {
             for f in dl.get(key).and_then(Value::as_array).into_iter().flatten() {
                 let url = f.get("url").and_then(Value::as_str).unwrap_or("");
-                let Some(dl_id) = DL_ID.captures(url).and_then(|c| c[1].parse::<i64>().ok()) else { continue };
+                let Some(dl_id) = DL_RE.captures(url).and_then(|c| c[1].parse::<i64>().ok()) else { continue };
                 if seen.insert(dl_id) {
                     out.push((dl_id, f.get("name").and_then(Value::as_str).map(str::to_string)));
                 }
@@ -180,21 +183,12 @@ pub fn sync_page_downloadables(conn: &Connection, id: &str, v: &Value, insert_an
     Ok(())
 }
 
-static DL_ID: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"booth\.pm/downloadables/(\d+)").unwrap());
-
 /// Applies already-fetched item JSON, writes `_BoothPage.json` atomically, downloads gallery images,
 /// and updates image metadata.
 pub async fn apply_and_download(app: &AppRef, id: &str, raw: &str) -> Result<()> {
     let dir = app.paths.item_dir(id);
     tokio::fs::create_dir_all(&dir).await?;
-    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let page_tmp = dir.join(format!("._BoothPage.json.{}.{seq}.tmp", std::process::id()));
-    tokio::fs::write(&page_tmp, raw).await?;
-    if let Err(e) = tokio::fs::rename(&page_tmp, dir.join("_BoothPage.json")).await {
-        let _ = tokio::fs::remove_file(&page_tmp).await;
-        return Err(e.into());
-    }
+    write_via_tmp(&dir, "_BoothPage.json", raw.as_bytes()).await?;
     let images: Vec<String> = {
         let db = app.db();
         apply_item_json(&db, id, raw)?;
@@ -221,8 +215,19 @@ pub async fn refresh_item(app: &AppRef, id: &str, booth_id: u64) -> Result<bool>
     Ok(true)
 }
 
+/// Writes `dir/name` through a temporary file, so a half-written file never takes its place.
+async fn write_via_tmp(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
+    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    tokio::fs::write(&tmp, data).await?;
+    if let Err(e) = tokio::fs::rename(&tmp, dir.join(name)).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
 async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
-    const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
     let dir = app.paths.item_dir(id);
     let tasks: Vec<(String, String)> = urls
         .iter()
@@ -247,31 +252,12 @@ async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
                         .get_public(&url, "image/png,image/jpeg,image/webp,image/gif,*/*;q=0.8", true)
                         .await?
                         .error_for_status()?;
-                    let ct = resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let mut bytes = Vec::new();
-                    let mut stream = resp.bytes_stream();
-                    while let Some(chunk) = stream.next().await {
-                        let chunk = chunk?;
-                        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
-                            anyhow::bail!("image exceeds 30 MB limit");
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
+                    let ct = header(&resp, reqwest::header::CONTENT_TYPE).unwrap_or("").to_string();
+                    let bytes = read_limited(resp, MAX_IMAGE_BYTES).await?.context("image exceeds 30 MB limit")?;
                     if crate::custom::detect_image_ext(&bytes, &ct).is_none() {
                         anyhow::bail!("response is not a supported image");
                     }
-                    let seq = IMG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-                    tokio::fs::write(&tmp, &bytes).await?;
-                    if let Err(e) = tokio::fs::rename(&tmp, &target).await {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                        return Err(e.into());
-                    }
+                    write_via_tmp(&dir, &name, &bytes).await?;
                     anyhow::Ok(())
                 }
                 .await;
@@ -288,9 +274,6 @@ async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
 /// Orders already-discovered image file names: Booth's order first, then extras sorted naturally.
 pub fn order_local_images(mut present: Vec<String>, remote: &[String]) -> Vec<String> {
     present.sort_by_cached_key(|n| natural_key(n));
-    if remote.is_empty() || present.is_empty() {
-        return present;
-    }
     let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
     let mut picked: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(present.len());
@@ -301,14 +284,7 @@ pub fn order_local_images(mut present: Vec<String>, remote: &[String]) -> Vec<St
             }
         }
     }
-    if picked.is_empty() {
-        return present;
-    }
-    for n in present {
-        if !picked.contains(&n) {
-            out.push(n);
-        }
-    }
+    out.extend(present.into_iter().filter(|n| !picked.contains(n)));
     out
 }
 
@@ -333,7 +309,7 @@ pub fn update_image_info(app: &AppRef, id: &str) {
         .db()
         .query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))
         .unwrap_or_default();
-    let remote: Vec<String> = if images.len() > 2 { serde_json::from_str(&images).unwrap_or_default() } else { Vec::new() };
+    let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
     let mut present = Vec::new();
     let mut sigs = std::collections::HashMap::new();
     let mut bytes = 0u64;
@@ -367,12 +343,12 @@ pub fn file_sig(md: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in md.len().to_le_bytes().into_iter().chain(mtime.to_le_bytes()) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h as i64
+    fnv1a(md.len().to_le_bytes().into_iter().chain(mtime.to_le_bytes())) as i64
+}
+
+/// FNV-1a: stable across builds, unlike DefaultHasher.
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 /// Records the item's cover and total image size. The thumbnail is rebuilt (`thumb_v` bumped, accent reset)

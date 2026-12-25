@@ -2,7 +2,9 @@
 
 use anyhow::{anyhow, bail, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
+use futures_util::StreamExt;
+use reqwest::header::{AsHeaderName, HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, LOCATION, RETRY_AFTER, SET_COOKIE, USER_AGENT};
+use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE: &str = "_plaza_session_nktz7u";
 const UA: &str = concat!("BoothManager/", env!("CARGO_PKG_VERSION"));
+const SETTINGS_URL: &str = "https://accounts.booth.pm/settings";
 
 #[derive(Debug)]
 pub enum BoothError {
@@ -36,30 +39,28 @@ impl Resolve for PublicDnsResolver {
         let host = name.as_str().to_string();
         Box::pin(async move {
             let h = host.trim_end_matches('.').to_ascii_lowercase();
-            if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "Refusing to fetch from local host.",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+            if is_local_name(&h) {
+                return Err(dns_error(std::io::ErrorKind::PermissionDenied, "Refusing to fetch from local host."));
             }
             let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((h.as_str(), 0)).await?.collect();
             if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Could not resolve host.",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                return Err(dns_error(std::io::ErrorKind::NotFound, "Could not resolve host."));
             }
-            for addr in &addrs {
-                if !is_public_ip(addr.ip()) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "Refusing to fetch from a local or private address.",
-                    )) as Box<dyn std::error::Error + Send + Sync>);
-                }
+            if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+                return Err(dns_error(std::io::ErrorKind::PermissionDenied, "Refusing to fetch from a local or private address."));
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
     }
+}
+
+fn dns_error(kind: std::io::ErrorKind, msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
+    std::io::Error::new(kind, msg).into()
+}
+
+/// `host` is lowercase and has no trailing dot.
+fn is_local_name(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
 }
 
 pub struct Booth {
@@ -78,31 +79,17 @@ impl Booth {
     pub fn new(cookie: Option<String>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(UA));
-        let http = Client::builder()
-            .default_headers(headers.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(60))
-            .gzip(true)
-            .build()
-            .expect("http client");
-        let public_http = Client::builder()
-            .default_headers(headers.clone())
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PublicDnsResolver))
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(60))
-            .gzip(true)
-            .build()
-            .expect("public http client");
-        let anon = Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .connect_timeout(Duration::from_secs(20))
-            .read_timeout(Duration::from_secs(90))
-            .gzip(true)
-            .build()
-            .expect("http client");
+        let client = |redirect, read_secs| {
+            Client::builder()
+                .default_headers(headers.clone())
+                .redirect(redirect)
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(Duration::from_secs(read_secs))
+                .gzip(true)
+        };
+        let http = client(Policy::none(), 60).build().expect("http client");
+        let public_http = client(Policy::none(), 60).dns_resolver(Arc::new(PublicDnsResolver)).build().expect("public http client");
+        let anon = client(Policy::limited(10), 90).build().expect("http client");
         Booth {
             http,
             public_http,
@@ -216,7 +203,7 @@ impl Booth {
     /// Returns `Ok(Some(effective_cookie))` if logged in (incorporating any rotation), `Ok(None)` if not.
     pub async fn validate_cookie(&self, candidate: &str) -> Result<Option<String>> {
         let mut current = candidate.to_string();
-        let mut url = "https://accounts.booth.pm/settings".to_string();
+        let mut url = SETTINGS_URL.to_string();
         for _ in 0..5 {
             self.throttle().await;
             let resp = self
@@ -230,20 +217,12 @@ impl Booth {
             }
             let st = resp.status();
             if st.is_redirection() {
-                let loc = location(&resp, &url)?;
-                let u = url::Url::parse(&loc)?;
-                if u.scheme() == "https"
-                    && u.host_str() == Some("accounts.booth.pm")
-                    && u.path().trim_end_matches('/').ends_with("/settings")
-                {
-                    url = loc;
-                    continue;
-                }
-                return Ok(None);
+                let Some(next) = settings_redirect(&resp, &url)? else { return Ok(None) };
+                url = next;
+                continue;
             }
             if st.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Ok((!body.contains("users/sign_in\" method=\"post\"")).then_some(current));
+                return Ok(is_signed_in_page(resp).await.then_some(current));
             }
             bail!("BOOTH answered {st} for the account page");
         }
@@ -255,45 +234,38 @@ impl Booth {
         if !self.has_cookie() {
             return Ok(false);
         }
-        let mut url = "https://accounts.booth.pm/settings".to_string();
+        let mut url = SETTINGS_URL.to_string();
         for _ in 0..5 {
             let resp = self.get(&url, true).await?;
             let st = resp.status();
             if st.is_redirection() {
-                let loc = location(&resp, &url)?;
-                let u = url::Url::parse(&loc)?;
-                // Locale redirects stay on /settings over HTTPS; anything else (sign-in page) means logged out.
-                if u.scheme() == "https"
-                    && u.host_str() == Some("accounts.booth.pm")
-                    && u.path().trim_end_matches('/').ends_with("/settings")
-                {
-                    url = loc;
-                    continue;
-                }
-                return Ok(false);
+                let Some(next) = settings_redirect(&resp, &url)? else { return Ok(false) };
+                url = next;
+                continue;
             }
             if st.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Ok(!body.contains("users/sign_in\" method=\"post\""));
+                return Ok(is_signed_in_page(resp).await);
             }
             bail!("BOOTH answered {st} for the account page");
         }
         Ok(false)
     }
 
-    /// Fetches an authenticated HTML page (library, gifts, orders). Redirects mean the session expired.
-    pub async fn fetch_account_page(&self, url: &str) -> Result<Option<String>> {
+    fn require_cookie(&self) -> Result<()> {
         if !self.has_cookie() {
             return Err(BoothError::NotLoggedIn.into());
         }
+        Ok(())
+    }
+
+    /// Fetches an authenticated HTML page (library, gifts, orders). Redirects mean the session expired.
+    pub async fn fetch_account_page(&self, url: &str) -> Result<Option<String>> {
+        self.require_cookie()?;
         let resp = self.get(url, true).await?;
         let st = resp.status();
         if st.is_redirection() {
             let loc = location(&resp, url).unwrap_or_default();
-            let Ok(u) = url::Url::parse(&loc) else {
-                return Err(BoothError::NotLoggedIn.into());
-            };
-            if u.scheme() != "https" || u.host_str() != Some("accounts.booth.pm") || u.path().contains("sign_in") {
+            if !url::Url::parse(&loc).is_ok_and(|u| is_https_accounts(&u) && !u.path().contains("sign_in")) {
                 return Err(BoothError::NotLoggedIn.into());
             }
             // e.g. locale redirect: follow once
@@ -326,12 +298,7 @@ impl Booth {
         if !st.is_success() {
             bail!("BOOTH answered {st} for item {id}");
         }
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let ct = header(&resp, CONTENT_TYPE).unwrap_or("").to_ascii_lowercase();
         let body = resp.text().await?;
         if !ct.contains("json") || serde_json::from_str::<serde_json::Value>(&body).is_err() {
             bail!("BOOTH sent a page instead of the details of item {id} (blocked or under maintenance?)");
@@ -341,9 +308,7 @@ impl Booth {
 
     /// Resolves `booth.pm/downloadables/<id>` to its short-lived signed file URL.
     pub async fn resolve_downloadable(&self, id: i64) -> Result<String> {
-        if !self.has_cookie() {
-            return Err(BoothError::NotLoggedIn.into());
-        }
+        self.require_cookie()?;
         let url = format!("https://booth.pm/downloadables/{id}");
         let resp = self.get(&url, true).await?;
         let st = resp.status();
@@ -399,6 +364,41 @@ impl Booth {
     }
 }
 
+pub fn header(resp: &Response, name: impl AsHeaderName) -> Option<&str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Reads a response body of at most `max` bytes. `Ok(None)` = the body is larger.
+pub async fn read_limited(resp: Response, max: usize) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+fn is_https_accounts(u: &url::Url) -> bool {
+    u.scheme() == "https" && u.host_str() == Some("accounts.booth.pm")
+}
+
+/// Where a redirect from the settings page leads, if it stays on the settings page.
+/// Locale redirects stay on /settings over HTTPS; anything else (sign-in page) means logged out: `None`.
+fn settings_redirect(resp: &Response, url: &str) -> Result<Option<String>> {
+    let loc = location(resp, url)?;
+    let u = url::Url::parse(&loc)?;
+    Ok((is_https_accounts(&u) && u.path().trim_end_matches('/').ends_with("/settings")).then_some(loc))
+}
+
+async fn is_signed_in_page(resp: Response) -> bool {
+    let body = resp.text().await.unwrap_or_default();
+    !body.contains("users/sign_in\" method=\"post\"")
+}
+
 fn is_booth_login_redirect(u: &url::Url) -> bool {
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
     let is_booth = host == "accounts.booth.pm" || host == "booth.pm";
@@ -425,14 +425,11 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let segs = v6.segments();
             // IPv4-mapped IPv6 (::ffff:a.b.c.d) or deprecated IPv4-compatible (::a.b.c.d)
-            if segs[0..5] == [0, 0, 0, 0, 0] && (segs[5] == 0xffff || segs[5] == 0) && (segs[6] != 0 || segs[7] > 1) {
-                let v4 = std::net::Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_public_ip(IpAddr::V4(v4));
+            if let Some(v4) = v6.to_ipv4() {
+                // `to_ipv4` also accepts `::` and `::1`, which are judged as IPv6 below.
+                if segs[6] != 0 || segs[7] > 1 {
+                    return is_public_ip(IpAddr::V4(v4));
+                }
             }
             // NAT64 well-known prefix (64:ff9b::/96) and local-use (64:ff9b:1::/48)
             if segs[0] == 0x0064 && segs[1] == 0xff9b && (segs[2] == 0x0001 || segs[2..6] == [0, 0, 0, 0]) {
@@ -459,38 +456,29 @@ fn validate_public_url_syntax(raw: &str) -> Result<url::Url> {
         bail!("URL must use https:// or http://.");
     }
     let host = parsed.host().ok_or_else(|| anyhow!("URL has no host."))?;
-    match host {
-        url::Host::Ipv4(v4) => {
-            if !is_public_ip(IpAddr::V4(v4)) {
-                bail!("Refusing to fetch from a local or private address.");
-            }
-        }
-        url::Host::Ipv6(v6) => {
-            if !is_public_ip(IpAddr::V6(v6)) {
-                bail!("Refusing to fetch from a local or private address.");
-            }
-        }
+    let ip = match host {
+        url::Host::Ipv4(v4) => Some(IpAddr::V4(v4)),
+        url::Host::Ipv6(v6) => Some(IpAddr::V6(v6)),
         url::Host::Domain(d) => {
-            let h = d.trim_end_matches('.').to_ascii_lowercase();
-            if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") {
+            if is_local_name(&d.trim_end_matches('.').to_ascii_lowercase()) {
                 bail!("Refusing to fetch from local host.");
             }
+            None
         }
+    };
+    if ip.is_some_and(|ip| !is_public_ip(ip)) {
+        bail!("Refusing to fetch from a local or private address.");
     }
     Ok(parsed)
 }
 
 fn location(resp: &Response, base: &str) -> Result<String> {
-    let loc = resp
-        .headers()
-        .get(LOCATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| anyhow!("redirect without Location"))?;
+    let loc = header(resp, LOCATION).ok_or_else(|| anyhow!("redirect without Location"))?;
     Ok(url::Url::parse(base)?.join(loc)?.to_string())
 }
 
 fn retry_after(resp: &Response) -> Option<Duration> {
-    let v = resp.headers().get(RETRY_AFTER)?.to_str().ok()?;
+    let v = header(resp, RETRY_AFTER)?;
     v.trim().parse::<u64>().ok().map(|s| Duration::from_secs(s.min(120)))
 }
 

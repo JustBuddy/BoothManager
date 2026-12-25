@@ -41,7 +41,7 @@ pub struct UpdateStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
@@ -67,27 +67,11 @@ pub struct SemVer {
     pub pre: Vec<PreId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// Variant order matters: numeric identifiers sort before alphanumeric ones.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PreId {
     Num(u64),
     Alpha(String),
-}
-
-impl Ord for PreId {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
-            (PreId::Num(_), PreId::Alpha(_)) => Ordering::Less,
-            (PreId::Alpha(_), PreId::Num(_)) => Ordering::Greater,
-            (PreId::Alpha(a), PreId::Alpha(b)) => a.cmp(b),
-        }
-    }
-}
-
-impl PartialOrd for PreId {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 impl Ord for SemVer {
@@ -110,9 +94,14 @@ impl PartialOrd for SemVer {
     }
 }
 
+fn strip_v(tag: &str) -> &str {
+    let tag = tag.trim();
+    tag.strip_prefix(['v', 'V']).unwrap_or(tag)
+}
+
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let s = raw.trim().strip_prefix(['v', 'V']).unwrap_or(raw.trim());
+        let s = strip_v(raw);
         let s = s.split('+').next()?;
         let (core, pre_str) = match s.split_once('-') {
             Some((c, p)) => (c, Some(p)),
@@ -125,22 +114,19 @@ impl SemVer {
         if parts.next().is_some() {
             return None;
         }
-        let mut pre = Vec::new();
-        if let Some(p) = pre_str {
-            if p.is_empty() {
-                return None;
+        let pre_id = |seg: &str| {
+            if seg.is_empty() {
+                None
+            } else if seg.chars().all(|c| c.is_ascii_digit()) {
+                seg.parse().ok().map(PreId::Num)
+            } else {
+                Some(PreId::Alpha(seg.to_string()))
             }
-            for seg in p.split('.') {
-                if seg.is_empty() {
-                    return None;
-                }
-                if seg.chars().all(|c| c.is_ascii_digit()) {
-                    pre.push(PreId::Num(seg.parse().ok()?));
-                } else {
-                    pre.push(PreId::Alpha(seg.to_string()));
-                }
-            }
-        }
+        };
+        let pre = match pre_str {
+            Some(p) => p.split('.').map(pre_id).collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         Some(SemVer { major, minor, patch, pre })
     }
 
@@ -185,8 +171,7 @@ fn pick_release<'a>(current: &str, releases: &'a [GhRelease]) -> Option<(String,
             if !allow_pre && (r.prerelease || sv.is_prerelease()) {
                 return None;
             }
-            let normalized = r.tag_name.trim().strip_prefix(['v', 'V']).unwrap_or(r.tag_name.trim()).to_string();
-            Some((sv, normalized, r))
+            Some((sv, strip_v(&r.tag_name).to_string(), r))
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, ver, r)| (ver, r))
@@ -194,14 +179,10 @@ fn pick_release<'a>(current: &str, releases: &'a [GhRelease]) -> Option<(String,
 
 /// Loads the cached check result from SQLite, re-evaluating `available` against the running version.
 pub fn load_cached(conn: &Connection) -> UpdateStatus {
-    let Some(raw) = kv_get(conn, KV_KEY) else {
+    let cached = kv_get(conn, KV_KEY).and_then(|raw| serde_json::from_str::<UpdateStatus>(&raw).ok());
+    let Some(mut st) = cached else {
         return UpdateStatus::default();
     };
-    let Ok(mut st) = serde_json::from_str::<UpdateStatus>(&raw) else {
-        return UpdateStatus::default();
-    };
-    st.checking = false;
-    st.last_error = None;
     st.available = st.latest.as_deref().is_some_and(|l| is_newer(env!("CARGO_PKG_VERSION"), l));
     st
 }
@@ -296,12 +277,7 @@ async fn fetch_latest(app: &AppRef) -> Result<Option<(String, GhRelease)>> {
     } else {
         vec![resp.json::<GhRelease>().await?]
     };
-    let Some((ver, picked)) = pick_release(env!("CARGO_PKG_VERSION"), &releases) else {
-        return Ok(None);
-    };
-    let tag = picked.tag_name.clone();
-    let owned = releases.into_iter().find(|r| r.tag_name == tag);
-    Ok(owned.map(|r| (ver, r)))
+    Ok(pick_release(env!("CARGO_PKG_VERSION"), &releases).map(|(ver, r)| (ver, r.clone())))
 }
 
 #[cfg(test)]

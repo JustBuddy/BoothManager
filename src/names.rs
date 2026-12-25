@@ -67,30 +67,20 @@ fn usable_latin(run: &str) -> Option<String> {
     if t.is_empty() || t.chars().count() > 40 || (t.len() <= 3 && t.bytes().any(|b| b.is_ascii_digit())) {
         return None;
     }
-    let mut meaningful = false;
-    let mut word_count = 0usize;
-    let mut w0 = "";
-    let mut w1 = "";
-    for w in t.split([' ', '-', '.']).filter(|w| !w.is_empty()) {
-        if word_count == 0 {
-            w0 = w;
-        } else if word_count == 1 {
-            w1 = w;
-        }
-        word_count += 1;
-        if !meaningful
-            && !w.bytes().all(|b| b.is_ascii_digit())
+    let words: Vec<&str> = t.split([' ', '-', '.']).filter(|w| !w.is_empty()).collect();
+    let meaningful = words.iter().any(|w| {
+        !w.bytes().all(|b| b.is_ascii_digit())
             && w.chars().filter(|c| c.is_alphabetic()).count() >= 2
             && !NOT_NAMES.iter().any(|n| n.eq_ignore_ascii_case(w))
-        {
-            meaningful = true;
-        }
-    }
+    });
     if !meaningful {
         return None;
     }
     // "Maki-Maki", "Komano Komano": the translation repeats the name.
-    let t = if word_count == 2 && w0.eq_ignore_ascii_case(w1) { w0 } else { t };
+    let t = match words[..] {
+        [first, second] if first.eq_ignore_ascii_case(second) => first,
+        _ => t,
+    };
     // "mao" -> "Mao"
     if t.chars().all(|c| !c.is_uppercase()) {
         let mut c = t.chars();
@@ -102,34 +92,22 @@ fn usable_latin(run: &str) -> Option<String> {
 /// Splits a title into pieces, quoted ones first, after removing noise.
 fn pieces(title: &str, noise: &Regex) -> (Vec<String>, Vec<String>) {
     let s = normalize(title);
-    let mut tags = Vec::new();
-    if s.contains('#') {
-        for m in HASHTAG.find_iter(&s) {
-            if let Some(c) = NAME_TAG.captures(m.as_str()) {
-                tags.push(c[1].to_string());
-            }
-        }
-    }
-    let s = if s.contains('#') { HASHTAG.replace_all(&s, " ") } else { s };
+    let tags = HASHTAG.find_iter(&s).filter_map(|m| NAME_TAG.captures(m.as_str())).map(|c| c[1].to_string()).collect();
+    let s = HASHTAG.replace_all(&s, " ");
     let s = EMOJI.replace_all(&s, " ");
     let s = VERSION.replace_all(&s, " ");
     let s = noise.replace_all(&s, " ");
     // "| 1.12 | DLC 1.1" style suffixes.
     let s = s.split('|').next().unwrap_or("");
-    let mut split = Vec::new();
-    for c in QUOTED.captures_iter(s) {
-        for piece in SEPARATORS.split(&c[1]) {
-            if !piece.is_empty() {
-                split.push(piece.to_string());
-            }
-        }
-    }
     let rest = QUOTED.replace_all(s, " / ");
-    for piece in SEPARATORS.split(&rest) {
-        if !piece.is_empty() {
-            split.push(piece.to_string());
-        }
-    }
+    let split = QUOTED
+        .captures_iter(s)
+        .filter_map(|c| c.get(1))
+        .flat_map(|quoted| SEPARATORS.split(quoted.as_str()))
+        .chain(SEPARATORS.split(&rest))
+        .filter(|piece| !piece.is_empty())
+        .map(str::to_string)
+        .collect();
     (split, tags)
 }
 
@@ -153,29 +131,18 @@ pub fn avatar_cached(name: &str, name_en: Option<&str>) -> Short {
 /// Finds the avatar's name in a Booth title (and its machine translation, if any).
 pub fn avatar(name: &str, name_en: Option<&str>) -> Short {
     let (parts, tags) = pieces(name, &NOISE_JA);
-    let mut short = Short::default();
-    for p in &parts {
-        if short.latin.is_none() {
-            short.latin = LATIN_RUN.find_iter(p).find_map(|m| usable_latin(m.as_str()));
-        }
-        if short.native.is_none() {
-            short.native = NATIVE_RUN
-                .find_iter(p)
-                .map(|m| m.as_str().trim_matches('・').to_string())
-                .find(|n| !n.is_empty() && !NOISE_JA.is_match(n));
-        }
-    }
-    // The creator's own romanization in a hashtag (#Lantine3D) beats a machine translation.
-    if short.latin.is_none() {
-        short.latin = tags.into_iter().find_map(|t| usable_latin(&t));
-    }
-    if short.latin.is_none() {
-        if let Some(en) = name_en {
-            let (parts, _) = pieces(en, &NOISE_EN);
-            short.latin = parts.iter().find_map(|p| LATIN_RUN.find_iter(p).find_map(|m| usable_latin(m.as_str())));
-        }
-    }
-    short
+    let latin = |parts: &[String]| parts.iter().find_map(|p| LATIN_RUN.find_iter(p).find_map(|m| usable_latin(m.as_str())));
+    let native = parts.iter().find_map(|p| {
+        NATIVE_RUN
+            .find_iter(p)
+            .map(|m| m.as_str().trim_matches('・').to_string())
+            .find(|n| !n.is_empty() && !NOISE_JA.is_match(n))
+    });
+    let latin = latin(&parts)
+        // The creator's own romanization in a hashtag (#Lantine3D) beats a machine translation.
+        .or_else(|| tags.into_iter().find_map(|t| usable_latin(&t)))
+        .or_else(|| latin(&pieces(name_en?, &NOISE_EN).0));
+    Short { latin, native }
 }
 
 #[cfg(test)]

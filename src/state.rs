@@ -207,7 +207,6 @@ impl App {
     }
 
     pub fn item_changed(&self, id: &str) {
-        self.counts_dirty.store(true, Ordering::Relaxed);
         self.emit("item", json!({ "id": id }));
         self.mark_status();
     }
@@ -280,6 +279,7 @@ impl App {
         let (items, updates, not_downloaded, failed, hidden) = if let Some(db) = db {
             self.counts_dirty.store(false, Ordering::Release);
             let fresh = {
+                let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
                 let (items, hidden): (i64, i64) = db
                     .query_row(
                         "SELECT COALESCE(SUM(CASE WHEN hidden=0 THEN 1 ELSE 0 END), 0),
@@ -289,25 +289,15 @@ impl App {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap_or((0, 0));
-                let updates: i64 = db
-                    .query_row(
-                        "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
-                         WHERE i.hidden=0 AND d.is_new=1 AND d.state NOT IN ('done','ignored') AND d.removed=0",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                let nd: i64 = db
-                    .query_row(
-                        "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
-                         WHERE i.hidden=0 AND d.state IN ('available','failed') AND d.removed=0",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                let failed: i64 = db
-                    .query_row("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0", [], |r| r.get(0))
-                    .unwrap_or(0);
+                let updates = count(
+                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                     WHERE i.hidden=0 AND d.is_new=1 AND d.state NOT IN ('done','ignored') AND d.removed=0",
+                );
+                let nd = count(
+                    "SELECT COUNT(DISTINCT d.item_id) FROM downloadables d JOIN items i ON i.id=d.item_id
+                     WHERE i.hidden=0 AND d.state IN ('available','failed') AND d.removed=0",
+                );
+                let failed = count("SELECT COUNT(*) FROM downloadables WHERE state='failed' AND removed=0");
                 (items, updates, nd, failed, hidden)
             };
             *self.counts_cache.lock().unwrap() = fresh;

@@ -62,41 +62,30 @@ pub fn shell_path(path: &Path) -> PathBuf {
         if let Some(rest) = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\?\unc\")) {
             return PathBuf::from(format!(r"\\{rest}"));
         }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
     }
-    abs
+    strip_verbatim_prefix(&abs).unwrap_or(abs)
 }
 
-/// True if `path` looks like a Windows UNC/network share path (`\\server\share` or `//server/share`).
-pub fn is_unc_path(path: &Path) -> bool {
-    if let Some(s) = path.to_str() {
-        if s.starts_with(r"\\") || s.starts_with("//") {
-            return true;
-        }
-    }
+fn has_unc_prefix(path: &Path) -> bool {
     matches!(
         path.components().next(),
         Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
     )
 }
 
+/// True if `path` looks like a Windows UNC/network share path (`\\server\share` or `//server/share`).
+pub fn is_unc_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|s| s.starts_with(r"\\") || s.starts_with("//")) || has_unc_prefix(path)
+}
+
 /// True if `path` is on a network share, including a drive letter mapped to one.
 /// SQLite's WAL shared memory and WebView2 profiles both stall badly over SMB.
 pub fn is_network_path(path: &Path) -> bool {
-    if is_unc_path(path) {
-        return true;
-    }
     // Canonicalizing resolves a mapped drive to `\\?\UNC\server\share\...`. Use the closest
     // existing ancestor so this also works for a file or folder that isn't created yet.
     // (Not `is_unc_path`: local canonical paths start with `\\?\C:\`, which its string check counts.)
-    path.ancestors().find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|c| {
-        matches!(
-            c.components().next(),
-            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
-        )
-    })
+    is_unc_path(path)
+        || path.ancestors().find_map(|a| std::fs::canonicalize(a).ok()).is_some_and(|c| has_unc_prefix(&c))
 }
 
 /// `%LOCALAPPDATA%\BoothManager`: state that must stay on a local disk when the library is on a network drive.

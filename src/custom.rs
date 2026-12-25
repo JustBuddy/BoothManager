@@ -1,6 +1,8 @@
 //! Custom items created in the app ("Add item" -> "Custom item"): a folder in `Assets/` with an
 //! `item_descriptor.json` (the BoothDownloader-web format), images next to it and files in `Binary/`.
 
+use crate::booth::{header, read_limited};
+use crate::external::is_http_url;
 use crate::items::is_image;
 use crate::state::AppRef;
 use anyhow::{bail, Context, Result};
@@ -11,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::AsyncWriteExt;
 
 static UPLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
-const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 30 * 1024 * 1024;
 
 fn slugify(s: &str, max: usize) -> String {
     let mut slug = String::new();
@@ -54,6 +56,14 @@ fn text(b: &Value, k: &str, max: usize) -> Option<String> {
     b.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(max).collect())
 }
 
+fn link(b: &Value, k: &str, not_http: &'static str) -> Result<Option<String>> {
+    let url = text(b, k, 2000);
+    if url.as_deref().is_some_and(|u| !is_http_url(u)) {
+        bail!(not_http);
+    }
+    Ok(url)
+}
+
 /// The descriptor fields the wizard edits. `null` means "not set" (removed from the file).
 fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
     let name = text(b, "name", 300).context("The item needs a name.")?;
@@ -62,12 +72,7 @@ fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| t.trim().chars().take(100).collect::<String>()).filter(|t| !t.is_empty()).take(100).collect())
         .unwrap_or_default();
-    let url = text(b, "url", 2000);
-    if let Some(u) = &url {
-        if !(u.starts_with("https://") || u.starts_with("http://")) {
-            bail!("The link has to start with https:// or http://");
-        }
-    }
+    let url = link(b, "url", "The link has to start with https:// or http://")?;
     let mut d = json!({
         "name": name,
         "author": text(b, "author", 200),
@@ -82,13 +87,7 @@ fn fields(b: &Value) -> Result<serde_json::Map<String, Value>> {
     .cloned()
     .unwrap_or_default();
     if b.get("shop_url").is_some() {
-        let su = text(b, "shop_url", 2000);
-        if let Some(u) = &su {
-            if !(u.starts_with("https://") || u.starts_with("http://")) {
-                bail!("The shop link has to start with https:// or http://");
-            }
-        }
-        d.insert("shop_url".into(), match su { Some(s) => Value::String(s), None => Value::Null });
+        d.insert("shop_url".into(), json!(link(b, "shop_url", "The shop link has to start with https:// or http://")?));
     }
     Ok(d)
 }
@@ -229,8 +228,7 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
         _ => bail!("kind must be image or file"),
     };
     tokio::fs::create_dir_all(&dir).await?;
-    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-    let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
+    let part = part_path(&dir, &name);
     let res: Result<u64> = async {
         let mut f = tokio::fs::File::create(&part).await?;
         let mut w = tokio::io::BufWriter::with_capacity(256 * 1024, &mut f);
@@ -265,18 +263,26 @@ pub async fn upload(app: &AppRef, id: &str, kind: &str, name: &str, index: Optio
             return Err(e);
         }
     };
-    let target = {
-        let (tmp, want) = (part.clone(), dir.join(&name));
-        // Never replaces an existing file; a different one with this name gets "name (n)".
-        match tokio::task::spawn_blocking(move || crate::fsx::place(&tmp, &want)).await? {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(e.into());
-            }
+    place_upload(part, dir.join(&name), size).await
+}
+
+/// Temporary file an incoming upload is written to, next to its final place.
+fn part_path(dir: &Path, name: &str) -> PathBuf {
+    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()))
+}
+
+/// Moves a finished upload into place and describes it for the UI.
+async fn place_upload(part: PathBuf, want: PathBuf, size: u64) -> Result<Value> {
+    let tmp = part.clone();
+    // Never replaces an existing file; a different one with this name gets "name (n)".
+    match tokio::task::spawn_blocking(move || crate::fsx::place(&tmp, &want)).await? {
+        Ok(t) => Ok(json!({ "name": t.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size })),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            Err(e.into())
         }
-    };
-    Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": size }))
+    }
 }
 
 /// Sniffs a supported image format from its header bytes (or Content-Type as fallback).
@@ -315,39 +321,17 @@ pub async fn download_image(app: &AppRef, id: &str, url: &str, index: u32) -> Re
     if !st.is_success() {
         bail!("Image host answered {st}.");
     }
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let mut bytes = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("Image download interrupted.")?;
-        if bytes.len() + chunk.len() > MAX_IMAGE_BYTES {
-            bail!("Image is larger than 30 MB.");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let ct = header(&resp, reqwest::header::CONTENT_TYPE).unwrap_or("").to_string();
+    let bytes = read_limited(resp, MAX_IMAGE_BYTES)
+        .await
+        .context("Image download interrupted.")?
+        .context("Image is larger than 30 MB.")?;
     let ext = detect_image_ext(&bytes, &ct).context("The downloaded file is not a supported image (JPG, PNG, WebP or GIF).")?;
     tokio::fs::create_dir_all(&dir).await?;
     let name = format!("image{index}.{ext}");
-    let seq = UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
-    let part = dir.join(format!(".{name}.{}.{seq}.upload", std::process::id()));
+    let part = part_path(&dir, &name);
     tokio::fs::write(&part, &bytes).await?;
-    let target = {
-        let (tmp, want) = (part.clone(), dir.join(&name));
-        // Never replaces an existing file; a different one with this name gets "name (n)".
-        match tokio::task::spawn_blocking(move || crate::fsx::place(&tmp, &want)).await? {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part).await;
-                return Err(e.into());
-            }
-        }
-    };
-    Ok(json!({ "name": target.file_name().map(|n| n.to_string_lossy().into_owned()), "size": bytes.len() }))
+    place_upload(part, dir.join(&name), bytes.len() as u64).await
 }
 
 /// Moves a file or folder to the Recycle Bin (Windows), so deleting an item can be undone. Returns Ok(false)

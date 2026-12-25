@@ -1,9 +1,10 @@
 //! Shop profiles: name, Booth subdomain, verified flag and icon, taken from Booth's item JSON
 //! (`shop` object). The icon is cached in the database so it shows offline.
 
+use crate::booth::{header, read_limited};
 use crate::db::now;
 use crate::state::AppRef;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -74,10 +75,7 @@ async fn fetch_icon(app: &AppRef, url: &str) -> Result<(Vec<u8>, String)> {
     if !resp.status().is_success() {
         anyhow::bail!("HTTP {}", resp.status());
     }
-    let mime = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let mime = header(&resp, reqwest::header::CONTENT_TYPE)
         .unwrap_or("")
         .split(';')
         .next()
@@ -90,14 +88,7 @@ async fn fetch_icon(app: &AppRef, url: &str) -> Result<(Vec<u8>, String)> {
     if resp.content_length().is_some_and(|n| n as usize > ICON_MAX) {
         anyhow::bail!("icon too large");
     }
-    let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        body.extend_from_slice(&chunk?);
-        if body.len() > ICON_MAX {
-            anyhow::bail!("icon too large");
-        }
-    }
+    let body = read_limited(resp, ICON_MAX).await?.context("icon too large")?;
     Ok((body, mime))
 }
 
@@ -111,11 +102,8 @@ pub async fn fetch_icons(app: AppRef) {
         ) else {
             return;
         };
-        let rows = st.query_map([now() - RETRY_SECS], |r| Ok((r.get(0)?, r.get(1)?)));
-        match rows {
-            Ok(rows) => rows.flatten().collect(),
-            Err(_) => return,
-        }
+        let Ok(rows) = st.query_map([now() - RETRY_SECS], |r| Ok((r.get(0)?, r.get(1)?))) else { return };
+        rows.flatten().collect()
     };
     if todo.is_empty() {
         return;
@@ -166,8 +154,7 @@ pub fn icon(conn: &Connection, subdomain: &str) -> Result<Option<(Vec<u8>, Strin
 
 /// URL of a cached shop icon. `src` (the icon's Booth URL) versions it, so a new icon gets a new URL.
 pub fn icon_path(subdomain: &str, src: &str) -> String {
-    // FNV-1a: stable across builds, unlike DefaultHasher.
-    let h = src.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let h = crate::items::fnv1a(src.bytes());
     format!("/shops/icon/{subdomain}?v={h:x}")
 }
 

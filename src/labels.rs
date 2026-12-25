@@ -149,7 +149,7 @@ pub fn reorder(conn: &Connection, ids: &[i64]) -> Result<()> {
 /// Adds and removes labels on many items at once. Unknown items and labels are skipped.
 /// Returns how many (item, label) pairs changed.
 pub fn assign(conn: &Connection, items: &[String], add: &[i64], remove: &[i64]) -> Result<usize> {
-    let known: HashMap<i64, ()> = list(conn)?.into_iter().map(|l| (l.id, ())).collect();
+    let known = positions(conn)?;
     let tx = conn.unchecked_transaction()?;
     let t = now();
     let mut n = 0;

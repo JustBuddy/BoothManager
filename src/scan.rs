@@ -77,32 +77,30 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
     // Stage 1: Bulk-preload all relevant DB state in one lock acquisition.
     let (db_items, mut db_files, mut db_dls, known_shops, unindexed) = {
         let db = app.db();
-        let mut items_map: HashMap<String, DbItem> = HashMap::new();
-        {
+        let items_map: HashMap<String, DbItem> = {
             let mut st = db.prepare(
                 "SELECT id, source, meta_at, images, image_bytes, thumb_src, missing_hid, first_download_at, shop_url, thumb_sig FROM items",
             )?;
-            let rows = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    DbItem {
-                        source: r.get(1)?,
-                        meta_at: r.get(2)?,
-                        images: r.get(3)?,
-                        image_bytes: r.get(4)?,
-                        thumb_src: r.get(5)?,
-                        thumb_sig: r.get(9)?,
-                        missing_hid: r.get(6)?,
-                        first_download_at: r.get(7)?,
-                        shop_url: r.get(8)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (id, item) = row?;
-                items_map.insert(id, item);
-            }
-        }
+            let v = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        DbItem {
+                            source: r.get(1)?,
+                            meta_at: r.get(2)?,
+                            images: r.get(3)?,
+                            image_bytes: r.get(4)?,
+                            thumb_src: r.get(5)?,
+                            thumb_sig: r.get(9)?,
+                            missing_hid: r.get(6)?,
+                            first_download_at: r.get(7)?,
+                            shop_url: r.get(8)?,
+                        },
+                    ))
+                })?
+                .collect::<Result<_, _>>()?;
+            v
+        };
         let mut files_map: HashMap<String, HashSet<(String, i64, i64)>> = HashMap::new();
         {
             let mut st = db.prepare("SELECT item_id, name, size, mtime FROM local_files")?;
@@ -125,16 +123,8 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                 dls_map.entry(item_id).or_default().push(dl);
             }
         }
-        let known_shops: HashSet<String> = {
-            let mut st = db.prepare("SELECT url FROM shops")?;
-            let v = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            v
-        };
-        let unindexed: HashSet<String> = {
-            let mut st = db.prepare("SELECT id FROM items WHERE id NOT IN (SELECT id FROM items_fts)")?;
-            let v = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            v
-        };
+        let known_shops = string_set(&db, "SELECT url FROM shops")?;
+        let unindexed = string_set(&db, "SELECT id FROM items WHERE id NOT IN (SELECT id FROM items_fts)")?;
         (items_map, files_map, dls_map, known_shops, unindexed)
     };
 
@@ -221,19 +211,14 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
     });
 
     // Stage 3: Apply only real diffs in a single SQLite transaction (0 writes on an unchanged library).
-    let mut needs_write: Vec<DiskScan> = Vec::new();
-    for ds in results.into_iter().flatten() {
-        let id = &ds.id;
-        let db_item = db_items.get(id);
-        let stored_files = db_files.get(id);
-        let dls = db_dls.get(id);
-        let must_reindex = unindexed.contains(id);
-
-        if is_unchanged(&ds, db_item, stored_files, dls, must_reindex) {
-            continue;
-        }
-        needs_write.push(ds);
-    }
+    let needs_write: Vec<DiskScan> = results
+        .into_iter()
+        .flatten()
+        .filter(|ds| {
+            let id = &ds.id;
+            !is_unchanged(ds, db_items.get(id), db_files.get(id), db_dls.get(id), unindexed.contains(id))
+        })
+        .collect();
 
     if !needs_write.is_empty() {
         let lang = app.lang();
@@ -330,13 +315,7 @@ fn scan_dir_fs(
         list_files(&bin, &bin, &mut files)?;
     }
 
-    let descriptor = if exists && has_descriptor {
-        std::fs::read_to_string(dir.join("item_descriptor.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-    } else {
-        None
-    };
+    let descriptor = if exists && has_descriptor { read_json(&dir.join("item_descriptor.json")) } else { None };
 
     let meta_missing = db_item.is_none_or(|i| i.meta_at.is_none());
     let shop_missing = db_item.is_some_and(|i| {
@@ -345,42 +324,14 @@ fn scan_dir_fs(
     });
     let needs_page_heal = dls.is_some_and(|list| list.iter().any(|d| d.4 && !d.5));
     let need_page = exists && booth_id.is_some() && has_page_json && (meta_missing || shop_missing || needs_page_heal);
+    let (page_raw, page_val) = if need_page { read_page(&dir) } else { (None, None) };
 
-    let (page_raw, page_val) = if need_page {
-        match std::fs::read_to_string(dir.join("_BoothPage.json")).ok() {
-            Some(raw) => {
-                let val = serde_json::from_str::<Value>(&raw).ok();
-                (Some(raw), val)
-            }
-            None => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-
-    let legacy_card = if exists && booth_id.is_some() && meta_missing && !has_page_json && has_legacy_card {
-        std::fs::read_to_string(dir.join("_BoothInnerHtmlList.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .and_then(|parts| {
-                let html = format!("<html><body><div>{}</div></body></html>", parts.join(""));
-                crate::library::parse_page(&html).cards.into_iter().find(|c| Some(c.item_id) == booth_id)
-            })
-    } else {
-        None
-    };
+    let legacy_card = booth_id
+        .filter(|_| exists && meta_missing && !has_page_json && has_legacy_card)
+        .and_then(|b| read_legacy_card(&dir, b));
 
     let need_created = db_item.is_none() || (!files.is_empty() && db_item.is_some_and(|i| i.first_download_at.is_none()));
-    let created = if exists && need_created {
-        std::fs::metadata(&dir)
-            .and_then(|m| m.created().or_else(|_| m.modified()))
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or_else(now)
-    } else {
-        0
-    };
+    let created = if exists && need_created { created_time(&dir) } else { 0 };
 
     Ok(DiskScan {
         id: id.to_string(),
@@ -396,6 +347,48 @@ fn scan_dir_fs(
         img_sigs,
         img_bytes,
     })
+}
+
+fn string_set(db: &rusqlite::Connection, sql: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut st = db.prepare(sql)?;
+    let v = st.query_map([], |r| r.get(0))?.collect();
+    v
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+/// The saved `_BoothPage.json`, as text and parsed.
+fn read_page(dir: &Path) -> (Option<String>, Option<Value>) {
+    let raw = std::fs::read_to_string(dir.join("_BoothPage.json")).ok();
+    let val = raw.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
+    (raw, val)
+}
+
+/// The library card BoothDownloader saved for `booth_id` because the item page was gone.
+fn read_legacy_card(dir: &Path, booth_id: u64) -> Option<crate::library::Card> {
+    let parts: Vec<String> = read_json(&dir.join("_BoothInnerHtmlList.json"))?;
+    let html = format!("<html><body><div>{}</div></body></html>", parts.join(""));
+    crate::library::parse_page(&html).cards.into_iter().find(|c| c.item_id == booth_id)
+}
+
+/// When the folder was created (or last changed), in Unix seconds; now if that can't be read.
+fn created_time(dir: &Path) -> i64 {
+    std::fs::metadata(dir)
+        .and_then(|m| m.created().or_else(|_| m.modified()))
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now)
+}
+
+/// The file names (as compared on this platform) that finished downloads already own.
+fn claimed_names(dls: &[DlRow]) -> HashSet<String> {
+    dls.iter()
+        .filter(|d| d.3 == "done")
+        .filter_map(|d| d.1.as_deref().map(norm_key))
+        .collect()
 }
 
 fn is_unchanged(
@@ -430,14 +423,7 @@ fn is_unchanged(
     // Check downloadables state against files on disk
     if let Some(dls) = dls {
         let present: HashSet<String> = ds.files.iter().map(|(n, _, _)| norm_key(n)).collect();
-        let mut claimed: HashSet<String> = HashSet::new();
-        for (_, filename, _, state, _, _) in dls {
-            if state == "done" {
-                if let Some(f) = filename {
-                    claimed.insert(norm_key(f));
-                }
-            }
-        }
+        let claimed = claimed_names(dls);
         for (_, filename, label, state, removed, _) in dls {
             match state.as_str() {
                 "done" => {
@@ -480,52 +466,95 @@ fn apply_scanned_item(
     must_reindex: bool,
 ) -> Result<bool> {
     let id = ds.id.as_str();
+    let known = db_item.map(|i| Known { source: &i.source, has_meta: i.meta_at.is_some(), missing_hid: i.missing_hid });
+    let Some(applied) = apply_metadata(tx, ds, known)? else { return Ok(false) };
+    apply_files(tx, ds, &stored, &dls)?;
+
+    // Update image_bytes & thumb_src from the already-read directory entries.
+    let images_raw: String = if applied.images_updated {
+        tx.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0)).unwrap_or_default()
+    } else {
+        db_item.map(|i| i.images.clone()).unwrap_or_default()
+    };
+    let remote: Vec<String> = if images_raw.len() > 2 { serde_json::from_str(&images_raw).unwrap_or_default() } else { Vec::new() };
+    let local = order_local_images(ds.img_present.clone(), &remote);
+    let src = local.first().cloned();
+    let sig = src.as_ref().and_then(|s| ds.img_sigs.get(s)).copied();
+    crate::items::write_cover(tx, id, ds.img_bytes as i64, src.as_deref(), sig)?;
+
+    Ok(must_reindex || applied.text_changed)
+}
+
+/// What the database already holds about an item folder that is being applied.
+struct Known<'a> {
+    source: &'a str,
+    has_meta: bool,
+    missing_hid: bool,
+}
+
+struct Applied {
+    /// Something that feeds the search index changed.
+    text_changed: bool,
+    /// The saved page was applied, so the image list in the database is new.
+    images_updated: bool,
+}
+
+/// Writes the item row and its metadata. `None` means the folder is gone and nothing else is to be done.
+fn apply_metadata(db: &rusqlite::Connection, ds: &DiskScan, known: Option<Known>) -> Result<Option<Applied>> {
+    let id = ds.id.as_str();
     if !ds.exists {
-        match db_item {
-            None => return Ok(false),
-            Some(item) if item.source == "local" || item.source == "custom" => {
-                tx.execute("UPDATE items SET hidden=1, missing_hid=1 WHERE id=? AND hidden=0", [id])?;
-                return Ok(false);
+        match &known {
+            None => return Ok(None),
+            Some(k) if k.source == "local" || k.source == "custom" => {
+                // Hidden, not deleted: links, labels, names and notes come back with the folder.
+                // Deleting for good is "Remove from library" / "Delete item".
+                db.execute("UPDATE items SET hidden=1, missing_hid=1 WHERE id=? AND hidden=0", [id])?;
+                return Ok(None);
             }
             _ => {}
         }
     }
-    if ds.exists && db_item.is_some_and(|i| i.missing_hid) {
-        tx.execute("UPDATE items SET hidden=0, missing_hid=0 WHERE id=? AND missing_hid=1", [id])?;
+    if ds.exists && known.as_ref().is_some_and(|k| k.missing_hid) {
+        // Its folder is back: undo the scan's own hiding (never one the user chose).
+        db.execute("UPDATE items SET hidden=0, missing_hid=0 WHERE id=? AND missing_hid=1", [id])?;
     }
-    if db_item.is_none() {
+    if known.is_none() {
         let source = if ds.descriptor.is_some() || ds.booth_id.is_none() { "custom" } else { "local" };
-        tx.execute(
+        db.execute(
             "INSERT INTO items(id, booth_id, source, name, added_at) VALUES(?,?,?,?,?)",
             params![id, ds.booth_id.map(|b| b as i64), source, id, ds.created],
         )?;
     }
-    let meta_missing = db_item.is_none_or(|i| i.meta_at.is_none());
+    let meta_missing = known.as_ref().is_none_or(|k| !k.has_meta);
     if !meta_missing {
+        // Shops missing from the table come from the saved page (applying it below records them too).
         if let Some(v) = &ds.page_val {
-            let _ = crate::shops::insert_from_json(tx, v);
+            let _ = crate::shops::insert_from_json(db, v);
         }
     }
-    let changes_before = tx.total_changes();
+    // Only the item's own text feeds the search index; a new row always needs one.
+    let changes_before = db.total_changes();
     let mut images_updated = false;
     if let Some(d) = &ds.descriptor {
-        apply_descriptor(tx, id, d)?;
-    } else if ds.booth_id.is_none() && db_item.is_none() {
-        tx.execute("UPDATE items SET meta_at=? WHERE id=?", params![now(), id])?;
+        apply_descriptor(db, id, d)?;
+    } else if ds.booth_id.is_none() && known.is_none() {
+        db.execute("UPDATE items SET meta_at=? WHERE id=?", params![now(), id])?;
     } else if meta_missing {
         if let Some(raw) = &ds.page_raw {
-            if apply_item_json(tx, id, raw).is_ok() {
-                tx.execute("UPDATE items SET meta_at=NULL WHERE id=?", [id])?;
+            if apply_item_json(db, id, raw).is_ok() {
+                // Metadata from disk, but still refresh from Booth on the next sync.
+                db.execute("UPDATE items SET meta_at=NULL WHERE id=?", [id])?;
                 images_updated = true;
             }
         } else if let Some(card) = &ds.legacy_card {
-            tx.execute(
+            // BoothDownloader saved the library card because the item page was gone.
+            db.execute(
                 "UPDATE items SET name=COALESCE(?2, name), shop_name=COALESCE(?3, shop_name),
                     card_thumb=COALESCE(?4, card_thumb), delisted=1 WHERE id=?1",
                 params![id, card.name, card.shop, card.thumb],
             )?;
             for (pos, (dl, label)) in card.downloads.iter().enumerate() {
-                tx.execute(
+                db.execute(
                     "INSERT INTO downloadables(id, item_id, label, first_seen, position) VALUES(?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET label=COALESCE(downloadables.label, excluded.label)",
                     params![dl, id, label, now(), pos as i64],
@@ -533,32 +562,32 @@ fn apply_scanned_item(
             }
         }
     } else if let Some(v) = &ds.page_val {
-        let _ = crate::items::sync_page_downloadables(tx, id, v, false);
+        // Keep free-variation downloadables from _BoothPage.json marked active across library syncs.
+        let _ = crate::items::sync_page_downloadables(db, id, v, false);
     }
+    // Local files don't feed the search index; everything above might.
+    let text_changed = known.is_none() || db.total_changes() != changes_before;
+    Ok(Some(Applied { text_changed, images_updated }))
+}
 
-    let text_changed = db_item.is_none() || tx.total_changes() != changes_before;
-
+/// Brings `local_files` (only the rows that differ from the disk) and the download states in line with the disk.
+fn apply_files(tx: &rusqlite::Connection, ds: &DiskScan, stored: &HashSet<(String, i64, i64)>, dls: &[DlRow]) -> Result<()> {
+    let id = ds.id.as_str();
     let on_disk: HashSet<(String, i64, i64)> = ds.files.iter().map(|(n, s, m)| (n.clone(), *s as i64, *m)).collect();
     for (name, _, _) in stored.difference(&on_disk) {
         tx.execute("DELETE FROM local_files WHERE item_id=? AND name=?", params![id, name])?;
     }
-    for (name, size, mtime) in on_disk.difference(&stored) {
+    for (name, size, mtime) in on_disk.difference(stored) {
         tx.execute(
             "INSERT OR REPLACE INTO local_files(item_id, name, size, mtime) VALUES(?,?,?,?)",
             params![id, name, size, mtime],
         )?;
     }
 
+    // Downloads whose file disappeared go back to "available" (or are pruned if removed from Booth).
     let present: HashMap<String, (&str, u64)> = ds.files.iter().map(|(n, s, _)| (norm_key(n), (n.as_str(), *s))).collect();
-    let mut claimed: HashSet<String> = HashSet::new();
-    for (_, filename, _, state, _, _) in &dls {
-        if state == "done" {
-            if let Some(f) = filename {
-                claimed.insert(norm_key(f));
-            }
-        }
-    }
-    for (dl_id, filename, label, state, removed, _) in &dls {
+    let mut claimed = claimed_names(dls);
+    for (dl_id, filename, label, state, removed, _) in dls {
         match state.as_str() {
             "done" => {
                 let ok = filename.as_deref().is_some_and(|f| present.contains_key(&norm_key(f)));
@@ -574,12 +603,15 @@ fn apply_scanned_item(
                 }
             }
             "available" | "failed" if !*removed => {
+                // Adopt a file that is already there (e.g. downloaded earlier by another tool).
                 let cand = filename.iter().chain(label.iter()).find_map(|n| {
                     let k = norm_key(n);
                     (!claimed.contains(&k)).then(|| present.get(&k).copied().map(|(actual, sz)| (k, actual, sz))).flatten()
                 });
                 if let Some((k, actual, size)) = cand {
                     tx.execute(
+                        // downloaded_at stays NULL: adopted files are not downloads and
+                        // must not flood the "Recently completed" list after an import.
                         "UPDATE downloadables SET state='done', filename=?2, size=COALESCE(size, ?3), bytes_done=?3, error=NULL,
                             is_new=0 WHERE id=?1",
                         params![dl_id, actual, size as i64],
@@ -590,27 +622,15 @@ fn apply_scanned_item(
             _ => {}
         }
     }
+    // Prune rows that Booth no longer offers and that have no local copy on disk.
     tx.execute(
         "DELETE FROM downloadables WHERE item_id=? AND removed=1 AND state NOT IN ('done','queued','downloading')",
         [id],
     )?;
-    if !ds.files.is_empty() && db_item.is_none_or(|i| i.first_download_at.is_none()) {
+    if !ds.files.is_empty() {
         tx.execute("UPDATE items SET first_download_at=?2 WHERE id=?1 AND first_download_at IS NULL", params![id, ds.created])?;
     }
-
-    // Update image_bytes & thumb_src from the already-read directory entries.
-    let images_raw: String = if images_updated {
-        tx.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0)).unwrap_or_default()
-    } else {
-        db_item.map(|i| i.images.clone()).unwrap_or_default()
-    };
-    let remote: Vec<String> = if images_raw.len() > 2 { serde_json::from_str(&images_raw).unwrap_or_default() } else { Vec::new() };
-    let local = order_local_images(ds.img_present.clone(), &remote);
-    let src = local.first().cloned();
-    let sig = src.as_ref().and_then(|s| ds.img_sigs.get(s)).copied();
-    crate::items::write_cover(tx, id, ds.img_bytes as i64, src.as_deref(), sig)?;
-
-    Ok(must_reindex || text_changed)
+    Ok(())
 }
 
 /// Nearly every folder that should exist is gone: the Assets folder is missing, not a few items.
@@ -686,194 +706,51 @@ fn scan_item_with(app: &AppRef, id: &str, do_reindex: bool) -> Result<()> {
     if exists {
         list_files(&dir.join("Binary"), &dir.join("Binary"), &mut files).context("item folder could not be read")?;
     }
-    let descriptor: Option<Value> = std::fs::read_to_string(dir.join("item_descriptor.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let page_json = if booth_id.is_some() { std::fs::read_to_string(dir.join("_BoothPage.json")).ok() } else { None };
-    let legacy_card = if booth_id.is_some() && page_json.is_none() {
-        std::fs::read_to_string(dir.join("_BoothInnerHtmlList.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-            .and_then(|parts| {
-                let html = format!("<html><body><div>{}</div></body></html>", parts.join(""));
-                crate::library::parse_page(&html).cards.into_iter().find(|c| Some(c.item_id) == booth_id)
-            })
-    } else {
-        None
+    let (page_raw, page_val) = if booth_id.is_some() { read_page(&dir) } else { (None, None) };
+    let ds = DiskScan {
+        id: id.to_string(),
+        exists,
+        booth_id,
+        files,
+        descriptor: read_json(&dir.join("item_descriptor.json")),
+        legacy_card: booth_id.filter(|_| page_raw.is_none()).and_then(|b| read_legacy_card(&dir, b)),
+        page_raw,
+        page_val,
+        created: created_time(&dir),
+        // Images are handled by `update_image_info` below.
+        img_present: Vec::new(),
+        img_sigs: HashMap::new(),
+        img_bytes: 0,
     };
-    let created = std::fs::metadata(&dir)
-        .and_then(|m| m.created().or_else(|_| m.modified()))
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_else(now);
 
     {
         let db = app.db();
-        let row: Option<(String, Option<i64>)> = db
-            .query_row("SELECT source, meta_at FROM items WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        let row: Option<(String, Option<i64>, bool)> = db
+            .query_row("SELECT source, meta_at, missing_hid FROM items WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-
-        if !exists {
-            match row {
-                None => return Ok(()),
-                Some((src, _)) if src == "local" || src == "custom" => {
-                    // Hidden, not deleted: links, labels, names and notes come back with the folder.
-                    // Deleting for good is "Remove from library" / "Delete item".
-                    db.execute("UPDATE items SET hidden=1, missing_hid=1 WHERE id=? AND hidden=0", [id])?;
-                    return Ok(());
-                }
-                _ => {}
-            }
+        let known = row.as_ref().map(|(source, meta_at, missing_hid)| Known {
+            source,
+            has_meta: meta_at.is_some(),
+            missing_hid: *missing_hid,
+        });
+        if apply_metadata(&db, &ds, known)?.is_none() {
+            return Ok(());
         }
 
-        if exists {
-            // Its folder is back: undo the scan's own hiding (never one the user chose).
-            db.execute("UPDATE items SET hidden=0, missing_hid=0 WHERE id=? AND missing_hid=1", [id])?;
-        }
-        if row.is_none() {
-            let source = if descriptor.is_some() || booth_id.is_none() { "custom" } else { "local" };
-            db.execute(
-                "INSERT INTO items(id, booth_id, source, name, added_at) VALUES(?,?,?,?,?)",
-                params![id, booth_id.map(|b| b as i64), source, id, created],
-            )?;
-        }
-        let page_val: Option<Value> = page_json.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
-        let meta_missing = row.as_ref().is_none_or(|(_, m)| m.is_none());
-        if !meta_missing {
-            // Shops missing from the table come from the saved page (applying it below records them too).
-            if let Some(v) = &page_val {
-                let _ = crate::shops::insert_from_json(&db, v);
-            }
-        }
-        // Only the item's own text feeds the search index; a new row always needs one.
-        let changes_before = db.total_changes();
-
-        if let Some(d) = &descriptor {
-            apply_descriptor(&db, id, d)?;
-        } else if booth_id.is_none() && row.is_none() {
-            db.execute("UPDATE items SET meta_at=? WHERE id=?", params![now(), id])?;
-        } else if meta_missing {
-            if let Some(raw) = &page_json {
-                if apply_item_json(&db, id, raw).is_ok() {
-                    // Metadata from disk, but still refresh from Booth on the next sync.
-                    db.execute("UPDATE items SET meta_at=NULL WHERE id=?", [id])?;
-                }
-            } else if let Some(card) = &legacy_card {
-                // BoothDownloader saved the library card because the item page was gone.
-                db.execute(
-                    "UPDATE items SET name=COALESCE(?2, name), shop_name=COALESCE(?3, shop_name),
-                        card_thumb=COALESCE(?4, card_thumb), delisted=1 WHERE id=?1",
-                    params![id, card.name, card.shop, card.thumb],
-                )?;
-                for (pos, (dl, label)) in card.downloads.iter().enumerate() {
-                    db.execute(
-                        "INSERT INTO downloadables(id, item_id, label, first_seen, position) VALUES(?,?,?,?,?)
-                         ON CONFLICT(id) DO UPDATE SET label=COALESCE(downloadables.label, excluded.label)",
-                        params![dl, id, label, now(), pos as i64],
-                    )?;
-                }
-            }
-        } else if let Some(v) = &page_val {
-            // Keep free-variation downloadables from _BoothPage.json marked active across library syncs.
-            let _ = crate::items::sync_page_downloadables(&db, id, v, false);
-        }
-
-        // Local files don't feed the search index; everything above might.
-        let _text_changed = row.is_none() || db.total_changes() != changes_before;
-
-        // Local files: only the rows that differ from the disk.
         let tx = db.unchecked_transaction()?;
         let stored: HashSet<(String, i64, i64)> = {
             let mut st = tx.prepare("SELECT name, size, mtime FROM local_files WHERE item_id=?")?;
             let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
             rows
         };
-        let on_disk: HashSet<(String, i64, i64)> = files.iter().map(|(n, s, m)| (n.clone(), *s as i64, *m)).collect();
-        for (name, _, _) in stored.difference(&on_disk) {
-            tx.execute("DELETE FROM local_files WHERE item_id=? AND name=?", params![id, name])?;
-        }
-        for (name, size, mtime) in on_disk.difference(&stored) {
-            tx.execute(
-                "INSERT OR REPLACE INTO local_files(item_id, name, size, mtime) VALUES(?,?,?,?)",
-                params![id, name, size, mtime],
-            )?;
-        }
-        let norm_key = |s: &str| -> String {
-            #[cfg(windows)]
-            {
-                s.to_ascii_lowercase()
-            }
-            #[cfg(not(windows))]
-            {
-                s.to_string()
-            }
-        };
-        let present: HashMap<String, (&str, u64)> = files.iter().map(|(n, s, _)| (norm_key(n), (n.as_str(), *s))).collect();
-
-        // Downloads whose file disappeared go back to "available" (or are pruned if removed from Booth).
-        type DlRow = (i64, Option<String>, Option<String>, String, bool);
         let dls: Vec<DlRow> = {
-            let mut st = tx.prepare("SELECT id, filename, label, state, removed FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
+            let mut st = tx.prepare("SELECT id, filename, label, state, removed, in_page FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
             let rows = st
-                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-        let mut claimed: HashSet<String> = HashSet::new();
-        for (_, filename, _, state, _) in &dls {
-            if state == "done" {
-                if let Some(f) = filename {
-                    claimed.insert(norm_key(f));
-                }
-            }
-        }
-        for (dl_id, filename, label, state, removed) in &dls {
-            match state.as_str() {
-                "done" => {
-                    let ok = filename.as_deref().is_some_and(|f| present.contains_key(&norm_key(f)));
-                    if !ok {
-                        if *removed {
-                            tx.execute("DELETE FROM downloadables WHERE id=?", [dl_id])?;
-                        } else {
-                            tx.execute(
-                                "UPDATE downloadables SET state='available', bytes_done=0, downloaded_at=NULL WHERE id=?",
-                                [dl_id],
-                            )?;
-                        }
-                    }
-                }
-                "available" | "failed" if !*removed => {
-                    // Adopt a file that is already there (e.g. downloaded earlier by another tool).
-                    let cand = filename
-                        .iter()
-                        .chain(label.iter())
-                        .find_map(|n| {
-                            let k = norm_key(n);
-                            (!claimed.contains(&k)).then(|| present.get(&k).copied().map(|(actual, sz)| (k, actual, sz))).flatten()
-                        });
-                    if let Some((k, actual, size)) = cand {
-                        tx.execute(
-                            // downloaded_at stays NULL: adopted files are not downloads and
-                            // must not flood the "Recently completed" list after an import.
-                            "UPDATE downloadables SET state='done', filename=?2, size=COALESCE(size, ?3), bytes_done=?3, error=NULL,
-                                is_new=0 WHERE id=?1",
-                            params![dl_id, actual, size as i64],
-                        )?;
-                        claimed.insert(k);
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Prune rows that Booth no longer offers and that have no local copy on disk.
-        tx.execute(
-            "DELETE FROM downloadables WHERE item_id=? AND removed=1 AND state NOT IN ('done','queued','downloading')",
-            [id],
-        )?;
-        if !files.is_empty() {
-            tx.execute("UPDATE items SET first_download_at=?2 WHERE id=?1 AND first_download_at IS NULL", params![id, created])?;
-        }
+        apply_files(&tx, &ds, &stored, &dls)?;
         tx.commit()?;
         if do_reindex {
             crate::db::reindex(&db, id, &app.lang())?;

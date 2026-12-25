@@ -86,7 +86,13 @@ pub fn adult_regex(keywords: &[String]) -> Option<Regex> {
     Regex::new(&format!("(?i){}", parts.join("|"))).ok()
 }
 
-const SUMMARY_SQL: &str = "
+fn summary_sql(ids: Option<&str>) -> String {
+    // With a set of ids (a `?n,...` list), every subquery is narrowed to them too, so nothing is grouped over the whole table.
+    let only = |clause: &str, col: &str| ids.map_or_else(String::new, |ph| format!("{clause} {col} IN ({ph})"));
+    let (by_item, labels, outer) = (only("WHERE", "item_id"), only("WHERE", "il.item_id"), only("WHERE", "i.id"));
+    let (by_src, by_dst) = (only("AND", "r.src"), only("AND", "r.dst"));
+    format!(
+        "
 SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
        i.thumb_src, i.thumb_v, i.card_thumb, i.images, i.accent, i.is_avatar, i.is_adult, i.price, i.wish_count,
        i.published_at, i.added_at, i.library_order, i.favorite, i.delisted,
@@ -100,18 +106,33 @@ FROM items i
 LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
 LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
 LEFT JOIN shops sh ON sh.url = i.shop_url
-LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files GROUP BY item_id) lf ON lf.item_id = i.id
+LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files {by_item} GROUP BY item_id) lf ON lf.item_id = i.id
 LEFT JOIN (SELECT item_id,
               SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,
               SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END) done,
               SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
               SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
-           FROM downloadables GROUP BY item_id) d ON d.item_id = i.id
-LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE j.hidden = 0 GROUP BY r.src) rs ON rs.src = i.id
-LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE j.hidden = 0 GROUP BY r.dst) rd ON rd.dst = i.id
+           FROM downloadables {by_item} GROUP BY item_id) d ON d.item_id = i.id
+LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE j.hidden = 0 {by_src} GROUP BY r.src) rs ON rs.src = i.id
+LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE j.hidden = 0 {by_dst} GROUP BY r.dst) rd ON rd.dst = i.id
 LEFT JOIN (SELECT il.item_id, group_concat(il.label_id, ',' ORDER BY l.position, l.id) lbls
-           FROM item_labels il JOIN labels l ON l.id = il.label_id GROUP BY il.item_id) il ON il.item_id = i.id
-";
+           FROM item_labels il JOIN labels l ON l.id = il.label_id {labels} GROUP BY il.item_id) il ON il.item_id = i.id
+{outer}
+"
+    )
+}
+
+/// A JSON array of strings stored in a column; anything else is an empty list.
+fn json_list(s: &str) -> Vec<String> {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// The first column of every row that can be read.
+fn column<C: FromIterator<String>>(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<C> {
+    let mut st = conn.prepare(sql)?;
+    let v = st.query_map(args, |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+    Ok(v)
+}
 
 fn is_gif_path(s: &str) -> bool {
     // Byte comparison: slicing the str could split a multi-byte character (`…画像`) and panic.
@@ -125,12 +146,7 @@ fn thumb_urls(id: &str, thumb_src: &Option<String>, v: i64, images: &str, card: 
         let anim = is_gif_path(src).then(|| format!("{}?v={v}", media_url(id, src)));
         return (thumb, anim);
     }
-    let first = if images.len() > 2 {
-        serde_json::from_str::<Vec<String>>(images).ok().and_then(|v| v.into_iter().next())
-    } else {
-        None
-    }
-    .or_else(|| card.clone());
+    let first = json_list(images).into_iter().next().or_else(|| card.clone());
     let anim = first.as_ref().filter(|u| is_gif_path(u)).cloned();
     (first, anim)
 }
@@ -162,10 +178,8 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
         } else {
             "partial"
         };
-        let tags_raw: String = r.get(28)?;
-        let tags: Vec<String> = if tags_raw.len() > 2 { serde_json::from_str(&tags_raw).unwrap_or_default() } else { Vec::new() };
-        let aliases_raw: String = r.get(29)?;
-        let aliases: Vec<String> = if aliases_raw.len() > 2 { serde_json::from_str(&aliases_raw).unwrap_or_default() } else { Vec::new() };
+        let tags = json_list(&r.get::<_, String>(28)?);
+        let aliases = json_list(&r.get::<_, String>(29)?);
         let thumb_v: i64 = r.get(8)?;
         let (thumb_url, thumb_anim_url) = thumb_urls(&id, &thumb_src, thumb_v, &images, &card);
         let source: String = r.get(2)?;
@@ -242,11 +256,7 @@ fn map_summary_rows(st: &mut rusqlite::Statement, args: &[&dyn rusqlite::ToSql],
 }
 
 pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Summary>> {
-    let sql = if where_sql.is_empty() {
-        std::borrow::Cow::Borrowed(SUMMARY_SQL)
-    } else {
-        std::borrow::Cow::Owned(format!("{SUMMARY_SQL} {where_sql}"))
-    };
+    let sql = format!("{} {where_sql}", summary_sql(None));
     let mut st = conn.prepare_cached(&sql)?;
     let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
     all_args.extend_from_slice(args);
@@ -255,51 +265,14 @@ pub fn summaries(conn: &Connection, lang: &str, adult: &Option<Regex>, where_sql
 
 /// Fetches summaries for a specific set of item IDs in one indexed query (no full-table GROUP BY scans).
 fn summaries_for_ids(conn: &Connection, lang: &str, adult: &Option<Regex>, ids: &[&str]) -> Result<HashMap<String, Summary>> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut uniq: Vec<&str> = Vec::with_capacity(ids.len());
     let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
-    for &id in ids {
-        if seen.insert(id) {
-            uniq.push(id);
-        }
-    }
+    let uniq: Vec<&str> = ids.iter().copied().filter(|id| seen.insert(id)).collect();
     let mut map = HashMap::with_capacity(uniq.len());
     for chunk in uniq.chunks(400) {
         let ph: String = (0..chunk.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT i.id, i.booth_id, i.source, i.name, tn.text, i.shop_name, ts.text,
-                    i.thumb_src, i.thumb_v, i.card_thumb, i.images, i.accent, i.is_avatar, i.is_adult, i.price, i.wish_count,
-                    i.published_at, i.added_at, i.library_order, i.favorite, i.delisted,
-                    COALESCE(lf.bytes, 0), COALESCE(lf.n, 0),
-                    COALESCE(d.total, 0), COALESCE(d.done, 0), COALESCE(d.active, 0), COALESCE(d.upd, 0),
-                    COALESCE(rs.n, 0) + COALESCE(rd.n, 0),
-                    i.tags, i.aliases, i.price_value, i.price_currency, i.image_bytes, i.display_name,
-                    (SELECT group_concat(il.label_id, ',' ORDER BY l.position, l.id)
-                       FROM item_labels il JOIN labels l ON l.id = il.label_id WHERE il.item_id = i.id),
-                    i.hidden, i.missing_hid, CASE WHEN sh.icon_src IS NOT NULL THEN sh.subdomain END, sh.icon_src
-             FROM items i
-             LEFT JOIN translations tn ON tn.src = i.name AND tn.lang = ?1
-             LEFT JOIN translations ts ON ts.src = i.shop_name AND ts.lang = ?1
-LEFT JOIN shops sh ON sh.url = i.shop_url
-             LEFT JOIN (SELECT item_id, SUM(size) bytes, COUNT(*) n FROM local_files WHERE item_id IN ({ph}) GROUP BY item_id) lf ON lf.item_id = i.id
-             LEFT JOIN (SELECT item_id,
-                           SUM(CASE WHEN state <> 'ignored' AND (removed = 0 OR state = 'done') THEN 1 ELSE 0 END) total,
-                           SUM(CASE WHEN state = 'done' THEN 1 ELSE 0 END) done,
-                           SUM(CASE WHEN state IN ('queued', 'downloading') THEN 1 ELSE 0 END) active,
-                           SUM(CASE WHEN is_new = 1 AND state NOT IN ('done', 'ignored') AND removed = 0 THEN 1 ELSE 0 END) upd
-                        FROM downloadables WHERE item_id IN ({ph}) GROUP BY item_id) d ON d.item_id = i.id
-             LEFT JOIN (SELECT r.src, COUNT(*) n FROM relations r JOIN items j ON j.id = r.dst WHERE r.src IN ({ph}) AND j.hidden = 0 GROUP BY r.src) rs ON rs.src = i.id
-             LEFT JOIN (SELECT r.dst, COUNT(*) n FROM relations r JOIN items j ON j.id = r.src WHERE r.dst IN ({ph}) AND j.hidden = 0 GROUP BY r.dst) rd ON rd.dst = i.id
-             WHERE i.id IN ({ph})"
-        );
-        let mut st = conn.prepare(&sql)?;
-        let mut all_args: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + chunk.len());
-        all_args.push(&lang);
-        for id in chunk {
-            all_args.push(id);
-        }
+        let mut st = conn.prepare(&summary_sql(Some(&ph)))?;
+        let mut all_args: Vec<&dyn rusqlite::ToSql> = vec![&lang];
+        all_args.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
         for s in map_summary_rows(&mut st, all_args.as_slice(), adult)? {
             map.insert(s.id.clone(), s);
         }
@@ -368,9 +341,12 @@ fn tokenize(q: &str) -> Vec<Term> {
 
 fn fts_ids(conn: &Connection, text: &str) -> Result<HashSet<String>> {
     let q = format!("\"{}\"", text.replace('"', "\"\""));
-    let mut st = conn.prepare("SELECT id FROM items_fts WHERE items_fts MATCH ?")?;
-    let v = st.query_map([q], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-    Ok(v)
+    Ok(column(conn, "SELECT id FROM items_fts WHERE items_fts MATCH ?", [q])?)
+}
+
+/// Whether the optional text contains `lowercase`, ignoring case.
+fn has(text: &Option<String>, lowercase: &str) -> bool {
+    text.as_deref().is_some_and(|s| s.to_lowercase().contains(lowercase))
 }
 
 pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Summary>> {
@@ -429,17 +405,13 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     for term in terms {
         let v = term.value.to_lowercase();
         let keep: Box<dyn Fn(&Summary) -> bool> = match term.key.as_deref() {
-            Some("shop" | "author") => Box::new(move |i: &Summary| {
-                i.shop_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-                    || i.shop_name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-            }),
-            Some("tag") => Box::new(move |i: &Summary| i.tags.iter().any(|t| t.to_lowercase() == v)
-                || i.tags.iter().any(|t| t.to_lowercase().contains(&v))),
+            Some("shop" | "author") => Box::new(move |i: &Summary| has(&i.shop_name, &v) || has(&i.shop_name_en, &v)),
+            Some("tag") => Box::new(move |i: &Summary| i.tags.iter().any(|t| t.to_lowercase().contains(&v))),
             Some("id") => Box::new(move |i: &Summary| i.id.to_lowercase() == v),
             Some("rel") => {
-                let mut set: HashSet<String> = HashSet::from([term.value.clone()]);
-                let mut st = db.prepare("SELECT src FROM relations WHERE dst=?1 UNION SELECT dst FROM relations WHERE src=?1")?;
-                set.extend(st.query_map([&term.value], |r| r.get::<_, String>(0))?.filter_map(|r| r.ok()));
+                let mut set: HashSet<String> =
+                    column(&db, "SELECT src FROM relations WHERE dst=?1 UNION SELECT dst FROM relations WHERE src=?1", [&term.value])?;
+                set.insert(term.value.clone());
                 Box::new(move |i: &Summary| set.contains(&i.id))
             }
             Some("label") => {
@@ -486,11 +458,7 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
                 } else {
                     Box::new(move |i: &Summary| {
                         i.name.to_lowercase().contains(&v)
-                            || i.name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-                            || i.display_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-                            || i.short_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-                            || i.shop_name.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
-                            || i.shop_name_en.as_deref().is_some_and(|s| s.to_lowercase().contains(&v))
+                            || [&i.name_en, &i.display_name, &i.short_name, &i.shop_name, &i.shop_name_en].into_iter().any(|s| has(s, &v))
                             || i.tags.iter().any(|t| t.to_lowercase().contains(&v))
                             || i.aliases.iter().any(|t| t.to_lowercase().contains(&v))
                             || i.id == v
@@ -536,22 +504,14 @@ pub fn filter_items(app: &AppRef, p: &HashMap<String, String>) -> Result<Vec<Sum
     if desc {
         items.reverse();
     }
-    if get("sort") == "label" {
-        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| !i.labels.is_empty());
-        a.extend(b);
-        items = a;
-    }
-    if get("sort") == "id" {
-        // keep non-Booth (custom/local) ids at the end in both directions
-        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.id.parse::<u64>().is_ok());
-        a.extend(b);
-        items = a;
-    }
-    if get("sort") == "library" || get("sort").is_empty() {
-        // keep unlisted (local/custom) items at the end in both directions
-        let (mut a, b): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| i.library_order.is_some());
-        a.extend(b);
-        items = a;
+    // Stable sorts, so the order above survives inside each half: these keep some items last in both directions.
+    match get("sort") {
+        "label" => items.sort_by_key(|i| i.labels.is_empty()),
+        // non-Booth (custom/local) ids
+        "id" => items.sort_by_key(|i| i.id.parse::<u64>().is_err()),
+        // unlisted (local/custom) items
+        "library" | "" => items.sort_by_key(|i| i.library_order.is_none()),
+        _ => {}
     }
     // Searching an avatar's name puts that avatar first, whatever the sort: an exact name match, then a name
     // that starts with the search, then any other avatar whose names contain every search word. Inside a rank
@@ -611,14 +571,8 @@ static QUEST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bquest\b|andr
 static MOCHI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)mochifitt|モチフィッタ").unwrap());
 
 fn mini_from_map(map: &HashMap<String, Summary>, ids: &[String]) -> Result<Vec<Value>> {
-    let mut out = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(s) = map.get(id) {
-            // Full summaries: related tiles get the same context menu as grid cards.
-            out.push(serde_json::to_value(s)?);
-        }
-    }
-    Ok(out)
+    // Full summaries: related tiles get the same context menu as grid cards.
+    Ok(ids.iter().filter_map(|id| map.get(id)).map(serde_json::to_value).collect::<Result<_, _>>()?)
 }
 
 pub fn downloadable_json(app: &AppRef, r: &rusqlite::Row, item_id: &str) -> rusqlite::Result<Value> {
@@ -656,7 +610,7 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
     let description_en = description.as_deref().and_then(|d| crate::db::translation(&db, d, &lang));
-    let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
+    let remote = json_list(&images);
 
     let downloadables: Vec<Value> = {
         let mut st = db.prepare("SELECT * FROM downloadables WHERE item_id=? ORDER BY removed, position, id")?;
@@ -681,19 +635,14 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
             .collect();
         v
     };
-    let col = |sql: &str| -> Result<Vec<String>> {
-        let mut st = db.prepare(sql)?;
-        let v = st.query_map([id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-        Ok(v)
-    };
-    let avatar_ids = col("SELECT r.dst FROM relations r JOIN items j ON j.id = r.dst WHERE r.src=? AND j.hidden=0")?;
-    let asset_ids = col("SELECT r.src FROM relations r JOIN items j ON j.id = r.src WHERE r.dst=? AND j.hidden=0")?;
+    let avatar_ids: Vec<String> = column(&db, "SELECT r.dst FROM relations r JOIN items j ON j.id = r.dst WHERE r.src=? AND j.hidden=0", [id])?;
+    let asset_ids: Vec<String> = column(&db, "SELECT r.src FROM relations r JOIN items j ON j.id = r.src WHERE r.dst=? AND j.hidden=0", [id])?;
     let shop_ids: Vec<String> = match &s.shop_name {
-        Some(shop) => {
-            let mut st = db.prepare("SELECT id FROM items WHERE shop_name=? AND id<>? AND hidden=0 ORDER BY COALESCE(library_order, 1e9) LIMIT 24")?;
-            let v = st.query_map(params![shop, id], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
-            v
-        }
+        Some(shop) => column(
+            &db,
+            "SELECT id FROM items WHERE shop_name=? AND id<>? AND hidden=0 ORDER BY COALESCE(library_order, 1e9) LIMIT 24",
+            params![shop, id],
+        )?,
         None => vec![],
     };
     let all_rel_ids: Vec<&str> = avatar_ids.iter().chain(asset_ids.iter()).chain(shop_ids.iter()).map(String::as_str).collect();
@@ -807,12 +756,8 @@ pub fn stats(app: &AppRef) -> Result<Value> {
                         shop_urls.entry(s).or_insert(u);
                     }
                 }
-                if tags_raw.len() > 2 {
-                    if let Ok(list) = serde_json::from_str::<Vec<String>>(&tags_raw) {
-                        for t in list {
-                            *tags.entry(t).or_default() += 1;
-                        }
-                    }
+                for t in json_list(&tags_raw) {
+                    *tags.entry(t).or_default() += 1;
                 }
             }
         }
@@ -828,9 +773,7 @@ pub fn stats(app: &AppRef) -> Result<Value> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
 
-        let mut shop_vec: Vec<(String, i64)> = shops.iter().map(|(k, &v)| (k.clone(), v)).collect();
-        shop_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        shop_vec.truncate(15);
+        let shop_vec = top(&shops, 15);
 
         let mut tr_st = db.prepare_cached("SELECT text FROM translations WHERE src=?1 AND lang=?2")?;
         let mut sh_st = db.prepare_cached("SELECT subdomain, icon_src FROM shops WHERE url=?1 AND icon_src IS NOT NULL")?;
@@ -850,9 +793,7 @@ pub fn stats(app: &AppRef) -> Result<Value> {
         (total_bytes, file_count, downloaded, top_shops)
     };
 
-    let mut tag_vec: Vec<(String, i64)> = tags.into_iter().collect();
-    tag_vec.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let top_tags: Vec<Value> = tag_vec.into_iter().take(30).map(|(name, count)| json!({"name": name, "count": count})).collect();
+    let top_tags = counts_json(&tags, 30);
 
     Ok(json!({
         "items": total_items,
@@ -881,16 +822,23 @@ pub fn facets(app: &AppRef) -> Result<Value> {
         if let Some(s) = shop {
             *shops.entry(s).or_default() += 1;
         }
-        for tag in serde_json::from_str::<Vec<String>>(&t).unwrap_or_default() {
+        for tag in json_list(&t) {
             *tags.entry(tag).or_default() += 1;
         }
     }
-    let sorted = |m: HashMap<String, i64>, n: usize| -> Vec<Value> {
-        let mut v: Vec<_> = m.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        v.into_iter().take(n).map(|(name, count)| json!({"name": name, "count": count})).collect()
-    };
-    Ok(json!({ "shops": sorted(shops, 100000), "tags": sorted(tags, 300) }))
+    Ok(json!({ "shops": counts_json(&shops, 100000), "tags": counts_json(&tags, 300) }))
+}
+
+/// The `n` most counted names; ties by name.
+fn top(counts: &HashMap<String, i64>, n: usize) -> Vec<(String, i64)> {
+    let mut v: Vec<(String, i64)> = counts.iter().map(|(k, &c)| (k.clone(), c)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
+fn counts_json(counts: &HashMap<String, i64>, n: usize) -> Vec<Value> {
+    top(counts, n).into_iter().map(|(name, count)| json!({"name": name, "count": count})).collect()
 }
 
 #[cfg(test)]

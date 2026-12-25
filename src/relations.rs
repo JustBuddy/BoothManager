@@ -141,19 +141,15 @@ fn add_user_term(av: &mut Avatar, raw: &str) {
 fn add_term(av: &mut Avatar, raw: &str) {
     let cleaned = NOISE.replace_all(raw, " ");
     let t = cleaned.trim().trim_matches(|c: char| !c.is_alphanumeric());
-    if has_cjk(t) {
-        if t.chars().count() >= 2 && !FORBIDDEN_JA.contains(&t) {
-            if is_hiragana_word(t) {
-                av.kana_words.insert(t.to_string());
-            } else {
-                av.cjk.insert(t.to_string());
-            }
-        }
+    if !usable(t) {
+        return;
+    }
+    if !has_cjk(t) {
+        av.latin.insert(norm(t));
+    } else if is_hiragana_word(t) {
+        av.kana_words.insert(t.to_string());
     } else {
-        let n = norm(t);
-        if n.len() > 2 && !n.split(' ').all(|w| FORBIDDEN.contains(&w) || w.len() <= 2) {
-            av.latin.insert(n);
-        }
+        av.cjk.insert(t.to_string());
     }
 }
 
@@ -266,40 +262,18 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
     }
 
     // Build single-pass Aho-Corasick automatons for multi-word Latin, CJK, and kana terms.
-    let (latin_multi_ac, latin_multi_owners): (Option<AhoCorasick>, Vec<Vec<usize>>) = if latin_multi_map.is_empty() {
-        (None, Vec::new())
-    } else {
-        let mut pats = Vec::with_capacity(latin_multi_map.len());
-        let mut owners = Vec::with_capacity(latin_multi_map.len());
-        for (p, o) in latin_multi_map {
-            pats.push(p);
-            owners.push(o);
-        }
-        (AhoCorasick::new(&pats).ok(), owners)
-    };
-    let (cjk_ac, cjk_owners): (Option<AhoCorasick>, Vec<Vec<usize>>) = if cjk_map.is_empty() {
-        (None, Vec::new())
-    } else {
-        let mut pats = Vec::with_capacity(cjk_map.len());
-        let mut owners = Vec::with_capacity(cjk_map.len());
-        for (p, o) in cjk_map {
-            pats.push(p);
-            owners.push(o);
-        }
-        (AhoCorasick::new(&pats).ok(), owners)
-    };
-    let (kana_ac, kana_meta): (Option<AhoCorasick>, Vec<(bool, Vec<usize>)>) = if kana_map.is_empty() {
-        (None, Vec::new())
-    } else {
-        let mut pats = Vec::with_capacity(kana_map.len());
-        let mut meta = Vec::with_capacity(kana_map.len());
-        for (p, o) in kana_map {
+    let (latin_multi_pats, latin_multi_owners): (Vec<String>, Vec<Vec<usize>>) = latin_multi_map.into_iter().unzip();
+    let latin_multi_ac = AhoCorasick::new(&latin_multi_pats).ok();
+    let (cjk_pats, cjk_owners): (Vec<String>, Vec<Vec<usize>>) = cjk_map.into_iter().unzip();
+    let cjk_ac = AhoCorasick::new(&cjk_pats).ok();
+    let (kana_pats, kana_meta): (Vec<String>, Vec<(bool, Vec<usize>)>) = kana_map
+        .into_iter()
+        .map(|(p, o)| {
             let hira = p.chars().all(is_hiragana);
-            pats.push(p);
-            meta.push((hira, o));
-        }
-        (AhoCorasick::new(&pats).ok(), meta)
-    };
+            (p, (hira, o))
+        })
+        .unzip();
+    let kana_ac = AhoCorasick::new(&kana_pats).ok();
     let body_ac = AhoCorasick::new(BODY_GROUPS).ok();
 
     let mut pairs: HashMap<(&str, &str), &'static str> = HashMap::new();
@@ -322,25 +296,9 @@ pub fn recompute(conn: &Connection, lang: &str) -> Result<usize> {
         // 2. Name heuristic (inverted index + Aho-Corasick, O(text_len) instead of O(avatars * terms)).
         ctx_raw.clear();
         ctx_raw.push_str(&r.name);
-        if let Some(en) = &r.name_en {
+        for part in r.name_en.iter().chain(&r.tags).chain(&r.variations).chain(&r.aliases).chain(&r.display_name) {
             ctx_raw.push(' ');
-            ctx_raw.push_str(en);
-        }
-        for t in &r.tags {
-            ctx_raw.push(' ');
-            ctx_raw.push_str(t);
-        }
-        for v in &r.variations {
-            ctx_raw.push(' ');
-            ctx_raw.push_str(v);
-        }
-        for a in &r.aliases {
-            ctx_raw.push(' ');
-            ctx_raw.push_str(a);
-        }
-        if let Some(d) = &r.display_name {
-            ctx_raw.push(' ');
-            ctx_raw.push_str(d);
+            ctx_raw.push_str(part);
         }
 
         let mut add_hit = |av_idx: usize| {

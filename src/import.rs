@@ -104,9 +104,7 @@ pub fn inspect(app: &AppRef, path: &str) -> Value {
         let existing = es
             .iter()
             .filter(|e| {
-                let id = match e {
-                    Entry::Dir(id, _) | Entry::Zip(id, _) => id,
-                };
+                let (Entry::Dir(id, _) | Entry::Zip(id, _)) = e;
                 app.paths.item_dir(id).exists()
             })
             .count();
@@ -140,11 +138,9 @@ pub fn start(app: &AppRef, path: &str, mode: Mode) -> Result<bool> {
     let app2 = app.clone();
     tokio::spawn(async move {
         let a = app2.clone();
-        let res = tokio::task::spawn_blocking(move || run(&a, &out, mode)).await;
-        let res = match res {
-            Ok(r) => r,
-            Err(e) => Err(anyhow::anyhow!("import crashed: {e}")),
-        };
+        let res = tokio::task::spawn_blocking(move || run(&a, &out, mode))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("import crashed: {e}")));
         {
             let mut s = app2.sync.lock().unwrap();
             s.running = false;

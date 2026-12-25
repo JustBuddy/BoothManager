@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 static ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"booth\.pm(?:/[\w-]+)?/items/(\d+)").unwrap());
-static DL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"booth\.pm/downloadables/(\d+)").unwrap());
+pub(crate) static DL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"booth\.pm/downloadables/(\d+)").unwrap());
 static THUMB_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/i/(\d+)/").unwrap());
 static PAGE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[?&](?:amp;)?page=(\d+)").unwrap());
 static FILENAME_RE: LazyLock<Regex> =
@@ -43,16 +43,15 @@ pub struct Page {
 
 /// Text of an element with whitespace collapsed; text nodes are joined without separators
 /// when they are adjacent inline fragments (e.g. `<span>name</span><span>.zip</span>`).
-fn text_of(el: &ElementRef) -> String {
-    let parts: Vec<&str> = el.text().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
-    parts.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+pub(crate) fn text_of(el: &ElementRef) -> String {
+    el.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn text_tight(el: &ElementRef) -> String {
     el.text().map(|t| t.trim()).collect::<String>()
 }
 
-fn attr_values<'a>(el: &'a ElementRef) -> impl Iterator<Item = &'a str> {
+fn attr_values(el: ElementRef<'_>) -> impl Iterator<Item = &str> {
     el.value().attrs().map(|(_, v)| v)
 }
 
@@ -64,7 +63,7 @@ fn dl_ids_in(html: &str) -> BTreeSet<i64> {
 fn count_dl_ids_in_el(root: &ElementRef, limit: usize) -> usize {
     let mut found = HashSet::new();
     for el in std::iter::once(*root).chain(root.descendants().filter_map(ElementRef::wrap)) {
-        for v in attr_values(&el) {
+        for v in attr_values(el) {
             if !v.contains("downloadables/") {
                 continue;
             }
@@ -124,86 +123,49 @@ pub fn merge_card(cards: &mut Vec<Card>, card: Card) {
     }
 }
 
+/// The outermost ancestor of `el` below `<body>` up to which every step still satisfies `belongs`.
+fn widest_ancestor<'a>(el: ElementRef<'a>, belongs: impl Fn(&ElementRef<'a>) -> bool) -> Option<ElementRef<'a>> {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .take_while(|anc| !matches!(anc.value().name(), "body" | "html") && belongs(anc))
+        .last()
+}
+
 /// Walks up from each anchor while the ancestor still belongs to exactly one card.
 fn find_containers(doc: &Html) -> Vec<ElementRef<'_>> {
-    let mut out: Vec<ElementRef> = Vec::new();
-    let mut seen = HashSet::new();
     let thumbs: Vec<ElementRef> = doc.select(&SEL_THUMB_IMG).collect();
-
-    if !thumbs.is_empty() {
-        for t in thumbs {
-            let mut best = None;
-            for anc in t.ancestors().filter_map(ElementRef::wrap) {
-                if matches!(anc.value().name(), "body" | "html") {
-                    break;
-                }
-                let thumb_n = anc
-                    .descendants()
-                    .filter_map(ElementRef::wrap)
-                    .filter(|e| e.value().classes().any(|c| c == THUMB_CLASS))
-                    .take(2)
-                    .count();
-                if thumb_n == 1 {
-                    best = Some(anc);
-                } else {
-                    break;
-                }
-            }
-            if let Some(b) = best {
-                if seen.insert(b.id()) {
-                    out.push(b);
-                }
-            }
-        }
-        return out;
-    }
-
-    // Fallback (layout without the thumbnail class): BoothDownloader's approach from item links.
-    for a in doc.select(&SEL_A_HREF) {
-        let Some(id) = a.value().attr("href").and_then(|h| ITEM_RE.captures(h)).map(|c| c[1].to_string()) else {
-            continue;
+    let cards: Vec<ElementRef> = if !thumbs.is_empty() {
+        let one_thumb = |anc: &ElementRef| {
+            let thumbs_inside = anc
+                .descendants()
+                .filter_map(ElementRef::wrap)
+                .filter(|e| e.value().classes().any(|c| c == THUMB_CLASS));
+            thumbs_inside.take(2).count() == 1
         };
-        let mut best = None;
-        for anc in a.ancestors().filter_map(ElementRef::wrap) {
-            if matches!(anc.value().name(), "body" | "html") {
-                break;
-            }
-            let mut only_this = true;
-            let mut has_this = false;
-            for el in anc.descendants().filter_map(ElementRef::wrap) {
-                for v in attr_values(&el) {
-                    if !v.contains("/items/") {
-                        continue;
-                    }
-                    for c in ITEM_RE.captures_iter(v) {
-                        if c[1] == id {
+        thumbs.into_iter().filter_map(|t| widest_ancestor(t, one_thumb)).collect()
+    } else {
+        // Fallback (layout without the thumbnail class): BoothDownloader's approach from item links.
+        doc.select(&SEL_A_HREF)
+            .filter_map(|a| {
+                let id = ITEM_RE.captures(a.value().attr("href")?)?[1].to_string();
+                widest_ancestor(a, |anc| {
+                    let mut has_this = false;
+                    anc.descendants()
+                        .filter_map(ElementRef::wrap)
+                        .flat_map(attr_values)
+                        .filter(|v| v.contains("/items/"))
+                        .flat_map(|v| ITEM_RE.captures_iter(v))
+                        .all(|c| {
                             has_this = true;
-                        } else {
-                            only_this = false;
-                            break;
-                        }
-                    }
-                    if !only_this {
-                        break;
-                    }
-                }
-                if !only_this {
-                    break;
-                }
-            }
-            if has_this && only_this {
-                best = Some(anc);
-            } else {
-                break;
-            }
-        }
-        if let Some(b) = best {
-            if seen.insert(b.id()) {
-                out.push(b);
-            }
-        }
-    }
-    out
+                            c[1] == id
+                        })
+                        && has_this
+                })
+            })
+            .collect()
+    };
+    let mut seen = HashSet::new();
+    cards.into_iter().filter(|c| seen.insert(c.id())).collect()
 }
 
 fn parse_card(card: &ElementRef) -> Option<Card> {
@@ -244,40 +206,31 @@ fn parse_card(card: &ElementRef) -> Option<Card> {
     }
 
     // Shop: a link to <shop>.booth.pm.
-    let mut shop = None;
-    for a in card.select(&SEL_A_HREF) {
-        let href = a.value().attr("href").unwrap_or("");
-        if let Ok(u) = url::Url::parse(href) {
-            if let Some(h) = u.host_str() {
-                if h.ends_with(".booth.pm") && !matches!(h, "accounts.booth.pm" | "www.booth.pm" | "manage.booth.pm") {
-                    let t = text_of(&a);
-                    if !t.is_empty() {
-                        shop = Some(t);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if shop.is_none() {
-        shop = card
-            .select(&SEL_GRAY)
-            .map(|e| text_of(&e))
-            .find(|t| !t.is_empty());
-    }
+    let links_to_shop = |a: &ElementRef| {
+        let url = a.value().attr("href").and_then(|href| url::Url::parse(href).ok());
+        url.as_ref().and_then(|u| u.host_str()).is_some_and(|h| {
+            h.ends_with(".booth.pm") && !matches!(h, "accounts.booth.pm" | "www.booth.pm" | "manage.booth.pm")
+        })
+    };
+    let shop = card
+        .select(&SEL_A_HREF)
+        .filter(links_to_shop)
+        .map(|a| text_of(&a))
+        .find(|t| !t.is_empty())
+        .or_else(|| card.select(&SEL_GRAY).map(|e| text_of(&e)).find(|t| !t.is_empty()));
 
     // Downloadables, in document order.
     let mut downloads: Vec<(i64, Option<String>)> = Vec::new();
     let mut seen = HashSet::new();
     for el in card.descendants().filter_map(ElementRef::wrap) {
-        let Some(id) = attr_values(&el)
+        let Some(id) = attr_values(el)
             .filter(|v| !v.contains("/deeplink"))
             .find_map(|v| DL_RE.captures(v).and_then(|c| c[1].parse::<i64>().ok()))
         else {
             continue;
         };
         if seen.insert(id) {
-            downloads.push((id, file_label(&el, id, card)));
+            downloads.push((id, file_label(&el, card)));
         }
     }
     // Anything only mentioned in embedded JSON attributes etc.
@@ -298,7 +251,7 @@ fn is_filename(t: &str) -> bool {
 }
 
 /// Finds the file name shown next to a download button.
-fn file_label(anchor: &ElementRef, id: i64, card: &ElementRef) -> Option<String> {
+fn file_label(anchor: &ElementRef, card: &ElementRef) -> Option<String> {
     let mut prev = *anchor;
     for anc in anchor.ancestors().filter_map(ElementRef::wrap) {
         if count_dl_ids_in_el(&anc, 2) <= 1 {
@@ -322,7 +275,6 @@ fn file_label(anchor: &ElementRef, id: i64, card: &ElementRef) -> Option<String>
         }
         prev = anc;
     }
-    let _ = id;
     None
 }
 

@@ -376,23 +376,25 @@ function backdropClose(o, fn) {
 }
 
 let dlgUid = 0;
+// Shows `dlg` in its own overlay; `close` handles Esc and presses on the backdrop. Returns the function that removes it.
+function openDialog(dlg, close) {
+  const ov = makeOverlay('confirm-ov');
+  const layer = { lock: true, root: dlg, close };
+  ov.append(dlg);
+  backdropClose(ov, close);
+  pushLayer(layer); showOv(ov);
+  return () => { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); };
+}
 function confirmDialog(title, message, okText = 'Confirm', danger = false) {
   return new Promise((resolve) => {
-    const ov = makeOverlay('confirm-ov');
     const uid = ++dlgUid;
     const tid = 'dlg-t-' + uid, mid = 'dlg-m-' + uid;
+    const finish = (v) => { hide(); resolve(v); };
     const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', onclick: () => finish(true), text: okText });
-    const dlg = h('div', { class: 'dialog confirm', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': tid, 'aria-describedby': mid, tabindex: '-1' },
+    const hide = openDialog(h('div', { class: 'dialog confirm', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': tid, 'aria-describedby': mid, tabindex: '-1' },
       h('h3', { id: tid, text: title }), h('p', { id: mid, text: message }),
       h('div', { class: 'row end' },
-        h('button', { class: 'btn', type: 'button', onclick: () => finish(false), text: 'Cancel' }), ok));
-    const layer = { lock: true, root: dlg, close: () => finish(false) };
-    function finish(v) {
-      removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); resolve(v);
-    }
-    ov.append(dlg);
-    backdropClose(ov, () => finish(false));
-    pushLayer(layer); showOv(ov);
+        h('button', { class: 'btn', type: 'button', onclick: () => finish(false), text: 'Cancel' }), ok)), () => finish(false));
     setTimeout(() => ok.focus(), 30);
   });
 }
@@ -400,10 +402,9 @@ function confirmDialog(title, message, okText = 'Confirm', danger = false) {
 // Simple popover anchored below a trigger inside a position:relative wrapper.
 let openPop = null;
 let popDismissedAt = 0;
+const resetPop = (pop) => Object.assign(pop.style, { right: '', left: '', maxHeight: '' });
 function clampPop(pop, trigger = openPop?.trigger) {
-  pop.style.right = '';
-  pop.style.left = '';
-  pop.style.maxHeight = '';
+  resetPop(pop);
   if (pop === el.filtPop && trigger && pop.offsetParent) {
     const pr = pop.offsetParent.getBoundingClientRect();
     const tr = trigger.getBoundingClientRect();
@@ -442,9 +443,7 @@ function closePop(restoreFocus = false) {
   const done = () => {
     o.pop.classList.remove('closing');
     o.pop.hidden = true;
-    o.pop.style.right = '';
-    o.pop.style.left = '';
-    o.pop.style.maxHeight = '';
+    resetPop(o.pop);
     o.onClose?.();
   };
   if (o.onClose) {
@@ -929,48 +928,33 @@ function customStoreLabel(url) {
 }
 
 function openAddItem() {
-  const ov = makeOverlay('confirm-ov');
   let busy = false;
-  function finish() { if (busy) return; removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
+  const finish = () => { if (!busy) hide(); };
   const input = h('input', { type: 'text', class: 'in', placeholder: 'Booth, Gumroad, Jinxxy, or Payhip link', 'aria-label': 'Item link', autocomplete: 'off', spellcheck: 'false' });
   const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
   const go = h('button', { class: 'btn primary', type: 'button', onclick: () => submit() }, icon('plus'), h('span', { text: 'Add' }));
   const cancel = h('button', { class: 'btn', type: 'button', onclick: () => finish(), text: 'Cancel' });
   const closeBtn = h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: () => finish() }, icon('x'));
   const say = (text, err) => { msg.className = 'form-msg' + (err ? ' err' : ''); msg.textContent = text; };
+  const setBusy = (v) => { busy = go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = v; };
   async function submit() {
     const v = input.value.trim();
     if (!v) { input.focus(); return; }
     const isBooth = /^\d+$/.test(v) || BOOTH_ADD_RE.test(v);
     const extStore = isBooth ? null : detectExternalStore(v);
     if (!isBooth && !extStore) { say('Paste a Booth, Gumroad, Jinxxy, or Payhip item link.', true); input.focus(); return; }
-    busy = true; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = true;
-    if (isBooth) {
-      say('Fetching the item from Booth...');
-      try {
-        const r = await post('/api/items/add', { url: v }, { quiet: true });
-        busy = false; finish();
-        if (r.existing) toast('info', 'That item is already in your library.');
-        else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
-        openItem(r.id);
-      } catch (e) {
-        busy = false; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = false;
-        say(e.message, true); input.focus();
-      }
-      return;
-    }
-    say(extStore === 'Payhip' ? 'Fetching from Payhip (a verification window may open)...' : `Fetching details from ${extStore}...`);
+    setBusy(true);
+    say(isBooth ? 'Fetching the item from Booth...'
+      : extStore === 'Payhip' ? 'Fetching from Payhip (a verification window may open)...' : `Fetching details from ${extStore}...`);
     try {
-      const r = await post('/api/custom/fetch', { url: v }, { quiet: true });
+      const r = await post(isBooth ? '/api/items/add' : '/api/custom/fetch', { url: v }, { quiet: true });
       busy = false; finish();
-      if (r.existing) {
-        toast('info', 'That item is already in your library.');
-        openItem(r.id);
-      } else {
-        openCustomWizard(null, r);
-      }
+      if (!isBooth && !r.existing) { openCustomWizard(null, r); return; }
+      if (r.existing) toast('info', 'That item is already in your library.');
+      else toast('success', `Added "${itemName(r)}"` + (r.queued ? `, downloading ${plural(r.queued, 'file', 'files')}.` : '.'));
+      openItem(r.id);
     } catch (e) {
-      busy = false; go.disabled = input.disabled = cancel.disabled = closeBtn.disabled = false;
+      setBusy(false);
       say(e.message, true); input.focus();
     }
   }
@@ -985,15 +969,13 @@ function openAddItem() {
     input, msg,
     h('p', { class: 'muted small', text: 'Have something from elsewhere? Choose Custom item to enter your own name, images and files.' }),
     h('div', { class: 'row end' }, cancel, go));
-  const layer = { lock: true, root: dlg, close: () => finish() };
-  ov.append(dlg);
-  backdropClose(ov, () => finish());
-  pushLayer(layer); showOv(ov);
+  const hide = openDialog(dlg, finish);
   setTimeout(() => input.focus(), 30);
 }
 
 /* ---------- custom items: create / edit wizard ---------- */
 const IMG_EXT = /\.(jpe?g|png|webp|gif)$/i;
+const cancelError = () => Object.assign(new Error('Cancelled.'), { cancelled: true });
 // Sends one file to a custom item with upload progress (fetch has none). Resolves with the server's answer.
 function uploadToItem(id, kind, file, index, onProgress) {
   const xhr = new XMLHttpRequest();
@@ -1010,7 +992,7 @@ function uploadToItem(id, kind, file, index, onProgress) {
       else reject(new Error(r?.error || `Upload of ${file.name} failed (${xhr.status}).`));
     };
     xhr.onerror = () => reject(new Error(`Upload of ${file.name} failed.`));
-    xhr.onabort = () => reject(Object.assign(new Error('Cancelled.'), { cancelled: true }));
+    xhr.onabort = () => reject(cancelError());
     xhr.send(file);
   });
   p.abort = () => xhr.abort();
@@ -1057,14 +1039,13 @@ async function openCustomWizard(edit = null, prefetched = null) {
   let createdId = null; // set once the item exists, so a retry after a failed upload updates it instead
   const blobs = [];
 
-  const ov = makeOverlay('confirm-ov');
   let busy = false;
   let current = null; // running upload (abortable)
   let cancelled = false;
-  const layer = { lock: true, close: () => close() };
+  let hide = null;
   function close(force) {
     if (busy && !force) return;
-    removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260);
+    hide();
     blobs.forEach((u) => URL.revokeObjectURL(u));
   }
   const steps = ['Details', 'Images', 'Files', isEdit ? 'Save' : 'Review'];
@@ -1239,67 +1220,54 @@ async function openCustomWizard(edit = null, prefetched = null) {
       // image's name would show the old picture from the browser cache.
       const num = (n) => +(/^image(\d+)\./i.exec(n)?.[1] || 0);
       let idx = Math.max(0, ...imgs.filter((x) => !x.file && !x.remoteUrl).map((x) => num(x.name)), ...removed.images.map(num));
-      while (removed.images.length) {
-        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
-        await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'image', name: removed.images[0] }, { quiet: true });
-        removed.images.shift();
-      }
-      while (removed.files.length) {
-        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
-        await post(`/api/custom/${ipath(id)}/remove-file`, { kind: 'file', name: removed.files[0] }, { quiet: true });
-        removed.files.shift();
-      }
-      let remoteDone = 0;
-      for (const entry of pendingImgs) {
-        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
-        const index = ++idx;
-        if (entry.remoteUrl) {
-          remoteDone++;
-          status(`Downloading image ${remoteDone} of ${remoteTotal}...`, remoteDone - 1, remoteTotal);
-          const ac = new AbortController();
-          current = { abort: () => ac.abort() };
-          try {
-            const dl = await post(`/api/custom/${ipath(id)}/fetch-image`, { url: entry.remoteUrl, index }, { quiet: true, signal: ac.signal });
-            delete entry.remoteUrl;
-            entry.name = dl?.name || entry.name;
-          } catch (err) {
-            if (cancelled || err?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { cancelled: true });
-            skippedImgs++;
-          } finally {
-            current = null;
-          }
-          setBar(progBar, remoteDone, remoteTotal);
-        } else if (entry.file) {
-          const base = sent;
-          const file = entry.file;
-          status(`Copying ${file.name} (${fmtBytes(file.size)})...`);
-          current = uploadToItem(id, 'image', file, index, (n) => { sent = base + n; setBar(progBar, sent, total); });
-          const up = await current;
-          delete entry.file;
-          entry.name = up?.name || entry.name;
-          sent = base + file.size;
-        }
-      }
-      for (const entry of newFiles) {
-        if (cancelled) throw Object.assign(new Error('Cancelled.'), { cancelled: true });
+      const checkStop = () => { if (cancelled) throw cancelError(); };
+      const copyFile = async (entry, kind, index) => {
         const base = sent;
         const file = entry.file;
         status(`Copying ${file.name} (${fmtBytes(file.size)})...`);
-        current = uploadToItem(id, 'file', file, null, (n) => { sent = base + n; setBar(progBar, sent, total); });
+        current = uploadToItem(id, kind, file, index, (n) => { sent = base + n; setBar(progBar, sent, total); });
         const up = await current;
         // Arrived: from now on it counts as an existing file (a retry won't send it again).
         delete entry.file;
         entry.name = up?.name || entry.name;
         sent = base + file.size;
+      };
+      for (const [kind, names] of [['image', removed.images], ['file', removed.files]]) {
+        while (names.length) {
+          checkStop();
+          await post(`/api/custom/${ipath(id)}/remove-file`, { kind, name: names[0] }, { quiet: true });
+          names.shift();
+        }
       }
+      let remoteDone = 0;
+      for (const entry of pendingImgs) {
+        checkStop();
+        const index = ++idx;
+        if (entry.file) { await copyFile(entry, 'image', index); continue; }
+        remoteDone++;
+        status(`Downloading image ${remoteDone} of ${remoteTotal}...`, remoteDone - 1, remoteTotal);
+        const ac = new AbortController();
+        current = { abort: () => ac.abort() };
+        try {
+          const dl = await post(`/api/custom/${ipath(id)}/fetch-image`, { url: entry.remoteUrl, index }, { quiet: true, signal: ac.signal });
+          delete entry.remoteUrl;
+          entry.name = dl?.name || entry.name;
+        } catch (err) {
+          if (cancelled || err?.name === 'AbortError') throw cancelError();
+          skippedImgs++;
+        } finally {
+          current = null;
+        }
+        setBar(progBar, remoteDone, remoteTotal);
+      }
+      for (const entry of newFiles) { checkStop(); await copyFile(entry, 'file', null); }
       current = null;
       status('Finishing...');
       await post(`/api/items/${ipath(id)}/scan`, {}, { quiet: true });
       busy = false; close(true);
       if (skippedImgs) toast('warn', `Created "${payload.name}", but ${plural(skippedImgs, 'image', 'images')} could not be downloaded.`);
       else toast('success', isEdit ? 'Changes saved.' : `Created "${payload.name}".`);
-      if (!isEdit && createdId && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) setDetail(d); }
-      else if (isEdit && S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) { setDetail(d); patchCard(d); } }
+      if (S.openId === id) { const d = await api('/api/items/' + ipath(id)).catch(() => null); if (d) setDetail(d); }
       else openItem(id);
     } catch (e) {
       current = null; busy = false;
@@ -1323,10 +1291,7 @@ async function openCustomWizard(edit = null, prefetched = null) {
     banner,
     stepper, body, msg,
     h('div', { class: 'row end wiz-foot' }, cancel, h('span', { class: 'grow' }), back, next));
-  layer.root = wizDlg;
-  ov.append(wizDlg);
-  backdropClose(ov, () => close());
-  pushLayer(layer); showOv(ov);
+  hide = openDialog(wizDlg, () => close());
   go(0, true);
 }
 
@@ -1398,21 +1363,22 @@ function renderDlBadge() {
 function isOnboarding() {
   return !!(S.loaded && !S.items.length && !S.loadError && !isFiltered());
 }
+// Slides a banner in or out. `key` names its content ('' hides it); true means it is shown and has to be filled again.
+function toggleBanner(wrap, box, key) {
+  if (box._key === key) return false;
+  box._key = key;
+  clearTimeout(box._clearT);
+  wrap.classList.toggle('show', !!key);
+  wrap.inert = !key;
+  if (!key) box._clearT = setTimeout(() => { if (!wrap.classList.contains('show')) fill(box); }, 260);
+  return !!key;
+}
 function renderBanner() {
   const s = S.status;
   let dismissed = false;
   try { dismissed = sessionStorage.getItem('bm.bannerDismissed') === '1'; } catch { /* ignore */ }
   const show = !!(s && (!s.has_cookie || s.logged_in === false) && !dismissed && !isOnboarding());
-  const key = show ? (s.has_cookie ? 'expired' : 'noconn') : '';
-  if (el.banner._key === key) return;
-  el.banner._key = key;
-  clearTimeout(el.banner._clearT);
-  el.bannerWrap.classList.toggle('show', show);
-  el.bannerWrap.inert = !show;
-  if (!show) {
-    el.banner._clearT = setTimeout(() => { if (!el.bannerWrap.classList.contains('show')) fill(el.banner); }, 260);
-    return;
-  }
+  if (!toggleBanner(el.bannerWrap, el.banner, show ? (s.has_cookie ? 'expired' : 'noconn') : '')) return;
   const msg = !s.has_cookie
     ? 'Connect your Booth account to start syncing your purchases.'
     : 'Your Booth session is no longer valid. Paste a fresh session cookie to keep syncing.';
@@ -1438,16 +1404,7 @@ function renderUpdate() {
   let dismissed = null;
   try { dismissed = localStorage.getItem('bm.updateDismissed'); } catch { /* ignore */ }
   const show = avail && dismissed !== u.tag;
-  const key = show ? `${u.tag}|${u.url || ''}|${s.version || ''}` : '';
-  if (el.updateBanner._key === key) return;
-  el.updateBanner._key = key;
-  clearTimeout(el.updateBanner._clearT);
-  el.updateBannerWrap.classList.toggle('show', show);
-  el.updateBannerWrap.inert = !show;
-  if (!show) {
-    el.updateBanner._clearT = setTimeout(() => { if (!el.updateBannerWrap.classList.contains('show')) fill(el.updateBanner); }, 260);
-    return;
-  }
+  if (!toggleBanner(el.updateBannerWrap, el.updateBanner, show ? `${u.tag}|${u.url || ''}|${s.version || ''}` : '')) return;
   const href = safeUrl(u.url) || 'https://github.com/JustBuddy/BoothManager/releases';
   fill(el.updateBanner,
     icon('download'),
@@ -1843,15 +1800,21 @@ function pickAll() {
   renderSelBar();
 }
 const pickedItems = () => S.items.filter((x) => SEL.has(x.id));
+// Posts the same change to many items, 8 at a time. Returns how many failed.
+async function bulkPost(items, patch, onOk) {
+  let fail = 0;
+  for (let i = 0; i < items.length; i += 8) {
+    await Promise.all(items.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), patch, { quiet: true })
+      .then((r) => onOk(r, it))
+      .catch(() => { fail++; })));
+  }
+  return fail;
+}
 async function bulkFavorite(items, fav) {
   const todo = items.filter((it) => !!it.favorite !== fav);
   if (!todo.length) return;
-  let ok = 0, fail = 0;
-  for (let i = 0; i < todo.length; i += 8) {
-    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { favorite: fav }, { quiet: true })
-      .then((r) => { ok++; patchCard(r); })
-      .catch(() => { fail++; })));
-  }
+  let ok = 0;
+  const fail = await bulkPost(todo, { favorite: fav }, (r) => { ok++; patchCard(r); });
   if (fail && !ok) toast('error', `Could not update ${plural(fail, 'item', 'items')}.`);
   else if (fail) toast('warn', `${fav ? 'Added' : 'Removed'} ${plural(ok, 'item', 'items')}, ${fail} failed.`);
   else toast('success', fav ? `Added ${plural(ok, 'item', 'items')} to favorites.` : `Removed ${plural(ok, 'item', 'items')} from favorites.`);
@@ -1860,12 +1823,7 @@ async function bulkHidden(items, hidden) {
   const todo = items.filter((it) => !!it.hidden !== hidden);
   if (!todo.length) return;
   const done = [];
-  let fail = 0;
-  for (let i = 0; i < todo.length; i += 8) {
-    await Promise.all(todo.slice(i, i + 8).map((it) => post('/api/items/' + ipath(it.id), { hidden }, { quiet: true })
-      .then((r) => { it.hidden = hidden; done.push(r || it); })
-      .catch(() => { fail++; })));
-  }
+  const fail = await bulkPost(todo, { hidden }, (r, it) => { it.hidden = hidden; done.push(r || it); });
   for (const it of done) SEL.delete(it.id);
   renderSelBar();
   loadItems({ silent: true });
@@ -1974,7 +1932,7 @@ function segmented(label, opts, key, onChange) {
   }
   function sync() { for (const [v, b] of Object.entries(btns)) { b.classList.toggle('on', v === prefs[key]); b.setAttribute('aria-pressed', String(v === prefs[key])); } }
   sync();
-  wrap.btns = btns;
+  wrap.btns = btns; wrap.sync = sync;
   return wrap;
 }
 const segType = segmented('Type', [['all', 'All'], ['avatar', 'Avatars'], ['asset', 'Assets']], 'type', () => loadItems());
@@ -2011,16 +1969,7 @@ function applySize(val, persist = true) {
 const sizeOut = h('button', { type: 'button', class: 'size-reset muted small tnum', text: prefs.size + 'px',
   onclick: () => applySize(DEFAULT_PREFS.size, true) });
 const sizeRange = h('input', { type: 'range', min: 160, max: 400, step: 10, value: prefs.size, 'aria-label': 'Card size',
-  oninput: () => {
-    prefs.size = +sizeRange.value;
-    sizeOut.textContent = prefs.size + 'px';
-    const isDef = prefs.size === DEFAULT_PREFS.size;
-    sizeOut.classList.toggle('dirty', !isDef);
-    sizeOut.title = isDef ? `Default card size (${DEFAULT_PREFS.size}px)` : `Reset card size to ${DEFAULT_PREFS.size}px`;
-    sizeOut.setAttribute('aria-label', sizeOut.title);
-    if (!sizeRaf) sizeRaf = requestAnimationFrame(() => { sizeRaf = 0; el.grid.style.setProperty('--card-size', prefs.size + 'px'); });
-    savePrefsDebounced();
-  },
+  oninput: () => { applySize(+sizeRange.value, false); savePrefsDebounced(); },
   onchange: () => savePrefs() });
 applySize(prefs.size, false);
 function setEnglish(v) {
@@ -2037,8 +1986,7 @@ const countEl = $('#qCount');
 function resetFilters(clearSearch = false) {
   Object.assign(prefs, { type: 'all', status: 'all', adult: 'show', labels: [] });
   savePrefs(); renderLabelFilter();
-  for (const sg of [segType, segStatus, segAdult]) sg.querySelectorAll('.seg-b').forEach((b) => { b.classList.remove('on'); b.setAttribute('aria-pressed', 'false'); });
-  for (const b of [segType.btns.all, segStatus.btns.all, segAdult.btns.show]) { b.classList.add('on'); b.setAttribute('aria-pressed', 'true'); }
+  for (const sg of [segType, segStatus, segAdult]) sg.sync();
   if (clearSearch) setQuery('');
   else loadItems();
 }
@@ -2163,6 +2111,14 @@ function cardThumb(it) {
   add(thumb, [tl, tr, h('span', { class: 'pick', 'aria-hidden': 'true' }, icon('check')), cardLabels(it)]);
   return thumb;
 }
+function cellEl(it, idx, cls, label, card) {
+  const li = h('li', { class: cls + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button', 'aria-label': label, dataset: { idx, id: it.id } }, card);
+  li._lkey = cardLabelsKey(it);
+  li._item = it;
+  const ac = validAccent(it.accent);
+  if (ac) li.style.setProperty('--accent', ac);
+  return li;
+}
 function makeCell(it, idx) {
   if (idx === 0 && it.pinned) return heroCell(it, idx);
   const thumb = cardThumb(it);
@@ -2181,12 +2137,7 @@ function makeCell(it, idx) {
       h('div', { class: 'stat' },
         h('span', { class: 'st-files', text: files }),
         rels ? relPill(it) : null)));
-  const li = h('li', { class: 'cell' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button', 'aria-label': a11y, dataset: { idx, id: it.id } }, card);
-  li._lkey = cardLabelsKey(it);
-  li._item = it;
-  const ac = validAccent(it.accent);
-  if (ac) li.style.setProperty('--accent', ac);
-  return li;
+  return cellEl(it, idx, 'cell', a11y, card);
 }
 /* ---------- avatar banner (search hit) ---------- */
 // A search for an avatar's name puts it first (`pinned`); index 0 then renders as a full-row banner instead of a card.
@@ -2282,7 +2233,7 @@ function heroCell(it, idx) {
     it.related_count > 0 && act('', 'link', 'Show linked items', () => searchFor('rel:' + it.id)),
     canDl ? act('', 'download', it.dl_state === 'partial' ? 'Download missing' : 'Download', () => itemDownload(it.id),
       S.status?.logged_in === true ? {} : { disabled: true, title: 'Connect your Booth account in Settings first.' })
-      : it.dl_state === 'complete' && act('', 'folder', 'Open folder', () => post(`/api/items/${ipath(it.id)}/open`).catch(() => {})),
+      : it.dl_state === 'complete' && act('', 'folder', 'Open folder', () => openFolder(it.id)),
     act('ghost', 'chevD', 'More', (e) => { const r = e.currentTarget.getBoundingClientRect(); showMenu({ clientX: r.left, clientY: r.bottom + 4, preventDefault() {}, stopPropagation() {} }, itemMenu(it, { open: false }), { title: name, target: li }); },
       { 'aria-haspopup': 'menu' }),
   ].filter(Boolean);
@@ -2300,13 +2251,8 @@ function heroCell(it, idx) {
       heroStrip(it),
       h('div', { class: 'hero-acts' }, acts)));
   const a11y = ['Best match, avatar', name, shop, it.related_count > 0 ? plural(it.related_count, 'linked item', 'linked items') : ''].filter(Boolean).join(', ');
-  const li = h('li', { class: 'cell hero' + (it.is_adult ? ' adult' : '') + (SEL.has(it.id) ? ' picked' : ''), tabindex: idx === 0 ? '0' : '-1', role: 'button',
-    'aria-label': a11y, dataset: { idx, id: it.id } }, card);
-  li._lkey = cardLabelsKey(it);
-  li._item = it;
-  const ac = validAccent(it.accent);
-  if (ac) li.style.setProperty('--accent', ac);
-  const hac = heroAccent(ac);
+  const li = cellEl(it, idx, 'cell hero', a11y, card);
+  const hac = heroAccent(validAccent(it.accent));
   if (hac) li.style.setProperty('--hero-acc', hac);
   return li;
 }
@@ -2356,53 +2302,54 @@ function syncGif(cell) {
   if (cell.classList.contains('sel') || cell.matches(':hover')) startGif(cell);
   else stopGif(cell);
 }
+// Moves an already-loaded thumbnail (and its blur veil) to the cell's new version, so patching a card never blinks black.
+function adoptThumb(old, n) {
+  const oldImg = old.querySelector('img.th.loaded');
+  const newImg = n.querySelector('img.th');
+  if (!oldImg || !newImg || oldImg.dataset.src !== newImg.dataset.src) return;
+  io.unobserve(newImg);
+  oldImg.classList.add('instant');
+  const oldVeil = old.querySelector('.blur-veil');
+  const newVeil = n.querySelector('.blur-veil');
+  newImg.replaceWith(oldImg);
+  if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === oldImg.dataset.src) {
+    newVeil.replaceWith(oldVeil);
+  } else if (newVeil && prefs.adultBlur) {
+    const vi = newVeil.querySelector('.th-blur');
+    if (vi) vi.src = oldImg.dataset.src;
+  }
+}
 function replaceCell(idx) {
   // Cells are mounted in chunks: one that is not mounted yet is built from S.items when its chunk comes.
   // Writing it here would leave a hole in `cells` and shift every later card's index.
   const old = cells[idx];
   if (!old) return;
   const n = makeCell(S.items[idx], idx);
-  {
-    const focused = document.activeElement === old;
-    n.tabIndex = old.tabIndex;
-    if (old.classList.contains('sel')) n.classList.add('sel');
-    if (old.classList.contains('ctx-on')) { n.classList.add('ctx-on'); if (ctxMenu?.target === old) ctxMenu.target = n; }
-    // Keep an already-loaded thumbnail (and hover glow) so patching a card never blinks black.
-    const oldImg = old.querySelector('img.th.loaded');
-    const newImg = n.querySelector('img.th');
-    if (oldImg && newImg && oldImg.dataset.src === newImg.dataset.src) {
-      io.unobserve(newImg);
-      oldImg.classList.add('instant');
-      newImg.replaceWith(oldImg);
-      const oldVeil = old.querySelector('.blur-veil');
-      const newVeil = n.querySelector('.blur-veil');
-      if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === newImg.dataset.src) {
-        newVeil.replaceWith(oldVeil);
-      } else if (newVeil && prefs.adultBlur) {
-        const vi = newVeil.querySelector('.th-blur');
-        if (vi) vi.src = oldImg.dataset.src;
-      }
-    }
-    const oldGlow = old.querySelector('.glow');
-    if (oldGlow && oldImg && oldImg.dataset.src === imgSrc(S.items[idx]?.thumb_url)) {
-      n._glow = true;
-      n.prepend(oldGlow);
-    }
-    if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; old._anim?.remove(); old._anim = null; }
-    const oldAnim = old._anim;
-    const newAnimSrc = imgSrc(S.items[idx]?.thumb_anim_url);
-    if (oldAnim && oldAnim.dataset.src === newAnimSrc) {
-      const nThumb = n.querySelector('.thumb');
-      if (nThumb) {
-        n._anim = oldAnim;
-        nThumb.insertBefore(oldAnim, nThumb.querySelector('.blur-veil, .bdgs'));
-      }
-    } else if ((old.matches(':hover') || n.classList.contains('sel')) && newAnimSrc) {
-      startGif(n);
-    }
-    old.replaceWith(n);
-    if (focused) n.focus({ preventScroll: true });
+  const focused = document.activeElement === old;
+  n.tabIndex = old.tabIndex;
+  if (old.classList.contains('sel')) n.classList.add('sel');
+  if (old.classList.contains('ctx-on')) { n.classList.add('ctx-on'); if (ctxMenu?.target === old) ctxMenu.target = n; }
+  const loadedSrc = old.querySelector('img.th.loaded')?.dataset.src;
+  adoptThumb(old, n);
+  const oldGlow = old.querySelector('.glow');
+  if (oldGlow && loadedSrc && loadedSrc === imgSrc(S.items[idx]?.thumb_url)) {
+    n._glow = true;
+    n.prepend(oldGlow);
   }
+  if (old._animTimer) { clearTimeout(old._animTimer); old._animTimer = null; old._anim?.remove(); old._anim = null; }
+  const oldAnim = old._anim;
+  const newAnimSrc = imgSrc(S.items[idx]?.thumb_anim_url);
+  if (oldAnim && oldAnim.dataset.src === newAnimSrc) {
+    const nThumb = n.querySelector('.thumb');
+    if (nThumb) {
+      n._anim = oldAnim;
+      nThumb.insertBefore(oldAnim, nThumb.querySelector('.blur-veil, .bdgs'));
+    }
+  } else if ((old.matches(':hover') || n.classList.contains('sel')) && newAnimSrc) {
+    startGif(n);
+  }
+  old.replaceWith(n);
+  if (focused) n.focus({ preventScroll: true });
   cells[idx] = n;
 }
 function refreshNames() {
@@ -2421,13 +2368,8 @@ function refreshNames() {
   if (S.detail) renderHead();
 }
 
-function itemSummaryEq(a, b) {
-  if (!a || !b) return false;
-  const eq = (x, y) => (Array.isArray(x) || Array.isArray(y) ? JSON.stringify(x || []) === JSON.stringify(y || []) : x === y);
-  for (const k of SUMMARY_KEYS) if (!eq(a[k], b[k])) return false;
-  for (const k of OPTIONAL_KEYS) if (!eq(a[k], b[k])) return false;
-  return true;
-}
+const sameValue = (a, b) => (Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a || []) === JSON.stringify(b || []) : a === b);
+const itemSummaryEq = (a, b) => !!a && !!b && [...SUMMARY_KEYS, ...OPTIONAL_KEYS].every((k) => sameValue(a[k], b[k]));
 
 // Placeholder cards while the first page loads. On a slow drive (a network share) that takes a few
 // seconds; locally they never show, because they fade in only after a short delay (see .cell.skel).
@@ -2489,7 +2431,7 @@ function renderGrid() {
       const t0 = performance.now();
       const firstBatch = i === 0;
       const budget = firstBatch ? 8 : 4;
-      const maxBatch = firstBatch ? 48 : 48;
+      const maxBatch = 48;
       const frag = document.createDocumentFragment();
       let count = 0;
       while (i < items.length && count < maxBatch) {
@@ -2540,21 +2482,7 @@ function renderGrid() {
         if (hit) {
           const oldAnyImg = hit.cell.querySelector('img.th');
           if (oldAnyImg) io.unobserve(oldAnyImg);
-          const oldImg = hit.cell.querySelector('img.th.loaded');
-          const newImg = cell.querySelector('img.th');
-          if (oldImg && newImg && oldImg.dataset.src === newImg.dataset.src) {
-            io.unobserve(newImg);
-            oldImg.classList.add('instant');
-            newImg.replaceWith(oldImg);
-            const oldVeil = hit.cell.querySelector('.blur-veil');
-            const newVeil = cell.querySelector('.blur-veil');
-            if (oldVeil && newVeil && oldVeil.querySelector('.th-blur')?.dataset.src === oldImg.dataset.src) {
-              newVeil.replaceWith(oldVeil);
-            } else if (newVeil && prefs.adultBlur) {
-              const vi = newVeil.querySelector('.th-blur');
-              if (vi) vi.src = oldImg.dataset.src;
-            }
-          }
+          adoptThumb(hit.cell, cell);
           if (cursor === hit.cell) cursor = cursor.nextElementSibling;
           hit.cell.remove();
         }
@@ -2588,9 +2516,8 @@ function patchCard(d) {
   if (i === undefined) return;
   const cur = S.items[i];
   let changed = false;
-  const eq = (a, b) => (Array.isArray(a) || Array.isArray(b) ? JSON.stringify(a || []) === JSON.stringify(b || []) : a === b);
-  for (const k of SUMMARY_KEYS) if (k in d && !eq(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
-  if ('name' in d) for (const k of OPTIONAL_KEYS) if (!eq(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
+  for (const k of SUMMARY_KEYS) if (k in d && !sameValue(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
+  if ('name' in d) for (const k of OPTIONAL_KEYS) if (!sameValue(cur[k], d[k])) { cur[k] = d[k]; changed = true; }
   if (changed && cells[i]) replaceCell(i);
 }
 
@@ -2804,7 +2731,7 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     open && { label: 'Open', icon: 'open', run: () => openItem(id) },
     canDl && { label: it.dl_state === 'partial' ? 'Download missing files' : 'Download files', icon: 'download', disabled: !connected,
       hint: connected ? '' : 'Connect your Booth account in Settings first.', run: () => itemDownload(id) },
-    { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(id)}/open`).catch(() => {}) },
+    { label: 'Open folder', icon: 'folder', run: () => openFolder(id) },
     '-',
     { label: it.favorite ? 'Remove from favorites' : 'Add to favorites', icon: 'star', run: () => toggleFavorite(it) },
     { label: it.hidden ? 'Unhide' : 'Hide', icon: it.hidden ? 'eye' : 'eyeOff', run: () => toggleHidden(it) },
@@ -2827,6 +2754,13 @@ function itemMenu(it, { open = true, extra = [] } = {}) {
     it.source === 'custom' && { label: 'Delete item', icon: 'trash', danger: true, run: () => removeItem(it) },
   ];
 }
+const openFolder = (id) => post(`/api/items/${ipath(id)}/open`).catch(() => {});
+// Copies one changed field into the item view. False when that item is not the open one.
+function patchDetail(r, key) {
+  if (S.detail?.id !== r.id) return false;
+  touchDetail(); S.detail[key] = r[key]; renderHead();
+  return true;
+}
 /* ---------- rename ---------- */
 // A user-given name replaces the title in the grid, the item view and downloads. It is searchable and
 // counts for linking, like an alias. Saving the automatic name (or nothing) goes back to automatic.
@@ -2838,19 +2772,13 @@ async function saveName(it, value) {
     const r = await post('/api/items/' + ipath(it.id), { display_name: name });
     it.display_name = r.display_name;
     patchCard(r);
-    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.display_name = r.display_name; renderHead(); }
+    patchDetail(r, 'display_name');
     toast('success', name ? `Renamed to "${name}".` : 'Back to the automatic name.');
     return true;
   } catch { return false; }
 }
-function renameHint(it) {
-  return it.is_avatar
-    ? 'Shown instead of the Booth title. Assets that mention this name are linked to the avatar.'
-    : 'Shown instead of the Booth title. It also counts for linking this item to avatars.';
-}
 function renameDialog(it) {
-  const ov = makeOverlay('confirm-ov');
-  function finish() { removeLayer(layer); hideOv(ov); setTimeout(() => ov.remove(), 260); }
+  const finish = () => hide();
   const input = h('input', { type: 'text', class: 'in', value: itemName(it), maxlength: 200, 'aria-label': 'Name', spellcheck: 'false', autocomplete: 'off' });
   const save = async () => { save.btn.disabled = true; if (await saveName(it, input.value)) finish(); else save.btn.disabled = false; };
   save.btn = h('button', { class: 'btn primary', type: 'button', onclick: save, text: 'Save' });
@@ -2859,15 +2787,14 @@ function renameDialog(it) {
   const dlg = h('div', { class: 'dialog confirm rename', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Rename', tabindex: '-1' },
     h('div', { class: 'dlg-head' }, h('h3', { text: 'Rename' }), h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: finish }, icon('x'))),
     input,
-    h('p', { class: 'muted small', text: renameHint(it) }),
+    h('p', { class: 'muted small', text: it.is_avatar
+      ? 'Shown instead of the Booth title. Assets that mention this name are linked to the avatar.'
+      : 'Shown instead of the Booth title. It also counts for linking this item to avatars.' }),
     it.display_name ? h('p', { class: 'muted small' }, 'Automatic name: ', h('b', { text: auto })) : null,
     h('div', { class: 'row end' },
       it.display_name ? h('button', { class: 'btn', type: 'button', text: 'Use automatic name', onclick: async () => { if (await saveName(it, '')) finish(); } }) : null,
       h('button', { class: 'btn', type: 'button', onclick: finish, text: 'Cancel' }), save.btn));
-  const layer = { lock: true, root: dlg, close: () => finish() };
-  ov.append(dlg);
-  backdropClose(ov, finish);
-  pushLayer(layer); showOv(ov);
+  const hide = openDialog(dlg, finish);
   setTimeout(() => { input.focus(); input.select(); }, 30);
 }
 // Click on the title in the item view: edit it in place. Enter or leaving the field saves, Escape cancels.
@@ -2896,43 +2823,33 @@ async function itemDownload(id) {
   if (S.openId === String(id)) refreshOpen();
 }
 const busyItemActs = new Set();
-async function toggleFavorite(it) {
-  const k = 'fav:' + it.id;
-  if (busyItemActs.has(k)) return;
-  busyItemActs.add(k);
-  try {
-    const r = await post('/api/items/' + ipath(it.id), { favorite: !it.favorite });
-    it.favorite = r.favorite;
-    patchCard(r);
-    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.favorite = r.favorite; renderHead(); }
-    else if (S.detail) refreshOpen();
-  } catch { /* toasted */ }
-  finally { busyItemActs.delete(k); }
+// Runs one action per key at a time: a second click while it is running does nothing.
+async function runOnce(key, fn) {
+  if (busyItemActs.has(key)) return;
+  busyItemActs.add(key);
+  try { await fn(); } catch { /* toasted */ }
+  finally { busyItemActs.delete(key); }
 }
-async function toggleHidden(it) {
-  const k = 'hide:' + it.id;
-  if (busyItemActs.has(k)) return;
-  busyItemActs.add(k);
-  const next = !it.hidden;
-  try {
-    const r = await post('/api/items/' + ipath(it.id), { hidden: next });
-    it.hidden = r.hidden;
-    if (SEL.delete(it.id)) renderSelBar();
-    if (S.detail && S.detail.id === r.id) { touchDetail(); S.detail.hidden = r.hidden; renderHead(); }
-    else if (S.detail) refreshOpen();
-    loadItems({ silent: true });
-    toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`,
-      r.hidden ? { label: 'Undo', run: () => toggleHidden(r) } : null);
-  } catch { /* toasted */ }
-  finally { busyItemActs.delete(k); }
-}
-async function dismissUpdate(id) {
-  const k = 'upd:' + id;
-  if (busyItemActs.has(k)) return;
-  busyItemActs.add(k);
-  try { const r = await post('/api/items/' + ipath(id), { dismiss_update: true }); patchCard(r); if (S.openId === r.id) setDetail(r); } catch { /* toasted */ }
-  finally { busyItemActs.delete(k); }
-}
+const toggleFavorite = (it) => runOnce('fav:' + it.id, async () => {
+  const r = await post('/api/items/' + ipath(it.id), { favorite: !it.favorite });
+  it.favorite = r.favorite;
+  patchCard(r);
+  if (!patchDetail(r, 'favorite') && S.detail) refreshOpen();
+});
+const toggleHidden = (it) => runOnce('hide:' + it.id, async () => {
+  const r = await post('/api/items/' + ipath(it.id), { hidden: !it.hidden });
+  it.hidden = r.hidden;
+  if (SEL.delete(it.id)) renderSelBar();
+  if (!patchDetail(r, 'hidden') && S.detail) refreshOpen();
+  loadItems({ silent: true });
+  toast('info', r.hidden ? `Hid "${itemName(r)}". Switch Status to Hidden to find it.` : `Unhid "${itemName(r)}".`,
+    r.hidden ? { label: 'Undo', run: () => toggleHidden(r) } : null);
+});
+const dismissUpdate = (id) => runOnce('upd:' + id, async () => {
+  const r = await post('/api/items/' + ipath(id), { dismiss_update: true });
+  patchCard(r);
+  if (S.openId === r.id) setDetail(r);
+});
 const refreshingItems = new Set();
 async function refreshItem(id, btn = null) {
   id = String(id);
@@ -3022,6 +2939,19 @@ function gridKey(e) {
 }
 
 /* ============================================================ carousel + fullscreen viewer */
+// Context menu entries for picture `i`; `imgEl` is its element when it is already on screen.
+function imageMenu(images, i, go, imgEl) {
+  const src = images[i];
+  const many = images.length > 1;
+  return [
+    { label: 'Copy image', icon: 'copy', run: () => copyImage(imgEl, src) },
+    safeUrl(src) && { label: 'Download image', icon: 'download', run: () => downloadImage(src) },
+    safeUrl(src) && { label: 'Open image', icon: 'external', run: () => openExternal(src) },
+    many && '-',
+    many && { label: 'Next image', icon: 'chevR', run: () => go(1) },
+    many && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
+  ];
+}
 function openViewer(images, start, onChange) {
   const ov = makeOverlay('viewer-ov');
   ov.setAttribute('role', 'dialog');
@@ -3048,15 +2978,7 @@ function openViewer(images, start, onChange) {
   });
   ov.addEventListener('contextmenu', (e) => {
     if (e.target !== img && e.target !== ov) return;
-    const src = images[i];
-    showMenu(e, [
-      { label: 'Copy image', icon: 'copy', run: () => copyImage(img, src) },
-      safeUrl(src) && { label: 'Download image', icon: 'download', run: () => downloadImage(src) },
-      safeUrl(src) && { label: 'Open image', icon: 'external', run: () => window.open(safeUrl(src), '_blank', 'noopener,noreferrer') },
-      images.length > 1 && '-',
-      images.length > 1 && { label: 'Next image', icon: 'chevR', run: () => go(1) },
-      images.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
-    ]);
+    showMenu(e, imageMenu(images, i, go, img));
   });
   ov.addEventListener('wheel', (e) => { e.preventDefault(); if (images.length > 1) go(e.deltaY > 0 || e.deltaX > 0 ? 1 : -1); }, { passive: false });
   show(); pushLayer(layer); showOv(ov);
@@ -3290,16 +3212,8 @@ function makeCarousel() {
 
   stage.addEventListener('contextmenu', (e) => {
     if (!imgs.length) return;
-    const src = imgs[idx];
-    showMenu(e, [
-      { label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i, true)) },
-      { label: 'Copy image', icon: 'copy', run: () => copyImage(null, src) },
-      safeUrl(src) && { label: 'Download image', icon: 'download', run: () => downloadImage(src) },
-      safeUrl(src) && { label: 'Open image', icon: 'external', run: () => window.open(safeUrl(src), '_blank', 'noopener,noreferrer') },
-      imgs.length > 1 && '-',
-      imgs.length > 1 && { label: 'Next image', icon: 'chevR', run: () => go(1) },
-      imgs.length > 1 && { label: 'Previous image', icon: 'chevL', run: () => go(-1) },
-    ]);
+    showMenu(e, [{ label: 'View full screen', icon: 'image', run: () => openViewer(imgs, idx, (i) => goto(i, true)) },
+      ...imageMenu(imgs, idx, go, null)]);
   });
   return { el: root, set, go, goto, stop: () => clearTimeout(preloadTimer), setAdult: (b) => root.classList.toggle('adult', !!b) };
 }
@@ -3389,23 +3303,19 @@ async function openItem(id, { fromUrl = false } = {}) {
   // Delay showing the stub briefly so local fetches (<10ms) render the final layout directly without a jump.
   let shown = wasOpen;
   const focusModal = () => { if (!wasOpen && !M.dialog.contains(document.activeElement)) M.dialog.focus({ preventScroll: true }); };
-  openStubTimer = setTimeout(() => {
-    if (S.openId !== id) return;
-    S.detail = stubDetail(id);
-    M.dialog.classList.add('loading');
+  const show = (d, loading) => {
+    S.detail = d;
+    M.dialog.classList.toggle('loading', loading);
     renderModal(true);
     M.body.scrollTop = 0; M.dialog.scrollTop = 0;
     if (!shown) { shown = true; showOv(M.ov); setTimeout(focusModal, 30); }
-  }, 80);
+  };
+  openStubTimer = setTimeout(() => { if (S.openId === id) show(stubDetail(id), true); }, 80);
   try {
     const d = await api('/api/items/' + ipath(id));
     clearTimeout(openStubTimer);
     if (S.openId !== id) return;
-    S.detail = d;
-    M.dialog.classList.remove('loading');
-    renderModal(true);
-    M.body.scrollTop = 0; M.dialog.scrollTop = 0;
-    if (!shown) { shown = true; showOv(M.ov); setTimeout(focusModal, 30); }
+    show(d, false);
     patchCard(d);
   } catch {
     clearTimeout(openStubTimer);
@@ -3535,11 +3445,8 @@ function renderHead() {
 
   const favLabel = d.favorite ? 'Remove from favorites' : 'Add to favorites';
   const favBtn = h('button', { type: 'button', class: 'icon-btn fav' + (d.favorite ? ' on' : ''), 'aria-pressed': String(!!d.favorite),
-    title: favLabel, 'aria-label': favLabel, disabled: d._stub, onclick: async () => {
-      favBtn.disabled = true;
-      try { const r = await post('/api/items/' + ipath(d.id), { favorite: !d.favorite }); if (S.openId === d.id) { touchDetail(); S.detail.favorite = r.favorite; renderHead(); } patchCard(r); } catch { /* toasted */ }
-      finally { if (favBtn.isConnected) favBtn.disabled = false; }
-    } }, icon('star'));
+    title: favLabel, 'aria-label': favLabel, disabled: d._stub,
+    onclick: async () => { favBtn.disabled = true; await toggleFavorite(d); if (favBtn.isConnected) favBtn.disabled = false; } }, icon('star'));
   const hideBtn = h('button', { type: 'button', class: 'icon-btn hide-btn' + (d.hidden ? ' on' : ''), 'aria-pressed': String(!!d.hidden),
     title: d.hidden ? 'Unhide item' : 'Hide item', 'aria-label': d.hidden ? 'Unhide item' : 'Hide item', disabled: d._stub,
     onclick: async () => { hideBtn.disabled = true; await toggleHidden(d); if (hideBtn.isConnected) hideBtn.disabled = false; } }, icon(d.hidden ? 'eye' : 'eyeOff'));
@@ -3617,13 +3524,20 @@ function fileRow(d) {
   row.addEventListener('contextmenu', (e) => showMenu(e, fileMenu(d), { title: name, target: row }));
   return row;
 }
+// Size, speed and time left of a running download.
+function progressParts(d, speed) {
+  const parts = [d.size ? `${fmtBytes(d.bytes_done)} / ${fmtBytes(d.size)} (${pct(d.bytes_done, d.size)}%)` : fmtBytes(d.bytes_done)];
+  if (speed > 0) {
+    parts.push(fmtSpeed(speed));
+    const eta = d.size ? fmtEta((d.size - d.bytes_done) / speed) : '';
+    if (eta) parts.push(eta + ' left');
+  }
+  return parts;
+}
 function fillSub(sub, d, speed) {
-  const parts = [];
-  parts.push(h('span', { class: 'st-pill ' + d.state, text: STATE_L[d.state] || d.state }));
-  if (d.state === 'downloading') {
-    parts.push(d.size ? `${fmtBytes(d.bytes_done)} / ${fmtBytes(d.size)} (${pct(d.bytes_done, d.size)}%)` : fmtBytes(d.bytes_done));
-    if (speed > 0) { parts.push(fmtSpeed(speed)); const eta = d.size ? fmtEta((d.size - d.bytes_done) / speed) : ''; if (eta) parts.push(eta + ' left'); }
-  } else parts.push(d.size != null ? fmtBytes(d.size) : 'size unknown');
+  const parts = [h('span', { class: 'st-pill ' + d.state, text: STATE_L[d.state] || d.state })];
+  if (d.state === 'downloading') parts.push(...progressParts(d, speed));
+  else parts.push(d.size != null ? fmtBytes(d.size) : 'size unknown');
   if (d.filename && d.label && d.filename !== d.label) parts.push(d.filename);
   fill(sub, ...parts.flatMap((p, i) => (i ? [h('span', { class: 'sep', text: '·' }), p] : [p])));
 }
@@ -3631,6 +3545,12 @@ function fillSub(sub, d, speed) {
 function needLogin(b) {
   if (S.status?.logged_in !== true) { b.disabled = true; b.title = 'Connect your Booth account in Settings first.'; }
   return b;
+}
+async function deleteLocalCopy(d, btn) {
+  const msg = `"${d.label || d.filename || 'This file'}" will be deleted from your disk. ` + (d.removed
+    ? "Booth no longer offers this file, so you won't be able to download it again."
+    : 'You can download it again later if it is still on Booth.');
+  if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete', btn);
 }
 function fileActions(d) {
   const btn = (label, ic, fn, cls = '') => h('button', { type: 'button', class: 'btn sm ' + cls, onclick: fn }, icon(ic), h('span', { text: label }));
@@ -3640,13 +3560,8 @@ function fileActions(d) {
     case 'queued': case 'downloading': return [btn('Cancel', 'x', act('cancel'))];
     case 'failed': return d.removed ? [] : [needLogin(btn('Retry', 'retry', act('download'), 'primary')), btn('Ignore', 'eyeOff', act('ignore'), 'ghost')];
     case 'ignored': return d.removed ? [] : [btn('Unignore', 'eye', act('unignore'))];
-    case 'done': return [btn('Show in folder', 'folder', act('reveal')), btn('Delete local copy', 'trash', async (e) => {
-      const b = e.currentTarget;
-      const msg = d.removed
-        ? `"${d.label || d.filename || 'This file'}" will be deleted from your disk. Booth no longer offers this file, so you won't be able to download it again.`
-        : `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`;
-      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete', b);
-    }, 'ghost danger-t')];
+    case 'done': return [btn('Show in folder', 'folder', act('reveal')),
+      btn('Delete local copy', 'trash', (e) => deleteLocalCopy(d, e.currentTarget), 'ghost danger-t')];
     default: return [];
   }
 }
@@ -3659,19 +3574,14 @@ function fileMenu(d) {
     d.state === 'available' && !d.removed && { label: 'Download', icon: 'download', run: act('download'), ...need },
     d.state === 'failed' && !d.removed && { label: 'Retry', icon: 'retry', run: act('download'), ...need },
     (d.state === 'queued' || d.state === 'downloading') && { label: 'Cancel download', icon: 'x', run: act('cancel') },
-    d.state === 'done' && safeUrl(d.url) && { label: 'Open file', icon: 'external', run: () => window.open(safeUrl(d.url), '_blank', 'noopener,noreferrer') },
+    d.state === 'done' && safeUrl(d.url) && { label: 'Open file', icon: 'external', run: () => openExternal(d.url) },
     d.state === 'done' && { label: 'Show in folder', icon: 'folder', run: act('reveal') },
     '-',
     (d.state === 'available' || d.state === 'failed') && !d.removed && { label: 'Ignore', icon: 'eyeOff', run: act('ignore') },
     d.state === 'ignored' && !d.removed && { label: 'Unignore', icon: 'eye', run: act('unignore') },
     name && { label: 'Copy file name', icon: 'copy', run: () => copyText(name, 'File name copied.') },
     d.state === 'done' && '-',
-    d.state === 'done' && { label: 'Delete local copy', icon: 'trash', danger: true, run: async () => {
-      const msg = d.removed
-        ? `"${d.label || d.filename || 'This file'}" will be deleted from your disk. Booth no longer offers this file, so you won't be able to download it again.`
-        : `"${d.label || d.filename || 'This file'}" will be deleted from your disk. You can download it again later if it is still on Booth.`;
-      if (await confirmDialog('Delete local copy?', msg, 'Delete', true)) fileAction(d, 'delete');
-    } },
+    d.state === 'done' && { label: 'Delete local copy', icon: 'trash', danger: true, run: () => deleteLocalCopy(d) },
   ];
 }
 async function fileAction(d, action, btn = null) {
@@ -3707,23 +3617,21 @@ function renderFiles() {
   // Custom items have no Booth downloads: just their own files, plus a way to edit them.
   const dlAllBtn = needLogin(h('button', { class: 'btn sm' + (canAll ? ' primary' : ''), type: 'button', disabled: !canAll || d._stub, onclick: async (e) => {
     const b = e.currentTarget; b.disabled = true;
-    try { const r = await post(`/api/items/${ipath(d.id)}/download`, {}); toast('success', r?.queued ? `Queued ${plural(r.queued, 'file', 'files')}.` : 'Nothing to download.'); refreshOpen(); } catch { /* toasted */ }
-    finally { if (b.isConnected) b.disabled = !canAll || d._stub; }
+    await itemDownload(d.id);
+    if (b.isConnected) b.disabled = !canAll || d._stub;
   } }, icon(allDone ? 'check' : 'download'), h('span', { text: allDone ? 'All downloaded' : 'Download all' })));
-  const openDirBtn = h('button', { class: 'btn sm' + (allDone ? ' primary' : ''), type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' }));
+  const openDirBtn = h('button', { class: 'btn sm' + (allDone && !custom ? ' primary' : ''), type: 'button', disabled: d._stub, onclick: () => openFolder(d.id) }, icon('folder'), h('span', { text: 'Open folder' }));
   const tb = custom ? h('div', { class: 'toolbar' },
     h('button', { class: 'btn primary sm', type: 'button', disabled: d._stub, onclick: () => openCustomWizard(d) }, icon('edit'), h('span', { text: 'Edit item' })),
-    h('button', { class: 'btn sm', type: 'button', disabled: d._stub, onclick: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) }, icon('folder'), h('span', { text: 'Open folder' })))
+    openDirBtn)
   : h('div', { class: 'toolbar' },
     allDone ? openDirBtn : dlAllBtn,
     allDone ? dlAllBtn : openDirBtn,
-    h('button', { class: 'btn sm', type: 'button', disabled: d._stub || d.source === 'custom' || refreshingItems.has(d.id), title: 'Refetch metadata and images from Booth', onclick: (e) => refreshItem(d.id, e.currentTarget) },
+    h('button', { class: 'btn sm', type: 'button', disabled: d._stub || refreshingItems.has(d.id), title: 'Refetch metadata and images from Booth', onclick: (e) => refreshItem(d.id, e.currentTarget) },
       icon('sync'), h('span', { text: refreshingItems.has(d.id) ? 'Refreshing...' : 'Refresh from Booth' })));
   const upd = d.has_update ? h('div', { class: 'upd-box' }, icon('alert'),
     h('span', {}, h('b', { text: 'Update available. ' }), 'New files were added after you first downloaded this item (marked NEW).'),
-    h('button', { class: 'btn sm', type: 'button', onclick: async () => {
-      try { const r = await post('/api/items/' + ipath(d.id), { dismiss_update: true }); setDetail(r); } catch { /* toasted */ }
-    }, text: 'Dismiss update' })) : null;
+    h('button', { class: 'btn sm', type: 'button', onclick: () => dismissUpdate(d.id), text: 'Dismiss update' })) : null;
 
   const list = dls.length
     ? h('div', { class: 'files' }, dls.map(fileRow))
@@ -3732,8 +3640,8 @@ function renderFiles() {
   const localBox = locals.length ? h('div', {},
     h('div', { class: 'lbl sec', text: custom ? 'Files' : 'Local extra files' }),
     h('div', { class: 'files' }, locals.map((f) => h('div', { class: 'file st-done', oncontextmenu: (e) => showMenu(e, [
-      safeUrl(f.url) && { label: 'Open file', icon: 'external', run: () => window.open(safeUrl(f.url), '_blank', 'noopener,noreferrer') },
-      { label: 'Open folder', icon: 'folder', run: () => post(`/api/items/${ipath(d.id)}/open`).catch(() => {}) },
+      safeUrl(f.url) && { label: 'Open file', icon: 'external', run: () => openExternal(f.url) },
+      { label: 'Open folder', icon: 'folder', run: () => openFolder(d.id) },
       '-',
       { label: 'Copy file name', icon: 'copy', run: () => copyText(f.name, 'File name copied.') },
     ], { title: f.name, target: e.currentTarget }) },
@@ -3962,34 +3870,29 @@ const DP = { open: false, data: null, rows: new Map() };
 function buildPanel() {
   if (DP.ov) return;
   DP.ov = makeOverlay('panel-ov');
-  DP.pause = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
-    DP.pause.disabled = true;
-    try { await post(DP.data?.paused ? '/api/downloads/resume' : '/api/downloads/pause'); await loadDownloads(); } catch { /* toasted */ }
+  // Runs a download action with its button disabled; the summary refresh decides whether it comes back on.
+  const run = async (btn, action) => {
+    btn.disabled = true;
+    try { await action(); await loadDownloads(); } catch { /* toasted */ }
     finally { renderDlSummary(); }
-  } });
+  };
+  DP.pause = h('button', { type: 'button', class: 'btn sm',
+    onclick: () => run(DP.pause, () => post(DP.data?.paused ? '/api/downloads/resume' : '/api/downloads/pause')) });
   DP.summary = h('div', { class: 'muted small tnum' });
   DP.body = h('div', { class: 'panel-body' });
-  DP.retry = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
-    DP.retry.disabled = true;
-    try { await post('/api/downloads/retry-failed'); await loadDownloads(); } catch { /* toasted */ }
-    finally { renderDlSummary(); }
-  } }, icon('retry'), h('span', { text: 'Retry failed' }));
+  DP.retry = h('button', { type: 'button', class: 'btn sm', onclick: () => run(DP.retry, () => post('/api/downloads/retry-failed')) },
+    icon('retry'), h('span', { text: 'Retry failed' }));
   DP.cancelAll = h('button', { type: 'button', class: 'btn sm', onclick: async () => {
-      if (await confirmDialog('Cancel all downloads?', 'Every active and queued download will be stopped.', 'Cancel all', true)) {
-        DP.cancelAll.disabled = true;
-        try { await post('/api/downloads/cancel-all'); await loadDownloads(); } catch { /* toasted */ }
-        finally { renderDlSummary(); }
-      }
-    } }, icon('x'), h('span', { text: 'Cancel all' }));
-  const tb = h('div', { class: 'toolbar' },
-    DP.pause, DP.retry, DP.cancelAll,
-    DP.all = h('button', { type: 'button', class: 'btn sm primary', onclick: async () => {
-      if (await confirmDialog('Download everything missing?', 'This queues every file in your library that is not downloaded yet. That can be a lot of data.', 'Download everything')) {
-        DP.all.disabled = true;
-        try { const r = await post('/api/downloads/all'); toast('success', `Queued ${plural(r?.queued ?? 0, 'file', 'files')}.`); await loadDownloads(); } catch { /* toasted */ }
-        finally { renderDlSummary(); }
-      }
-    } }, icon('download'), h('span', { text: 'Download everything missing' })));
+    if (await confirmDialog('Cancel all downloads?', 'Every active and queued download will be stopped.', 'Cancel all', true)) {
+      run(DP.cancelAll, () => post('/api/downloads/cancel-all'));
+    }
+  } }, icon('x'), h('span', { text: 'Cancel all' }));
+  DP.all = h('button', { type: 'button', class: 'btn sm primary', onclick: async () => {
+    if (await confirmDialog('Download everything missing?', 'This queues every file in your library that is not downloaded yet. That can be a lot of data.', 'Download everything')) {
+      run(DP.all, async () => { const r = await post('/api/downloads/all'); toast('success', `Queued ${plural(r?.queued ?? 0, 'file', 'files')}.`); });
+    }
+  } }, icon('download'), h('span', { text: 'Download everything missing' }));
+  const tb = h('div', { class: 'toolbar' }, DP.pause, DP.retry, DP.cancelAll, DP.all);
   DP.panel = h('aside', { class: 'panel', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Downloads', tabindex: '-1' },
     h('div', { class: 'panel-head' }, h('div', {}, h('h2', { text: 'Downloads' }), DP.summary),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': 'Close', onclick: closeDownloads }, icon('x'))),
@@ -4057,10 +3960,8 @@ function dlRow(r, kind) {
 function fillDlSub(entry, speed) {
   const { r, kind, sub } = entry;
   const parts = [];
-  if (kind === 'active') {
-    parts.push(r.size ? `${fmtBytes(r.bytes_done)} / ${fmtBytes(r.size)} (${pct(r.bytes_done, r.size)}%)` : fmtBytes(r.bytes_done));
-    if (speed > 0) { parts.push(fmtSpeed(speed)); const eta = r.size ? fmtEta((r.size - r.bytes_done) / speed) : ''; if (eta) parts.push(eta + ' left'); }
-  } else if (kind === 'queued') parts.push('Waiting' + (r.size ? ' · ' + fmtBytes(r.size) : ''));
+  if (kind === 'active') parts.push(...progressParts(r, speed));
+  else if (kind === 'queued') parts.push('Waiting' + (r.size ? ' · ' + fmtBytes(r.size) : ''));
   else if (kind === 'recent') { if (r.size != null) parts.push(fmtBytes(r.size)); if (r.downloaded_at) parts.push(fmtTime(r.downloaded_at)); }
   else if (kind === 'failed') parts.push('Failed');
   fill(sub, parts.join(' · '));
@@ -4154,18 +4055,15 @@ async function openSettings(section = 'account') {
       (ST.nav.querySelector('.set-tab.on') || ST.dialog).focus({ preventScroll: true });
     }
   };
-  if (hadSettings) {
+  const show = () => {
     showSection(section);
     if (!wasOpen) { showOv(ST.ov); setTimeout(focusSet, 30); }
-  }
+  };
+  if (hadSettings) show();
   try { S.settings = await api('/api/settings'); } catch { /* toasted */ }
   if (!ST.open) return;
-  if (!hadSettings) {
-    showSection(section);
-    if (!wasOpen) { showOv(ST.ov); setTimeout(focusSet, 30); }
-  } else if (ST.cur === section && JSON.stringify(S.settings) !== prevJson && !ST.pane.contains(document.activeElement)) {
-    showSection(section);
-  }
+  if (!hadSettings) show();
+  else if (ST.cur === section && JSON.stringify(S.settings) !== prevJson && !ST.pane.contains(document.activeElement)) showSection(section);
 }
 function closeSettings() {
   adultRevealed = false;
@@ -4209,39 +4107,61 @@ function switchEl(checked, onChange, label) {
   return b;
 }
 const secTitle = (t, sub) => [h('h3', { class: sub ? 'set-title' : 'set-title solo', text: t }), sub ? h('p', { class: 'muted set-sub', text: sub }) : null];
+// A list of radio options with descriptions: [value, label, description].
+function radioList(name, label, opts, value, onChange) {
+  return h('div', { class: 'radios', role: 'radiogroup', 'aria-label': label }, opts.map(([v, l, d]) =>
+    h('label', { class: 'radio' }, h('input', { type: 'radio', name, value: v, checked: value === v, onchange: () => onChange(v) }),
+      h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })))));
+}
 
-function secAccount() {
+function loginState() {
   const s = S.settings || {};
   const st = S.status || {};
-  const hasCookie = s.has_cookie ?? st.has_cookie;
-  const logged = s.logged_in ?? st.logged_in;
-  let cls = 'bad', label = 'Not connected';
-  if (hasCookie && logged === true) { cls = 'ok'; label = 'Connected to Booth'; }
-  else if (hasCookie && logged === false) { cls = 'bad'; label = 'Session invalid or expired'; }
-  else if (hasCookie) { cls = 'neutral'; label = 'Cookie saved, not verified yet'; }
-  const input = h('input', { type: 'password', class: 'in', placeholder: 'Paste the _plaza_session_nktz7u value', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Session cookie' });
+  return { hasCookie: s.has_cookie ?? st.has_cookie, logged: s.logged_in ?? st.logged_in };
+}
+// Field, button and message line that log in to Booth with a pasted cookie (settings and setup wizard).
+// `busy` keeps the button off; `onOk` runs after Booth accepted the cookie.
+function cookieForm({ placeholder, label, button, checking, rejected, value = '', onInput, busy = () => false, onOk }) {
+  const input = h('input', { type: 'password', class: 'in', value, placeholder, autocomplete: 'off', spellcheck: 'false', 'aria-label': label });
   const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
-  const save = h('button', { type: 'button', class: 'btn primary', text: 'Validate & save', disabled: true });
-  input.addEventListener('input', () => { save.disabled = !input.value.trim(); });
+  const say = (text, err) => { msg.className = 'form-msg' + (err ? ' err' : ''); msg.textContent = text; };
+  const syncBtn = () => { save.disabled = !input.value.trim() || busy(); };
   const submit = async () => {
     const v = input.value.trim();
-    if (!v) { msg.className = 'form-msg err'; msg.textContent = 'Paste your session cookie first.'; return; }
-    save.disabled = true; msg.className = 'form-msg'; msg.textContent = 'Validating with Booth...';
+    if (!v) { say('Paste your session cookie first.', true); return; }
+    save.disabled = true; say(checking);
     try {
       const r = await post('/api/login', { cookie: v }, { quiet: true });
       if (r?.ok && r.logged_in) {
         input.value = '';
+        onInput?.('');
         try { S.settings = await api('/api/settings', { quiet: true }); } catch { /* ignore */ }
-        loadStatus();
-        if (ST.open && ST.cur === 'account') showSection('account');
+        await onOk();
         return;
       }
-      msg.className = 'form-msg err'; msg.textContent = r?.error || 'Booth did not accept this cookie. Make sure you are logged in and copied the full value.';
-    } catch (e) { msg.className = 'form-msg err'; msg.textContent = e.message || 'Request failed.'; }
-    finally { save.disabled = !input.value.trim(); }
+      say(r?.error || rejected, true);
+    } catch (e) { say(e.message || 'Request failed.', true); }
+    finally { syncBtn(); }
   };
-  save.addEventListener('click', submit);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
+  const save = h('button', { type: 'button', class: 'btn primary', text: button, onclick: submit });
+  input.addEventListener('input', () => { onInput?.(input.value); syncBtn(); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+  syncBtn();
+  return { input, save, msg };
+}
+
+function secAccount() {
+  const s = S.settings || {};
+  const { hasCookie, logged } = loginState();
+  let cls = 'bad', label = 'Not connected';
+  if (hasCookie && logged === true) { cls = 'ok'; label = 'Connected to Booth'; }
+  else if (hasCookie && logged === false) { cls = 'bad'; label = 'Session invalid or expired'; }
+  else if (hasCookie) { cls = 'neutral'; label = 'Cookie saved, not verified yet'; }
+  const { input, save, msg } = cookieForm({
+    placeholder: 'Paste the _plaza_session_nktz7u value', label: 'Session cookie', button: 'Validate & save', checking: 'Validating with Booth...',
+    rejected: 'Booth did not accept this cookie. Make sure you are logged in and copied the full value.',
+    onOk: () => { loadStatus(); if (ST.open && ST.cur === 'account') showSection('account'); },
+  });
   return h('div', {},
     secTitle('Account', 'BoothManager reads your library using your own Booth login session.'),
     h('div', { class: 'status-line' }, h('span', { class: 'dotp ' + cls }), h('b', { text: label }),
@@ -4271,11 +4191,7 @@ function secDownloads() {
     ['new_items', 'New items only', 'Only download items you have never downloaded anything from. Updates to old items wait for you.'],
     ['off', 'Off', 'Never download automatically. You pick what to download.'],
   ];
-  const radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': 'Automatic downloads' }, opts.map(([v, l, d]) => {
-    const inp = h('input', { type: 'radio', name: 'auto_dl', value: v, checked: s.auto_download === v });
-    inp.addEventListener('change', () => saveSetting({ auto_download: v }));
-    return h('label', { class: 'radio' }, inp, h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })));
-  }));
+  const radios = radioList('auto_dl', 'Automatic downloads', opts, s.auto_download, (v) => saveSetting({ auto_download: v }));
   const out = h('span', { class: 'tnum range-out', text: String(s.max_downloads ?? 3) });
   const range = h('input', { type: 'range', min: 1, max: 8, step: 1, value: s.max_downloads ?? 3, 'aria-label': 'Maximum parallel downloads' });
   const commit = debounce(() => saveSetting({ max_downloads: +range.value }), 400);
@@ -4338,11 +4254,7 @@ function secImport() {
     goBtn.disabled = count === 0;
     if (!count) result.append(h('div', { class: 'form-msg err', text: 'No item folders found in this folder.' }));
   };
-  const radios = h('div', { class: 'radios', role: 'radiogroup', 'aria-label': 'Import mode' }, modes.map(([v, l, d]) => {
-    const inp = h('input', { type: 'radio', name: 'imp_mode', value: v, checked: v === 'move' });
-    inp.addEventListener('change', () => { st.mode = v; renderInspect(); });
-    return h('label', { class: 'radio' }, inp, h('span', {}, h('b', { text: l }), h('span', { class: 'muted small', text: d })));
-  }));
+  const radios = radioList('imp_mode', 'Import mode', modes, 'move', (v) => { st.mode = v; renderInspect(); });
   const check = async () => {
     const p = input.value.trim().replace(/^"|"$/g, '');
     if (!p) { fill(result, h('div', { class: 'form-msg err', text: 'Choose a folder with Browse, or paste its path.' })); return; }
@@ -4647,12 +4559,7 @@ function secInterface() {
     h('div', { class: 'lbl sec', text: 'Motion' }),
     uiToggle('Reduce motion', 'Disable UI animations and transitions inside BoothManager.', 'reduceMotion'),
     h('div', { class: 'row sec' }, h('button', { type: 'button', class: 'btn', text: 'Reset interface defaults', onclick: () => {
-      Object.assign(prefs, {
-        size: DEFAULT_PREFS.size, gridGap: DEFAULT_PREFS.gridGap,
-        cardTint: DEFAULT_PREFS.cardTint, cardGlow: DEFAULT_PREFS.cardGlow, animGifs: DEFAULT_PREFS.animGifs,
-        cardLabels: DEFAULT_PREFS.cardLabels, cardStats: DEFAULT_PREFS.cardStats, cardRels: DEFAULT_PREFS.cardRels,
-        reduceMotion: DEFAULT_PREFS.reduceMotion,
-      });
+      for (const k of ['size', 'gridGap', 'cardTint', 'cardGlow', 'animGifs', 'cardLabels', 'cardStats', 'cardRels', 'reduceMotion']) prefs[k] = DEFAULT_PREFS[k];
       savePrefs();
       applySize(prefs.size, false);
       applyUiPrefs();
@@ -5022,10 +4929,7 @@ function makeOnboardingDraft(s) {
 }
 
 function obConnected() {
-  const s = S.settings || {};
-  const st = S.status || {};
-  const hasCookie = s.has_cookie ?? st.has_cookie;
-  const logged = s.logged_in ?? st.logged_in;
+  const { hasCookie, logged } = loginState();
   return !!(hasCookie && logged === true);
 }
 
@@ -5160,43 +5064,13 @@ async function finishOnboarding(action = 'open') {
 }
 
 function renderObAccount() {
-  const s = S.settings || {};
-  const st = S.status || {};
-  const hasCookie = s.has_cookie ?? st.has_cookie;
-  const logged = s.logged_in ?? st.logged_in;
-  const connected = hasCookie && logged === true;
-
-  const input = h('input', {
-    type: 'password', class: 'in', value: OB.cookieDraft,
-    placeholder: 'Paste your _plaza_session_nktz7u cookie value',
-    autocomplete: 'off', spellcheck: 'false', 'aria-label': 'BOOTH session cookie',
+  const connected = obConnected();
+  const { input, save, msg } = cookieForm({
+    placeholder: 'Paste your _plaza_session_nktz7u cookie value', label: 'BOOTH session cookie', button: 'Connect', checking: 'Checking with BOOTH...',
+    rejected: 'BOOTH rejected this cookie. Make sure you are signed in and copied the full value.',
+    value: OB.cookieDraft, onInput: (v) => { OB.cookieDraft = v; }, busy: () => OB.busy,
+    onOk: async () => { await loadStatus(); if (OB.open) renderOnboarding(); },
   });
-  const msg = h('div', { class: 'form-msg', 'aria-live': 'polite' });
-  const save = h('button', { type: 'button', class: 'btn primary', text: 'Connect', disabled: !OB.cookieDraft.trim() || OB.busy });
-  input.addEventListener('input', () => { OB.cookieDraft = input.value; save.disabled = !input.value.trim() || OB.busy; });
-  const submit = async () => {
-    const v = input.value.trim();
-    if (!v) { msg.className = 'form-msg err'; msg.textContent = 'Paste your session cookie first.'; return; }
-    save.disabled = true; msg.className = 'form-msg'; msg.textContent = 'Checking with BOOTH...';
-    try {
-      const r = await post('/api/login', { cookie: v }, { quiet: true });
-      if (r?.ok && r.logged_in) {
-        OB.cookieDraft = '';
-        try { S.settings = await api('/api/settings', { quiet: true }); } catch { /* ignore */ }
-        await loadStatus();
-        if (OB.open) renderOnboarding();
-        return;
-      }
-      msg.className = 'form-msg err';
-      msg.textContent = r?.error || 'BOOTH rejected this cookie. Make sure you are signed in and copied the full value.';
-    } catch (e) {
-      msg.className = 'form-msg err'; msg.textContent = e.message || 'Request failed.';
-    } finally {
-      if (save.isConnected) save.disabled = !input.value.trim() || OB.busy;
-    }
-  };
-  save.addEventListener('click', submit);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
 
   const statusOrInput = connected
     ? h('div', { class: 'status-line' },
@@ -5230,6 +5104,32 @@ function renderObAccount() {
       h('span', { text: 'Stored locally in database/config.json — only ever sent to booth.pm.' })));
 }
 
+// Radio cards for one draft setting. `opts`: [value, card content, extra class].
+function obCards(cls, label, key, opts, onPick) {
+  const d = OB.draft;
+  const sync = () => {
+    for (const [v, b] of btns) {
+      b.classList.toggle('on', d[key] === v);
+      b.setAttribute('aria-checked', String(d[key] === v));
+    }
+  };
+  const btns = new Map(opts.map(([v, content, extra]) => [v, h('button', {
+    type: 'button', role: 'radio', class: 'ob-prov' + (extra ? ' ' + extra : ''),
+    onclick: () => {
+      if (d[key] === v) return;
+      d[key] = v; OB.dirty = true;
+      sync(); onPick?.();
+    },
+  }, content)]));
+  sync();
+  return h('div', { class: cls, role: 'radiogroup', 'aria-label': label }, [...btns.values()]);
+}
+const obDot = () => h('span', { class: 'ob-prov-dot', 'aria-hidden': 'true' });
+const obCardBody = (name, desc, badge = null) => [
+  h('span', { class: 'ob-prov-top' }, h('b', { text: name }), badge, obDot()),
+  h('span', { class: 'ob-prov-desc', text: desc }),
+];
+
 function renderObTranslation() {
   const d = OB.draft;
   const s = S.settings?.translate || {};
@@ -5247,7 +5147,6 @@ function renderObTranslation() {
   ];
 
   const subSlot = h('div');
-  const cardBtns = new Map();
   const buildSubpanel = () => {
     if (d.translate_mode === 'off') { fill(subSlot); return; }
     const langBtns = new Map();
@@ -5313,35 +5212,9 @@ function renderObTranslation() {
       extra));
   };
 
-  const cards = h('div', { class: 'ob-provs', role: 'radiogroup', 'aria-label': 'Translation provider' },
-    providers.map((p) => {
-      const on = d.translate_mode === p.id;
-      const btn = h('button', {
-        type: 'button', role: 'radio', 'aria-checked': String(on),
-        class: 'ob-prov' + (on ? ' on' : '') + (p.wide ? ' wide' : ''),
-        onclick: () => {
-          if (d.translate_mode === p.id) return;
-          d.translate_mode = p.id; OB.dirty = true;
-          for (const [id, b] of cardBtns) {
-            const active = id === p.id;
-            b.classList.toggle('on', active);
-            b.setAttribute('aria-checked', String(active));
-          }
-          buildSubpanel();
-        },
-      },
-      p.wide
-        ? [h('b', { text: p.name }), h('span', { class: 'ob-prov-desc', text: p.desc }), h('span', { class: 'ob-prov-dot', 'aria-hidden': 'true' })]
-        : [
-            h('span', { class: 'ob-prov-top' },
-              h('b', { text: p.name }),
-              p.badge ? h('span', { class: 'ob-badge' + (p.acc ? ' acc' : ''), text: p.badge }) : null,
-              h('span', { class: 'ob-prov-dot', 'aria-hidden': 'true' })),
-            h('span', { class: 'ob-prov-desc', text: p.desc }),
-          ]);
-      cardBtns.set(p.id, btn);
-      return btn;
-    }));
+  const cards = obCards('ob-provs', 'Translation provider', 'translate_mode', providers.map((p) => (p.wide
+    ? [p.id, [h('b', { text: p.name }), h('span', { class: 'ob-prov-desc', text: p.desc }), obDot()], 'wide']
+    : [p.id, obCardBody(p.name, p.desc, p.badge && h('span', { class: 'ob-badge' + (p.acc ? ' acc' : ''), text: p.badge }))])), buildSubpanel);
 
   buildSubpanel();
 
@@ -5360,28 +5233,7 @@ function renderObDownloads() {
     ['new_items', 'New items only', 'Download new purchases; updates wait for you.'],
     ['off', 'Manual only', 'Index only; choose what to download yourself.'],
   ];
-  const dlBtns = new Map();
-  const dlCards = h('div', { class: 'ob-dl-grid', role: 'radiogroup', 'aria-label': 'Automatic downloads' },
-    dlOpts.map(([v, l, desc]) => {
-      const on = d.auto_download === v;
-      const btn = h('button', {
-        type: 'button', role: 'radio', 'aria-checked': String(on),
-        class: 'ob-prov' + (on ? ' on' : ''),
-        onclick: () => {
-          if (d.auto_download === v) return;
-          d.auto_download = v; OB.dirty = true;
-          for (const [id, b] of dlBtns) {
-            const active = id === v;
-            b.classList.toggle('on', active);
-            b.setAttribute('aria-checked', String(active));
-          }
-        },
-      },
-      h('span', { class: 'ob-prov-top' }, h('b', { text: l }), h('span', { class: 'ob-prov-dot', 'aria-hidden': 'true' })),
-      h('span', { class: 'ob-prov-desc', text: desc }));
-      dlBtns.set(v, btn);
-      return btn;
-    }));
+  const dlCards = obCards('ob-dl-grid', 'Automatic downloads', 'auto_download', dlOpts.map(([v, l, desc]) => [v, obCardBody(l, desc)]));
 
   const intervals = [[0, 'Off'], [1, 'Every hour'], [3, 'Every 3 hours'], [6, 'Every 6 hours'], [12, 'Every 12 hours'], [24, 'Every 24 hours']];
   if (!intervals.some(([v]) => v === d.sync_interval_hours)) intervals.push([d.sync_interval_hours, `Every ${d.sync_interval_hours} hours`]);
@@ -5527,38 +5379,18 @@ function renderOnboarding(animate = false) {
   const body = [renderObAccount, renderObTranslation, renderObDownloads, renderObFinish][OB.step]();
   if (animate) body.classList.add('ob-anim');
 
-  const footRight = [];
+  const footBtn = (text, onclick, primary = true) => h('button', { type: 'button', class: primary ? 'btn primary' : 'btn', disabled: OB.busy, onclick, text });
+  let footRight;
   if (OB.step < OB_STEP_LABELS.length - 1) {
     const skipStep1 = OB.step === 0 && !connected;
-    footRight.push(h('button', {
-      type: 'button', class: skipStep1 ? 'btn' : 'btn primary', disabled: OB.busy,
-      onclick: () => obGo(OB.step + 1),
-      text: skipStep1 ? 'Skip for now' : 'Continue',
-    }));
+    footRight = footBtn(skipStep1 ? 'Skip for now' : 'Continue', () => obGo(OB.step + 1), !skipStep1);
   } else if (impReady) {
-    footRight.push(h('button', {
-      type: 'button', class: 'btn primary', disabled: OB.busy,
-      onclick: () => finishOnboarding('import'),
-      text: OB.busy ? 'Starting...' : 'Finish & start import',
-    }));
+    footRight = footBtn(OB.busy ? 'Starting...' : 'Finish & start import', () => finishOnboarding('import'));
   } else if (connected) {
-    footRight.push(
-      h('button', {
-        type: 'button', class: 'btn', disabled: OB.busy,
-        onclick: () => finishOnboarding('open'),
-        text: 'Open without syncing',
-      }),
-      h('button', {
-        type: 'button', class: 'btn primary', disabled: OB.busy,
-        onclick: () => finishOnboarding('sync'),
-        text: OB.busy ? 'Saving...' : 'Finish & sync library',
-      }));
+    footRight = [footBtn('Open without syncing', () => finishOnboarding('open'), false),
+      footBtn(OB.busy ? 'Saving...' : 'Finish & sync library', () => finishOnboarding('sync'))];
   } else {
-    footRight.push(h('button', {
-      type: 'button', class: 'btn primary', disabled: OB.busy,
-      onclick: () => finishOnboarding('open'),
-      text: OB.busy ? 'Saving...' : 'Finish & open library',
-    }));
+    footRight = footBtn(OB.busy ? 'Saving...' : 'Finish & open library', () => finishOnboarding('open'));
   }
 
   const foot = h('div', { class: 'ob-foot' },

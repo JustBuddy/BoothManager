@@ -35,9 +35,10 @@ use state::{App, AppRef};
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Default)]
 enum Ui {
     /// Native window (default).
+    #[default]
     Window,
     /// Open the UI in the default browser.
     Browser,
@@ -45,6 +46,7 @@ enum Ui {
     Headless,
 }
 
+#[derive(Default)]
 struct Args {
     root: Option<PathBuf>,
     port: Option<u16>,
@@ -81,16 +83,7 @@ fn parse_args() -> Result<Args> {
 }
 
 fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args> {
-    let mut a = Args {
-        root: None,
-        port: None,
-        ui: Ui::Window,
-        help: false,
-        headless_sync: false,
-        import: None,
-        diagnose: false,
-        save_html: false,
-    };
+    let mut a = Args::default();
     let mut copy = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -154,7 +147,7 @@ fn main() {
         }
     };
     let gui = !args.is_command() && args.ui != Ui::Headless;
-    if !gui || args.ui == Ui::Headless {
+    if !gui {
         attach_console();
     }
     if args.help {
@@ -177,16 +170,12 @@ fn main() {
         Started::Serving { app, url, ui } => match ui {
             #[cfg(all(windows, feature = "window"))]
             Ui::Window => window::run(rt, app, url),
-            #[cfg(not(all(windows, feature = "window")))]
-            Ui::Window => {
-                let _ = open::that_detached(&url);
-                rt.block_on(wait_for_quit(app));
-            }
-            Ui::Browser => {
-                let _ = open::that_detached(&url);
-                rt.block_on(wait_for_quit(app));
-            }
             Ui::Headless => rt.block_on(wait_for_quit(app)),
+            // The browser, also for the window in a build without one.
+            _ => {
+                let _ = open::that_detached(&url);
+                rt.block_on(wait_for_quit(app));
+            }
         },
     }
 }
@@ -226,7 +215,7 @@ async fn start(args: Args) -> Result<Started> {
     } else {
         let mut found = None;
         let mut inst_id: Option<String> = None;
-        for port in cfg.port..=cfg.port.saturating_add(19) {
+        for port in ui_ports(&cfg) {
             match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
                 Ok(l) => {
                     found = Some((l, port));
@@ -234,8 +223,8 @@ async fn start(args: Args) -> Result<Started> {
                 }
                 Err(_) => {
                     let id = inst_id.get_or_insert_with(|| config::root_instance_id(&paths.root));
-                    if already_running(port, id).await {
-                        return Ok(Started::Existing(format!("http://127.0.0.1:{port}/")));
+                    if probe_instance(port, id, Duration::from_secs(2)).await {
+                        return Ok(Started::Existing(ui_url(port)));
                     }
                 }
             }
@@ -275,7 +264,7 @@ async fn start(args: Args) -> Result<Started> {
     }
 
     let (listener, port) = listener_and_port.expect("listener bound for UI mode");
-    let url = format!("http://127.0.0.1:{port}/");
+    let url = ui_url(port);
 
     println!("BoothManager {}", env!("CARGO_PKG_VERSION"));
     println!("  Library:  {}", app.paths.assets.display());
@@ -342,25 +331,37 @@ static LIBRARY_LOCK: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::n
 /// False if another BoothManager holds it.
 fn lock_library(paths: &Paths) -> std::io::Result<bool> {
     let p = paths.data.join("instance.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&p) {
-            Ok(f) => {
-                let _ = LIBRARY_LOCK.set(f);
-                Ok(true)
-            }
-            // ERROR_SHARING_VIOLATION
-            Err(e) if e.raw_os_error() == Some(32) => Ok(false),
-            Err(e) => Err(e),
+        options.share_mode(0);
+    }
+    match options.open(&p) {
+        Ok(f) => {
+            let _ = LIBRARY_LOCK.set(f);
+            Ok(true)
         }
+        // ERROR_SHARING_VIOLATION
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => Ok(false),
+        Err(e) => Err(e),
     }
-    #[cfg(not(windows))]
-    {
-        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p)?;
-        let _ = LIBRARY_LOCK.set(f);
-        Ok(true)
-    }
+}
+
+/// The ports the UI may be on: the configured one and the next few.
+fn ui_ports(cfg: &Config) -> std::ops::RangeInclusive<u16> {
+    cfg.port..=cfg.port.saturating_add(19)
+}
+
+fn ui_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/")
+}
+
+/// A client for talking to a BoothManager on this PC.
+fn local_client(timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder().no_proxy().timeout(timeout).build()
 }
 
 /// Another BoothManager has this library open. Hands over to it where that makes sense, otherwise explains.
@@ -368,7 +369,7 @@ async fn in_use_elsewhere(args: &Args, cfg: &Config, paths: &Paths, own_port: Op
     // It may be busy (startup scan, reindex), so give it longer to answer than the quick probe at startup.
     let id = config::root_instance_id(&paths.root);
     let mut running = None;
-    for port in cfg.port..=cfg.port.saturating_add(19) {
+    for port in ui_ports(cfg) {
         if Some(port) == own_port {
             continue;
         }
@@ -382,9 +383,9 @@ async fn in_use_elsewhere(args: &Args, cfg: &Config, paths: &Paths, own_port: Op
         }
     }
     match running {
-        Some(port) if !args.is_command() => Ok(Started::Existing(format!("http://127.0.0.1:{port}/"))),
+        Some(port) if !args.is_command() => Ok(Started::Existing(ui_url(port))),
         Some(port) if args.headless_sync => {
-            let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build()?;
+            let c = local_client(Duration::from_secs(10))?;
             let r = c.post(format!("http://127.0.0.1:{port}/api/sync")).header("X-BM", "1").send().await;
             if r.is_ok_and(|r| r.status().is_success()) {
                 println!("BoothManager is open on this library, so the sync was started there instead.");
@@ -400,14 +401,9 @@ async fn in_use_elsewhere(args: &Args, cfg: &Config, paths: &Paths, own_port: Op
     }
 }
 
-async fn already_running(port: u16, instance_id: &str) -> bool {
-    probe_instance(port, instance_id, Duration::from_secs(2)).await
-}
-
 /// True if the server on `port` is the BoothManager for this library folder.
 async fn probe_instance(port: u16, instance_id: &str, timeout: Duration) -> bool {
-    let c = reqwest::Client::builder().no_proxy().timeout(timeout).build();
-    let Ok(c) = c else { return false };
+    let Ok(c) = local_client(timeout) else { return false };
     match c.get(format!("http://127.0.0.1:{port}/api/status")).send().await {
         Ok(r) => r
             .json::<serde_json::Value>()
@@ -420,7 +416,7 @@ async fn probe_instance(port: u16, instance_id: &str, timeout: Duration) -> bool
 
 /// Asks a running instance to bring its window to the front. False if it has no window.
 async fn focus_existing(url: &str) -> bool {
-    let Ok(c) = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build() else { return false };
+    let Ok(c) = local_client(Duration::from_secs(2)) else { return false };
     match c.post(format!("{url}api/window/focus")).header("X-BM", "1").send().await {
         Ok(r) => r.json::<serde_json::Value>().await.ok().and_then(|v| v.get("ok")?.as_bool()).unwrap_or(false),
         Err(_) => false,

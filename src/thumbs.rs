@@ -66,7 +66,7 @@ pub fn remove(app: &AppRef, id: &str) {
     // Variants are `<id>__img_…`; matching only that keeps id `a` from deleting the cache of id `a__b`.
     let prefix = format!("{}__img_", safe(id));
     let _ = std::fs::remove_file(thumb_path(app, id));
-    let _ = std::fs::remove_file(app.paths.thumbs.join(format!("{}.v", safe(id))));
+    let _ = std::fs::remove_file(stamp_path(app, id));
     let _ = std::fs::remove_file(bad_path(app, id));
     if let Ok(rd) = std::fs::read_dir(&app.paths.thumbs) {
         for e in rd.flatten() {
@@ -107,13 +107,9 @@ fn composite_rgba_on_dark(rgba: &image::RgbaImage) -> image::RgbImage {
     for (p, o) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<3>().0.iter_mut()) {
         let a = p[3];
         if a == 255 {
-            o[0] = p[0];
-            o[1] = p[1];
-            o[2] = p[2];
+            o.copy_from_slice(&p[..3]);
         } else if a == 0 {
-            o[0] = 0x0b;
-            o[1] = 0x0b;
-            o[2] = 0x0d;
+            o.copy_from_slice(&[0x0b, 0x0b, 0x0d]);
         } else {
             let af = a as u32;
             let inv = 255 - af;
@@ -151,19 +147,31 @@ fn open_image_bounded(path: &std::path::Path) -> Result<DynamicImage> {
 }
 
 fn rename_with_retry(tmp: &std::path::Path, out: &std::path::Path) -> std::io::Result<()> {
-    let mut last_err = None;
-    for i in 0..5 {
-        match std::fs::rename(tmp, out) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if i < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
+    for _ in 0..4 {
+        if std::fs::rename(tmp, out).is_ok() {
+            return Ok(());
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    Err(last_err.unwrap())
+    std::fs::rename(tmp, out)
+}
+
+/// Encodes `rgb` into a temporary file next to `out` and returns its path.
+fn write_temp_jpeg(rgb: &image::RgbImage, out: &std::path::Path, quality: u8) -> Result<PathBuf> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
+    let write_res: Result<()> = (|| {
+        let f = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::new(f);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
+        rgb.write_with_encoder(enc)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
 }
 
 /// Generates a cached `Mini` (128×128 square) or `View` (<=1600px contain) JPEG for a local item image.
@@ -184,19 +192,7 @@ pub fn ensure_variant(src_path: &std::path::Path, out: &std::path::Path, variant
             (to_rgb_on_dark(r), 88)
         }
     };
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
-    let write_res: Result<()> = (|| {
-        let f = std::fs::File::create(&tmp)?;
-        let mut w = std::io::BufWriter::new(f);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
-        rgb.write_with_encoder(enc)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = write_temp_jpeg(&rgb, out, quality)?;
     if let Err(e) = rename_with_retry(&tmp, out) {
         let _ = std::fs::remove_file(&tmp);
         if !out.exists() {
@@ -229,7 +225,7 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let out = thumb_path(app, id);
-    let stamp = app.paths.thumbs.join(format!("{}.v", safe(id)));
+    let stamp = stamp_path(app, id);
     let current = std::fs::read_to_string(&stamp).ok().and_then(|s| s.trim().parse::<i64>().ok()) == Some(v);
     if out.exists() && current && accent.is_some() {
         return Ok(Some(out));
@@ -244,19 +240,7 @@ fn build_thumb_file(src_path: &std::path::Path, out: &std::path::Path, stamp: &s
     let img = open_image_bounded(src_path)?;
     let thumb = square_rgb(&img, SIZE);
     let accent = accent_color(&thumb);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
-    let write_res: Result<()> = (|| {
-        let f = std::fs::File::create(&tmp)?;
-        let mut w = std::io::BufWriter::new(f);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, 85);
-        thumb.write_with_encoder(enc)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let tmp = write_temp_jpeg(&thumb, out, 85)?;
     if let Err(e) = rename_with_retry(&tmp, out) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());

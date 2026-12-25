@@ -46,7 +46,64 @@ fn bad(msg: &str) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, msg.to_string())
 }
 
+/// A 400 carrying the whole error chain.
+fn bad_err(e: anyhow::Error) -> ApiError {
+    bad(&format!("{e:#}"))
+}
+
+fn not_found(msg: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, msg.to_string())
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
 type ApiResult = Result<Json<Value>, ApiError>;
+
+/// Runs `f` on the blocking pool; `code` answers a task that could not be joined.
+async fn blocking<T: Send + 'static>(code: StatusCode, f: impl FnOnce() -> T + Send + 'static) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| ApiError(code, e.to_string()))
+}
+
+fn item_exists(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(db.query_row("SELECT 1 FROM items WHERE id=?", [id], |_| Ok(())).optional()?.is_some())
+}
+
+fn require_item(db: &rusqlite::Connection, id: &str) -> Result<(), ApiError> {
+    if !item_exists(db, id)? {
+        return Err(not_found("item not found"));
+    }
+    Ok(())
+}
+
+fn check_id(id: &str) -> Result<(), ApiError> {
+    if !crate::config::valid_id(id) {
+        return Err(bad("invalid item"));
+    }
+    Ok(())
+}
+
+fn require_login(app: &AppRef) -> Result<(), ApiError> {
+    if !app.booth.has_cookie() {
+        return Err(bad("Connect your BOOTH account first (Settings → Account)."));
+    }
+    Ok(())
+}
+
+fn require_translation(app: &AppRef) -> Result<(), ApiError> {
+    if !app.cfg().translate_enabled {
+        return Err(bad("Turn translation on first."));
+    }
+    Ok(())
+}
+
+/// The details of an item that "Add item" found in the library already.
+fn existing_detail(app: &AppRef, id: &str) -> Result<Value, ApiError> {
+    let mut d = query::detail(app, id)?;
+    d["existing"] = json!(true);
+    Ok(d)
+}
 
 pub fn router(app: AppRef) -> Router {
     let assets = ServeDir::new(app.paths.assets.clone());
@@ -103,7 +160,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/thumbs/{file}", get(thumb))
         .nest("/media", media)
         .route("/", get(|h: axum::http::HeaderMap| web_file("index.html", h)))
-        .route("/{file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| web_file_owned(f, h)))
+        .route("/{file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| async move { web_file(&f, h).await }))
         .layer(middleware::from_fn(guard))
         .with_state(app)
 }
@@ -160,7 +217,7 @@ async fn media_guard(State(app): State<AppRef>, req: Request, next: Next) -> Res
         }
     }
     let mut resp = next.run(req).await;
-    let ok = resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT;
+    let ok = resp.status().is_success();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -214,17 +271,12 @@ fn embedded(name: &str) -> Option<(&'static str, &'static [u8], bool)> {
         "index.html" => ("text/html; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz")), true),
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz")), true),
         "style.css" => ("text/css; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/style.css.gz")), true),
-        "icon.svg" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
-        "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
+        "icon.svg" | "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
         "OFL.txt" => ("text/plain; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/OFL.txt.gz")), true),
         "inter-latin.woff2" => ("font/woff2", include_bytes!("../web/inter-latin.woff2"), false),
         "inter-latin-ext.woff2" => ("font/woff2", include_bytes!("../web/inter-latin-ext.woff2"), false),
         _ => return None,
     })
-}
-
-async fn web_file_owned(name: String, headers: axum::http::HeaderMap) -> Response {
-    web_file(&name, headers).await
 }
 
 async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
@@ -292,6 +344,14 @@ async fn stream_file_response(path: &std::path::Path, ct: &'static str, cache: &
     ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, cache)], axum::body::Body::from_stream(s)).into_response()
 }
 
+const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+/// The JPEG at `path`, or `None` when it can't be read.
+async fn jpeg_file(path: &std::path::Path, cache: &'static str) -> Option<Response> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    Some(([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, cache)], bytes).into_response())
+}
+
 /// Serves a cached 128×128 mini thumbnail (`?s=mini`) or display-sized carousel preview (`?s=view`)
 /// for any local item image. For `view`, GIFs and files <= 2 MB are served as-is.
 async fn thumb_img(
@@ -317,12 +377,9 @@ async fn thumb_img(
         Ok(Some(p)) => p,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    let Ok(md) = tokio::fs::metadata(&src_path).await else {
+    let Some(md) = tokio::fs::metadata(&src_path).await.ok().filter(|md| md.is_file()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !md.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let variant = match q.get("s").map(String::as_str) {
         Some("view") => crate::thumbs::Variant::View,
         _ => crate::thumbs::Variant::Mini,
@@ -346,31 +403,14 @@ async fn thumb_img(
         .unwrap_or(0);
     let out = crate::thumbs::variant_cache_path(&app, &id, &file, variant, len, mtime);
     // Lock-free cache hit.
-    if let Ok(bytes) = tokio::fs::read(&out).await {
-        return (
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            bytes,
-        )
-            .into_response();
+    if let Some(hit) = jpeg_file(&out, IMMUTABLE).await {
+        return hit;
     }
     let _permit = app.thumb_sem.acquire().await;
     let out2 = out.clone();
     let res = tokio::task::spawn_blocking(move || crate::thumbs::ensure_variant(&src_path, &out2, variant)).await;
     match res {
-        Ok(Ok(path)) => match tokio::fs::read(&path).await {
-            Ok(bytes) => (
-                [
-                    (header::CONTENT_TYPE, "image/jpeg"),
-                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                ],
-                bytes,
-            )
-                .into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        },
+        Ok(Ok(path)) => jpeg_file(&path, IMMUTABLE).await.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()),
         Ok(Err(e)) => {
             eprintln!("thumb_img {id}/{file}: {e:#}");
             StatusCode::NOT_FOUND.into_response()
@@ -388,15 +428,8 @@ async fn thumb(State(app): State<AppRef>, Path(file): Path<String>, Query(q): Qu
         let stamp_p = crate::thumbs::stamp_path(&app, &id);
         if let Ok(cur) = tokio::fs::read_to_string(&stamp_p).await {
             if cur.trim() == v.as_str() {
-                if let Ok(bytes) = tokio::fs::read(crate::thumbs::thumb_path(&app, &id)).await {
-                    return (
-                        [
-                            (header::CONTENT_TYPE, "image/jpeg"),
-                            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                        ],
-                        bytes,
-                    )
-                        .into_response();
+                if let Some(hit) = jpeg_file(&crate::thumbs::thumb_path(&app, &id), IMMUTABLE).await {
+                    return hit;
                 }
             }
         }
@@ -405,14 +438,9 @@ async fn thumb(State(app): State<AppRef>, Path(file): Path<String>, Query(q): Qu
     let app2 = app.clone();
     let res = tokio::task::spawn_blocking(move || crate::thumbs::ensure(&app2, &id)).await;
     match res {
-        Ok(Ok(Some(path))) => match tokio::fs::read(&path).await {
-            Ok(bytes) => (
-                [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "public, max-age=604800")],
-                bytes,
-            )
-                .into_response(),
-            Err(_) => StatusCode::NOT_FOUND.into_response(),
-        },
+        Ok(Ok(Some(path))) => {
+            jpeg_file(&path, "public, max-age=604800").await.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
+        }
         Ok(Err(e)) => {
             eprintln!("thumbnail {file}: {e:#}");
             StatusCode::NOT_FOUND.into_response()
@@ -449,17 +477,12 @@ async fn events(State(app): State<AppRef>) -> Sse<impl Stream<Item = Result<SseE
 // ---------- library ----------
 
 async fn items(State(app): State<AppRef>, Query(p): Query<HashMap<String, String>>) -> ApiResult {
-    let list = tokio::task::spawn_blocking(move || query::filter_items(&app, &p))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let list = blocking(StatusCode::INTERNAL_SERVER_ERROR, move || query::filter_items(&app, &p)).await??;
     Ok(Json(json!({ "total": list.len(), "items": list })))
 }
 
 async fn item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    let d = tokio::task::spawn_blocking(move || query::detail(&app, &id))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-    Ok(Json(d))
+    Ok(Json(blocking(StatusCode::INTERNAL_SERVER_ERROR, move || query::detail(&app, &id)).await??))
 }
 
 async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
@@ -467,9 +490,7 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
     let mut visibility_changed = false;
     {
         let db = app.db();
-        if db.query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_none() {
-            return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
-        }
+        require_item(&db, &id)?;
         // Rename: a name of the user's choosing, shown instead of the title. null or "" goes back to automatic.
         if let Some(v) = b.get("display_name") {
             let name: Option<String> = v.as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|s| !s.is_empty());
@@ -521,12 +542,7 @@ async fn update_item(State(app): State<AppRef>, Path(id): Path<String>, Json(b):
         app.emit("item", json!({ "id": "*" }));
     }
     app.item_changed(&id);
-    let app2 = app.clone();
-    let id2 = id.clone();
-    let d = tokio::task::spawn_blocking(move || query::detail(&app2, &id2))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-    Ok(Json(d))
+    item(State(app), Path(id)).await
 }
 
 async fn item_download(State(app): State<AppRef>, Path(id): Path<String>, body: Option<Json<Value>>) -> ApiResult {
@@ -544,23 +560,19 @@ async fn item_download(State(app): State<AppRef>, Path(id): Path<String>, body: 
             None => item_dls,
         }
     };
-    if !app.booth.has_cookie() {
-        return Err(bad("Connect your BOOTH account first (Settings → Account)."));
-    }
+    require_login(&app)?;
     let n = downloads::enqueue(&app, &ids);
     app.item_changed(&id);
     Ok(Json(json!({ "queued": n })))
 }
 
 async fn item_refresh(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    if !crate::config::valid_id(&id) {
-        return Err(bad("invalid item"));
-    }
+    check_id(&id)?;
     let booth_id: Option<i64> = app
         .db()
         .query_row("SELECT booth_id FROM items WHERE id=?", [&id], |r| r.get(0))
         .optional()?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "item not found".into()))?;
+        .ok_or_else(|| not_found("item not found"))?;
     let mut delisted = false;
     if let Some(b) = booth_id {
         let ok = crate::items::refresh_item(&app, &id, b as u64).await?;
@@ -591,23 +603,19 @@ fn booth_item_id(s: &str) -> Option<u64> {
 async fn add_item(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     // Runs to completion even if the request is dropped (window reload): stopping between the insert and
     // the metadata would leave a "#<id>" stub that later adds report as already existing.
-    tokio::spawn(add_item_inner(app, b))
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    tokio::spawn(add_item_inner(app, b)).await.map_err(internal)?
 }
 
 async fn add_item_inner(app: AppRef, b: Value) -> ApiResult {
     let raw = b.get("url").and_then(Value::as_str).unwrap_or("");
     let booth_id = booth_item_id(raw).ok_or_else(|| bad("That is not a Booth item link, e.g. https://booth.pm/en/items/1234567"))?;
     let id = booth_id.to_string();
-    let exists = app.db().query_row("SELECT COUNT(*) FROM items WHERE id=?", [&id], |r| r.get::<_, i64>(0))? > 0;
+    let exists = item_exists(&app.db(), &id)?;
     if exists {
-        let mut d = query::detail(&app, &id)?;
-        d["existing"] = json!(true);
-        return Ok(Json(d));
+        return Ok(Json(existing_detail(&app, &id)?));
     }
     let Some(raw) = app.booth.item_json(booth_id).await? else {
-        return Err(ApiError(StatusCode::NOT_FOUND, "Booth has no item with that id (deleted or private).".into()));
+        return Err(not_found("Booth has no item with that id (deleted or private)."));
     };
     Ok(Json(add_booth_item_from_json(&app, booth_id, &raw).await?))
 }
@@ -619,9 +627,7 @@ async fn add_booth_item_from_json(app: &AppRef, booth_id: u64, raw: &str) -> Res
         params![id, booth_id as i64, format!("#{id}"), now()],
     )?;
     if inserted == 0 {
-        let mut d = query::detail(app, &id)?;
-        d["existing"] = json!(true);
-        return Ok(d);
+        return existing_detail(app, &id);
     }
     if let Err(e) = crate::items::apply_and_download(app, &id, raw).await {
         let _ = app.db().execute("DELETE FROM items WHERE id=? AND meta_at IS NULL", [&id]);
@@ -658,12 +664,10 @@ async fn add_booth_item_from_json(app: &AppRef, booth_id: u64, raw: &str) -> Res
 /// Deletes a custom item or one added by link, moving its folder in Assets to the Recycle Bin.
 /// Library items come back on sync, so they can't be deleted.
 async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    if !crate::config::valid_id(&id) {
-        return Err(bad("invalid item"));
-    }
+    check_id(&id)?;
     let source: Option<String> = app.db().query_row("SELECT source FROM items WHERE id=?", [&id], |r| r.get(0)).optional()?;
     match source.as_deref() {
-        None => return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into())),
+        None => return Err(not_found("item not found")),
         Some("manual" | "custom" | "local") => {}
         Some(_) => return Err(bad("Only custom, imported and added-by-link items can be removed. Purchases come back with the next sync.")),
     }
@@ -681,10 +685,7 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
             return Err(bad("That item's folder is outside Assets."));
         }
         let d = dir.clone();
-        let moved = tokio::task::spawn_blocking(move || crate::custom::recycle(&d))
-            .await
-            .map_err(|e| bad(&e.to_string()))?
-            .map_err(|e| bad(&format!("{e:#}")))?;
+        let moved = blocking(StatusCode::BAD_REQUEST, move || crate::custom::recycle(&d)).await?.map_err(bad_err)?;
         if !moved {
             return Err(bad("Cancelled. The item was not deleted."));
         }
@@ -716,12 +717,22 @@ async fn remove_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
 
 /// Validation messages from `labels` are the user's to read (400); a missing label stays 404.
 fn label_err(e: anyhow::Error) -> ApiError {
-    let msg = format!("{e:#}");
-    if msg.contains("not found") {
-        ApiError(StatusCode::NOT_FOUND, msg)
-    } else {
-        ApiError(StatusCode::BAD_REQUEST, msg)
+    let mut err = ApiError::from(e);
+    if err.0 != StatusCode::NOT_FOUND {
+        err.0 = StatusCode::BAD_REQUEST;
     }
+    err
+}
+
+fn int_list(b: &Value, key: &str) -> Vec<i64> {
+    b.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default()
+}
+
+fn str_list(b: &Value, key: &str) -> Vec<String> {
+    b.get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 fn labels_json(app: &AppRef) -> ApiResult {
@@ -746,11 +757,7 @@ async fn label_create(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRes
     let name = b.get("name").and_then(Value::as_str).unwrap_or("");
     let mut label = crate::labels::create(&app.db(), name, b.get("color").and_then(Value::as_str)).map_err(label_err)?;
     // Optionally put it straight on some items ("Create label" in the picker).
-    let items: Vec<String> = b
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let items = str_list(&b, "items");
     if !items.is_empty() {
         label.count = crate::labels::assign(&app.db(), &items, &[label.id], &[])? as i64;
     }
@@ -771,24 +778,18 @@ async fn label_delete(State(app): State<AppRef>, Path(id): Path<i64>) -> ApiResu
 }
 
 async fn labels_reorder(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
-    let ids: Vec<i64> = b.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
-    crate::labels::reorder(&app.db(), &ids)?;
+    crate::labels::reorder(&app.db(), &int_list(&b, "ids"))?;
     labels_changed(&app, true);
     labels_json(&app)
 }
 
 /// `{items: [id…], add: [label…], remove: [label…]}`
 async fn labels_assign(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
-    let ids = |k: &str| -> Vec<i64> { b.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default() };
-    let items: Vec<String> = b
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
+    let items = str_list(&b, "items");
     if items.is_empty() {
         return Err(bad("No items given."));
     }
-    let n = crate::labels::assign(&app.db(), &items, &ids("add"), &ids("remove"))?;
+    let n = crate::labels::assign(&app.db(), &items, &int_list(&b, "add"), &int_list(&b, "remove"))?;
     if n > 0 {
         labels_changed(&app, false);
         if items.len() == 1 {
@@ -801,26 +802,20 @@ async fn labels_assign(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRe
 }
 
 async fn item_open(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    if !crate::config::valid_id(&id) {
-        return Err(bad("invalid item"));
-    }
-    let exists = app.db().query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_some();
-    if !exists {
-        return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
-    }
+    check_id(&id)?;
+    require_item(&app.db(), &id)?;
     let dir = app.paths.item_dir(&id);
     if !dir.starts_with(&app.paths.assets) || dir == app.paths.assets {
         return Err(bad("invalid item"));
     }
     let d = dir.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    blocking(StatusCode::INTERNAL_SERVER_ERROR, move || -> anyhow::Result<()> {
         std::fs::create_dir_all(&d)?;
         open::that_detached(&d)?;
         Ok(())
     })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .await?
+    .map_err(internal)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -838,13 +833,11 @@ async fn item_relations(State(app): State<AppRef>, Path(id): Path<String>, Json(
     }
     {
         let db = app.db();
-        if db.query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_none() {
-            return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
-        }
+        require_item(&db, &id)?;
         let avatar = |x: &str| -> bool {
             db.query_row("SELECT is_avatar FROM items WHERE id=?", [x], |r| r.get(0)).unwrap_or(false)
         };
-        let exists: bool = db.query_row("SELECT COUNT(*) FROM items WHERE id=?", [&target], |r| r.get::<_, i64>(0))? > 0;
+        let exists = item_exists(&db, &target)?;
         // Store as (asset, avatar).
         let (src, dst) = if avatar(&target) || !avatar(&id) { (id.clone(), target.clone()) } else { (target.clone(), id.clone()) };
         match b.get("action").and_then(Value::as_str) {
@@ -895,13 +888,11 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
     let (item_id, filename): (String, Option<String>) = app
         .db()
         .query_row("SELECT item_id, filename FROM downloadables WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(|_| ApiError(StatusCode::NOT_FOUND, "file not found".into()))?;
+        .map_err(|_| not_found("file not found"))?;
     let file_path = filename.as_deref().and_then(|f| safe_binary_path(&app, &item_id, f));
     match action.as_str() {
         "download" => {
-            if !app.booth.has_cookie() {
-                return Err(bad("Connect your BOOTH account first (Settings → Account)."));
-            }
+            require_login(&app)?;
             downloads::enqueue(&app, &[id]);
         }
         "cancel" => downloads::cancel(&app, id),
@@ -920,15 +911,12 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
             let state: String = app
                 .db()
                 .query_row("SELECT state FROM downloadables WHERE id=?", [id], |r| r.get(0))
-                .map_err(|_| ApiError(StatusCode::NOT_FOUND, "file not found".into()))?;
+                .map_err(|_| not_found("file not found"))?;
             if matches!(state.as_str(), "queued" | "downloading") {
                 return Err(bad("Cancel this download first."));
             }
             if let Some(p) = file_path {
-                tokio::task::spawn_blocking(move || std::fs::remove_file(&p))
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                blocking(StatusCode::INTERNAL_SERVER_ERROR, move || std::fs::remove_file(&p)).await?.map_err(internal)?;
             }
             let db = app.db();
             let removed: bool = db
@@ -979,12 +967,11 @@ pub fn reveal(path: &std::path::Path) {
 
 async fn shop_lookup(State(app): State<AppRef>, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let name = q.get("name").cloned().unwrap_or_default();
-    let found = tokio::task::spawn_blocking(move || {
+    let found = blocking(StatusCode::BAD_REQUEST, move || {
         let lang = app.lang();
         crate::shops::lookup(&app.db(), &lang, &name)
     })
-    .await
-    .map_err(|e| bad(&e.to_string()))??;
+    .await??;
     Ok(Json(found.unwrap_or(Value::Null)))
 }
 
@@ -1007,11 +994,11 @@ async fn shop_icon(State(app): State<AppRef>, Path(subdomain): Path<String>) -> 
 }
 
 async fn facets(State(app): State<AppRef>) -> ApiResult {
-    Ok(Json(tokio::task::spawn_blocking(move || query::facets(&app)).await.map_err(|e| bad(&e.to_string()))??))
+    Ok(Json(blocking(StatusCode::BAD_REQUEST, move || query::facets(&app)).await??))
 }
 
 async fn stats(State(app): State<AppRef>) -> ApiResult {
-    Ok(Json(tokio::task::spawn_blocking(move || query::stats(&app)).await.map_err(|e| bad(&e.to_string()))??))
+    Ok(Json(blocking(StatusCode::BAD_REQUEST, move || query::stats(&app)).await??))
 }
 
 // ---------- downloads ----------
@@ -1072,9 +1059,7 @@ async fn downloads_action(State(app): State<AppRef>, Path(action): Path<String>)
         }
         "cancel-all" => downloads::cancel_all(&app),
         "all" => {
-            if !app.booth.has_cookie() {
-                return Err(bad("Connect your BOOTH account first (Settings → Account)."));
-            }
+            require_login(&app)?;
             let n = downloads::enqueue_where(&app, "1", &[]);
             return Ok(Json(json!({ "queued": n })));
         }
@@ -1100,13 +1085,13 @@ async fn sync_cancel(State(app): State<AppRef>) -> ApiResult {
 
 async fn import_inspect(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     let path = b.get("path").and_then(Value::as_str).unwrap_or("").to_string();
-    Ok(Json(tokio::task::spawn_blocking(move || crate::import::inspect(&app, &path)).await.map_err(|e| bad(&e.to_string()))?))
+    Ok(Json(blocking(StatusCode::BAD_REQUEST, move || crate::import::inspect(&app, &path)).await?))
 }
 
 async fn import_start(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     let path = b.get("path").and_then(Value::as_str).unwrap_or("");
     let mode = crate::import::parse_mode(b.get("mode").and_then(Value::as_str).unwrap_or("move"));
-    let started = crate::import::start(&app, path, mode).map_err(|e| bad(&format!("{e:#}")))?;
+    let started = crate::import::start(&app, path, mode).map_err(bad_err)?;
     if !started {
         return Err(bad("A sync or import is already running."));
     }
@@ -1171,9 +1156,7 @@ async fn fetch_custom(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRes
         ApiError(code, msg)
     })?;
     if let Some(id) = &fetched.existing_id {
-        let mut d = query::detail(&app, id)?;
-        d["existing"] = json!(true);
-        return Ok(Json(d));
+        return Ok(Json(existing_detail(&app, id)?));
     }
     Ok(Json(serde_json::to_value(fetched).unwrap()))
 }
@@ -1182,19 +1165,13 @@ async fn fetch_custom(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRes
 async fn fetch_custom_image(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
     let url = b.get("url").and_then(Value::as_str).unwrap_or("");
     let index = b.get("index").and_then(Value::as_u64).unwrap_or(1) as u32;
-    let r = crate::custom::download_image(&app, &id, url, index)
-        .await
-        .map_err(|e| bad(&format!("{e:#}")))?;
-    Ok(Json(r))
+    Ok(Json(crate::custom::download_image(&app, &id, url, index).await.map_err(bad_err)?))
 }
 
 /// "Add item" -> "Custom item": creates the folder and descriptor. Images and files follow via upload.
 async fn create_custom(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     let a = app.clone();
-    let id = tokio::task::spawn_blocking(move || crate::custom::create(&a, &b))
-        .await
-        .map_err(|e| bad(&e.to_string()))?
-        .map_err(|e| bad(&format!("{e:#}")))?;
+    let id = blocking(StatusCode::BAD_REQUEST, move || crate::custom::create(&a, &b)).await?.map_err(bad_err)?;
     app.emit("item", json!({ "id": "*" }));
     Ok(Json(query::detail(&app, &id)?))
 }
@@ -1202,14 +1179,13 @@ async fn create_custom(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiRe
 /// Saves edited details of a custom item.
 async fn update_custom(State(app): State<AppRef>, Path(id): Path<String>, Json(b): Json<Value>) -> ApiResult {
     let (a, i) = (app.clone(), id.clone());
-    tokio::task::spawn_blocking(move || {
+    blocking(StatusCode::BAD_REQUEST, move || {
         crate::custom::update(&a, &i, &b)?;
         let _ = crate::relations::recompute(&a.db(), &a.lang());
         anyhow::Ok(())
     })
-    .await
-    .map_err(|e| bad(&e.to_string()))?
-    .map_err(|e| bad(&format!("{e:#}")))?;
+    .await?
+    .map_err(bad_err)?;
     crate::translate::spawn(&app);
     app.item_changed(&id);
     Ok(Json(query::detail(&app, &id)?))
@@ -1220,10 +1196,7 @@ async fn remove_custom_file(State(app): State<AppRef>, Path(id): Path<String>, J
     let kind = b.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
     let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
     let (a, i) = (app.clone(), id.clone());
-    tokio::task::spawn_blocking(move || crate::custom::remove_file(&a, &i, &kind, &name))
-        .await
-        .map_err(|e| bad(&e.to_string()))?
-        .map_err(|e| bad(&format!("{e:#}")))?;
+    blocking(StatusCode::BAD_REQUEST, move || crate::custom::remove_file(&a, &i, &kind, &name)).await?.map_err(bad_err)?;
     app.item_changed(&id);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1233,28 +1206,21 @@ async fn upload_to_item(State(app): State<AppRef>, Path(id): Path<String>, Query
     let kind = q.get("kind").map(String::as_str).unwrap_or("file");
     let name = q.get("name").map(String::as_str).unwrap_or("");
     let index = q.get("index").and_then(|i| i.parse().ok());
-    let r = crate::custom::upload(&app, &id, kind, name, index, body).await.map_err(|e| bad(&format!("{e:#}")))?;
-    Ok(Json(r))
+    Ok(Json(crate::custom::upload(&app, &id, kind, name, index, body).await.map_err(bad_err)?))
 }
 
 /// Re-reads an item's folder (files, images, descriptor), then refreshes thumbnail and relations.
 async fn rescan_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiResult {
-    if !crate::config::valid_id(&id) {
-        return Err(bad("invalid item"));
-    }
-    let exists = app.db().query_row("SELECT 1 FROM items WHERE id=?", [&id], |_| Ok(())).optional()?.is_some();
-    if !exists {
-        return Err(ApiError(StatusCode::NOT_FOUND, "item not found".into()));
-    }
+    check_id(&id)?;
+    require_item(&app.db(), &id)?;
     let a = app.clone();
     let i = id.clone();
-    tokio::task::spawn_blocking(move || {
+    blocking(StatusCode::BAD_REQUEST, move || {
         let _ = crate::scan::scan_item(&a, &i);
         let _ = crate::thumbs::ensure(&a, &i);
         let _ = crate::relations::recompute(&a.db(), &a.lang());
     })
-    .await
-    .map_err(|e| bad(&e.to_string()))?;
+    .await?;
     crate::translate::spawn(&app);
     app.emit("item", json!({ "id": "*" }));
     Ok(Json(query::detail(&app, &id)?))
@@ -1263,9 +1229,7 @@ async fn rescan_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
 /// Translation status plus how much is still untranslated (Settings -> Translation).
 async fn translate_info(State(app): State<AppRef>) -> ApiResult {
     let a = app.clone();
-    let missing = tokio::task::spawn_blocking(move || crate::translate::missing(&a))
-        .await
-        .map_err(|e| bad(&e.to_string()))??;
+    let missing = blocking(StatusCode::BAD_REQUEST, move || crate::translate::missing(&a)).await??;
     let cfg = app.cfg();
     Ok(Json(json!({
         "enabled": cfg.translate_enabled,
@@ -1278,26 +1242,18 @@ async fn translate_info(State(app): State<AppRef>) -> ApiResult {
 
 /// "Re-translate names": queues all translated item and shop names for translation again and starts a run.
 async fn translate_redo_names(State(app): State<AppRef>) -> ApiResult {
-    if !app.cfg().translate_enabled {
-        return Err(bad("Turn translation on first."));
-    }
+    require_translation(&app)?;
     let a = app.clone();
-    let names = tokio::task::spawn_blocking(move || crate::translate::redo_names(&a))
-        .await
-        .map_err(|e| bad(&e.to_string()))??;
+    let names = blocking(StatusCode::BAD_REQUEST, move || crate::translate::redo_names(&a)).await??;
     crate::translate::spawn(&app);
     Ok(Json(json!({ "ok": true, "names": names })))
 }
 
 /// "Re-translate descriptions": queues all translated descriptions for translation again and starts a run.
 async fn translate_redo_descriptions(State(app): State<AppRef>) -> ApiResult {
-    if !app.cfg().translate_enabled {
-        return Err(bad("Turn translation on first."));
-    }
+    require_translation(&app)?;
     let a = app.clone();
-    let descriptions = tokio::task::spawn_blocking(move || crate::translate::redo_descriptions(&a))
-        .await
-        .map_err(|e| bad(&e.to_string()))??;
+    let descriptions = blocking(StatusCode::BAD_REQUEST, move || crate::translate::redo_descriptions(&a)).await??;
     crate::translate::spawn(&app);
     Ok(Json(json!({ "ok": true, "descriptions": descriptions })))
 }
@@ -1313,9 +1269,7 @@ async fn translate_local_delete(State(app): State<AppRef>) -> ApiResult {
 
 /// "Translate now": starts a run (or makes the running one pick up everything new).
 async fn translate_start(State(app): State<AppRef>) -> ApiResult {
-    if !app.cfg().translate_enabled {
-        return Err(bad("Turn translation on first."));
-    }
+    require_translation(&app)?;
     crate::translate::spawn(&app);
     Ok(Json(json!({ "ok": true })))
 }
@@ -1333,9 +1287,8 @@ async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
         .filter(|p| !crate::config::is_unc_path(p));
     #[cfg(all(windows, feature = "window"))]
     {
-        let picked = tokio::task::spawn_blocking(move || crate::window::pick_folder(&title, start.as_deref()))
-            .await
-            .map_err(|e| bad(&e.to_string()))?
+        let picked = blocking(StatusCode::BAD_REQUEST, move || crate::window::pick_folder(&title, start.as_deref()))
+            .await?
             .map_err(|e| ApiError(StatusCode::CONFLICT, e.into()))?;
         Ok(Json(json!({ "path": picked.map(|p| p.to_string_lossy().into_owned()) })))
     }
@@ -1349,10 +1302,8 @@ async fn pick_folder(Json(b): Json<Value>) -> ApiResult {
 /// "Check for updates": checks GitHub Releases immediately, bypassing the cache.
 async fn update_check(State(app): State<AppRef>) -> ApiResult {
     // Spawned so a dropped request can't leave the status stuck on "checking".
-    let st = tokio::spawn(async move { crate::update::check(&app, true).await })
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(serde_json::to_value(st).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?))
+    let st = tokio::spawn(async move { crate::update::check(&app, true).await }).await.map_err(internal)?;
+    Ok(Json(serde_json::to_value(st).map_err(internal)?))
 }
 
 /// Settings -> About -> Quit: ends the app (needed in browser mode, where there is no window to close).
@@ -1368,14 +1319,11 @@ async fn quit(State(app): State<AppRef>) -> Json<Value> {
 
 async fn update_settings(State(app): State<AppRef>, Json(b): Json<Value>) -> ApiResult {
     let valid_api_key = |v: &str| !v.is_empty() && v.len() <= 256 && v.is_ascii() && !v.chars().any(|c| c.is_control());
-    if let Some(v) = b.get("deepl_key").and_then(Value::as_str).map(str::trim) {
-        if !v.is_empty() && !valid_api_key(v) {
-            return Err(bad("That DeepL API key contains invalid characters."));
-        }
-    }
-    if let Some(v) = b.get("langbly_key").and_then(Value::as_str).map(str::trim) {
-        if !v.is_empty() && !valid_api_key(v) {
-            return Err(bad("That Langbly API key contains invalid characters."));
+    for (key, service) in [("deepl_key", "DeepL"), ("langbly_key", "Langbly")] {
+        if let Some(v) = b.get(key).and_then(Value::as_str).map(str::trim) {
+            if !v.is_empty() && !valid_api_key(v) {
+                return Err(bad(&format!("That {service} API key contains invalid characters.")));
+            }
         }
     }
     let (lang_changed, translate_on, updates_on, status_changed) = {
