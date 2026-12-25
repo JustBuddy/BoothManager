@@ -401,9 +401,13 @@ fn settings_redirect(resp: &Response, url: &str) -> Result<Option<String>> {
     Ok((is_https_accounts(&u) && u.path().trim_end_matches('/').ends_with("/settings")).then_some(loc))
 }
 
+fn is_signed_in_html(body: &str) -> bool {
+    !body.trim().is_empty() && !body.contains("users/sign_in\" method=\"post\"")
+}
+
 async fn is_signed_in_page(resp: Response) -> bool {
-    let body = resp.text().await.unwrap_or_default();
-    !body.contains("users/sign_in\" method=\"post\"")
+    let Ok(body) = resp.text().await else { return false };
+    is_signed_in_html(&body)
 }
 
 fn is_booth_login_redirect(u: &url::Url) -> bool {
@@ -495,7 +499,7 @@ pub fn is_not_logged_in(e: &anyhow::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_booth_login_redirect, is_public_ip};
+    use super::{is_booth_login_redirect, is_public_ip, is_signed_in_html};
     use std::net::IpAddr;
 
     #[test]
@@ -533,5 +537,13 @@ mod tests {
         assert!(!is_booth_login_redirect(
             &url::Url::parse("https://booth.pximg.net/dl/1234/sign_in_ui_pack.zip?sig=abc").unwrap()
         ));
+    }
+
+    #[test]
+    fn signed_in_page_rejects_empty_and_login_form() {
+        assert!(!is_signed_in_html(""));
+        assert!(!is_signed_in_html("   \n\t "));
+        assert!(!is_signed_in_html(r#"<form action="/users/sign_in" method="post"></form>"#));
+        assert!(is_signed_in_html("<html><body>Account settings</body></html>"));
     }
 }

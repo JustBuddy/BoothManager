@@ -308,17 +308,20 @@ function toast(level, message, action = null) {
 
 /* ============================================================ overlays / layers */
 const layers = [];
-const FOCUSABLE_SEL = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_SEL = 'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
 function getFocusables(root) {
   if (!root) return [];
-  return [...root.querySelectorAll(FOCUSABLE_SEL)].filter((el) => !el.hidden && !el.closest('[hidden], [inert]') && el.offsetParent !== null);
+  return [...root.querySelectorAll(FOCUSABLE_SEL)].filter((el) => {
+    if (el.hidden || el.closest('[hidden], [inert]')) return false;
+    return el.checkVisibility ? el.checkVisibility() : el.offsetParent !== null || getComputedStyle(el).position === 'fixed';
+  });
 }
 function pushLayer(l) {
   const a = document.activeElement;
   // Only restore focus on close if the opener had keyboard focus (or text-input focus),
   // so dismissing a mouse-opened modal with Esc doesn't leave a stuck :focus-visible highlight.
   const restore = a instanceof HTMLElement && (a.matches?.(':focus-visible') || a.classList.contains('sel') || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
-  l.prevFocus = restore ? a : null;
+  l.prevFocus = restore ? a : (layers.length > 0 ? layers[layers.length - 1].root : null);
   layers.push(l);
   lockUpdate();
 }
@@ -707,7 +710,7 @@ el.q.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { runSearch(); noteSearch(S.q); el.q.blur(); }
   else if (e.key === 'ArrowDown' && !el.q.value && openPop?.pop !== el.qRecent) { e.preventDefault(); openRecent(true); }
   else if (e.key === 'Escape') {
-    if (openPop?.pop === el.qHelp) { closePop(); e.stopPropagation(); return; }
+    if (openPop) { closePop(); e.stopPropagation(); return; }
     if (el.q.value) { setQuery(''); } else el.q.blur();
     e.stopPropagation();
   }
@@ -2355,15 +2358,16 @@ function replaceCell(idx) {
 function refreshNames() {
   S.items.forEach((it, i) => {
     const c = cells[i]; if (!c) return;
+    if (c.classList.contains('hero')) { replaceCell(i); return; }
     const n = itemName(it);
     const nameEl = c.querySelector('.name');
-    if (nameEl.textContent !== n) nameEl.textContent = n;
+    if (nameEl && nameEl.textContent !== n) nameEl.textContent = n;
     const full = fullName(it);
     const cardEl = c.querySelector('.card');
-    if (cardEl.title !== full) cardEl.title = full;
+    if (cardEl && cardEl.title !== full) cardEl.title = full;
     const sh = shopName(it) || ' ';
     const shopEl = c.querySelector('.shop');
-    if (shopEl.textContent !== sh) shopEl.textContent = sh;
+    if (shopEl && shopEl.textContent !== sh) shopEl.textContent = sh;
   });
   if (S.detail) renderHead();
 }
@@ -2577,21 +2581,27 @@ async function loadItems({ silent = false, beforeRender = null } = {}) {
   S.total = r?.total ?? items.length;
   S.loaded = true;
   renderEmpty(); updateCount();
-  if (!S.idsFull) collectAllIds();
 }
-// Knowing every library id lets descriptions link to in-app items. A library-wide change
-// (SSE item event "*") or an unknown new id sets idsFull back to false, so the next load refreshes the set.
+// Knowing every library id lets descriptions link to in-app items. Loaded lazily only when a
+// description actually mentions a Booth item link not yet in S.ids.
 let idsGen = 0;
-const invalidateIds = () => { S.idsFull = false; idsGen++; };
-async function collectAllIds() {
-  S.idsFull = true;
+let idsPromise = null;
+const invalidateIds = () => { S.idsFull = false; idsGen++; idsPromise = null; };
+function collectAllIds() {
+  if (S.idsFull) return Promise.resolve();
+  if (idsPromise) return idsPromise;
   const gen = idsGen;
-  try {
-    const r = await api('/api/items?adult=show', { quiet: true });
-    if (gen !== idsGen) return; // invalidated while this was in flight; the next load fetches anew
-    S.ids.clear();
-    for (const x of r?.items || []) S.ids.add(x.id);
-  } catch { if (gen === idsGen) S.idsFull = false; }
+  idsPromise = (async () => {
+    try {
+      const r = await api('/api/items?adult=show', { quiet: true });
+      if (gen !== idsGen) return;
+      S.ids.clear();
+      for (const x of r?.items || []) S.ids.add(x.id);
+      S.idsFull = true;
+    } catch { /* retry lazily next time */ }
+    finally { if (gen === idsGen) idsPromise = null; }
+  })();
+  return idsPromise;
 }
 // One reload at a time. A sooner request pulls a pending later one forward (the sync-end reload must
 // not wait behind a slow one scheduled during the sync); a later request never delays a pending one.
@@ -3289,11 +3299,15 @@ function stubDetail(id) {
 }
 
 let openStubTimer = 0;
+let openCtl = null;
 async function openItem(id, { fromUrl = false } = {}) {
   id = String(id);
   if (!fromUrl && S.q) noteSearch(S.q);
   buildItemModal();
   clearTimeout(openStubTimer);
+  openCtl?.abort();
+  const ctl = new AbortController();
+  openCtl = ctl;
   const wasOpen = S.openId !== null;
   S.openId = id;
   touchDetail();
@@ -3310,16 +3324,19 @@ async function openItem(id, { fromUrl = false } = {}) {
     M.body.scrollTop = 0; M.dialog.scrollTop = 0;
     if (!shown) { shown = true; showOv(M.ov); setTimeout(focusModal, 30); }
   };
-  openStubTimer = setTimeout(() => { if (S.openId === id) show(stubDetail(id), true); }, 80);
+  openStubTimer = setTimeout(() => { if (S.openId === id && !ctl.signal.aborted) show(stubDetail(id), true); }, 80);
   try {
-    const d = await api('/api/items/' + ipath(id));
+    const d = await api('/api/items/' + ipath(id), { signal: ctl.signal });
     clearTimeout(openStubTimer);
-    if (S.openId !== id) return;
+    if (ctl.signal.aborted || S.openId !== id) return;
     show(d, false);
     patchCard(d);
-  } catch {
+  } catch (e) {
     clearTimeout(openStubTimer);
+    if (e?.name === 'AbortError' || ctl.signal.aborted) return;
     if (S.openId === id) closeItem();
+  } finally {
+    if (openCtl === ctl) openCtl = null;
   }
 }
 function closeItem() {
@@ -3329,6 +3346,8 @@ function closeItem() {
 }
 function hideItem() {
   clearTimeout(openStubTimer);
+  openCtl?.abort();
+  openCtl = null;
   M.car?.stop?.();
   if (S.openId === null) return;
   S.openId = null; S.detail = null;
@@ -3745,8 +3764,9 @@ function linkPicker(d) {
   }
   input.addEventListener('input', () => {
     done = false;
-    if (!input.value.trim()) { results = []; active = -1; open(false); }
-    else if (!results.length) draw();
+    results = []; active = -1;
+    if (!input.value.trim()) { open(false); return; }
+    draw();
     lookup();
   });
   input.addEventListener('keydown', (e) => {
@@ -3832,6 +3852,7 @@ const BOOTH_ITEM_RE = /^https?:\/\/(?:[\w-]+\.)?booth\.pm\/(?:[a-z]{2}(?:-[a-z]+
 function linkify(text) {
   const frag = document.createDocumentFragment();
   let last = 0;
+  let unknownBooth = false;
   for (const m of text.matchAll(URL_RE)) {
     let url = m[0];
     const trail = url.match(/[.,;:!?)\]}]+$/);
@@ -3844,11 +3865,13 @@ function linkify(text) {
       a.addEventListener('click', (e) => { if (e.ctrlKey || e.metaKey || e.shiftKey || e.button) return; e.preventDefault(); openItem(id); });
       frag.append(a);
     } else if (safeUrl(url)) {
+      if (bm) unknownBooth = true;
       frag.append(h('a', { href: safeUrl(url), target: '_blank', rel: 'noopener noreferrer', text: url }));
     } else frag.append(url);
     last = m.index + url.length;
   }
   if (last < text.length) frag.append(text.slice(last));
+  frag._unknownBooth = unknownBooth;
   return frag;
 }
 function renderDesc() {
@@ -3858,11 +3881,20 @@ function renderDesc() {
   const useEn = hasEn && (prefs.descEn || (!d.description && hasEn));
   const text = (useEn ? d.description_en : d.description) || '';
   const body = h('div', { class: 'desc' });
-  if (text) body.append(linkify(text)); else body.append(h('span', { class: 'muted', text: d._stub ? 'Loading...' : 'No description.' }));
+  let unknownBooth = false;
+  if (text) {
+    const frag = linkify(text);
+    unknownBooth = !!frag._unknownBooth;
+    body.append(frag);
+  } else body.append(h('span', { class: 'muted', text: d._stub ? 'Loading...' : 'No description.' }));
   fill(M.pDesc, 
     hasEn && d.description ? h('div', { class: 'toolbar' }, h('button', { class: 'btn sm', type: 'button', onclick: () => { prefs.descEn = !useEn; savePrefs(); renderDesc(); } },
       useEn ? 'Show original' : 'Show translation'), h('span', { class: 'muted small', text: useEn ? 'Showing the translated description' : 'Showing the original description' })) : null,
     body);
+  if (unknownBooth && !S.idsFull) {
+    const openId = d.id;
+    collectAllIds().then(() => { if (S.openId === openId && S.detail?.id === openId && !M.pDesc.hidden) renderDesc(); });
+  }
 }
 
 /* ============================================================ downloads panel */
@@ -4170,7 +4202,7 @@ function secAccount() {
         const b = e.currentTarget;
         if (!await confirmDialog('Log out?', 'The stored session cookie will be removed from this PC. Your downloaded files stay.', 'Log out', true)) return;
         b.disabled = true;
-        try { await post('/api/logout'); S.settings = await api('/api/settings', { quiet: true }); loadStatus(); showSection('account'); } catch { if (b.isConnected) b.disabled = false; }
+        try { await post('/api/logout'); S.settings = await api('/api/settings', { quiet: true }); loadStatus(); if (ST.open && ST.cur === 'account') showSection('account'); } catch { if (b.isConnected) b.disabled = false; }
       }, text: 'Log out' }) : null),
     h('div', { class: 'lbl sec', text: 'Session cookie' }),
     h('div', { class: 'row' }, input, save), msg,

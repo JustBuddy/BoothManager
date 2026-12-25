@@ -58,6 +58,7 @@ pub fn start(app: &AppRef, full: bool) -> bool {
             s.last_attempt = Some(finished);
             match &res {
                 Ok(_) => s.last_finished = Some(finished),
+                Err(_) if app.cancelled() => {}
                 Err(e) => s.last_error = Some(format!("{e:#}")),
             }
         }
@@ -66,7 +67,7 @@ pub fn start(app: &AppRef, full: bool) -> bool {
         }
         match res {
             Ok(msg) => app.toast("success", msg),
-            Err(e) if app.cancelled() => app.toast("info", format!("Sync cancelled ({e})")),
+            Err(_) if app.cancelled() => app.toast("info", "Sync cancelled"),
             Err(e) => app.toast("error", format!("Sync failed: {e:#}")),
         }
         app.emit("item", serde_json::json!({ "id": "*" }));

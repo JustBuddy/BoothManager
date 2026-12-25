@@ -88,6 +88,8 @@ fn open_with(path: &Path, network: bool) -> Result<Connection> {
         CREATE INDEX IF NOT EXISTS dl_item ON downloadables(item_id);
         CREATE INDEX IF NOT EXISTS dl_item_pos ON downloadables(item_id, removed, position, id);
         CREATE INDEX IF NOT EXISTS dl_state ON downloadables(state, removed);
+        CREATE INDEX IF NOT EXISTS dl_recent ON downloadables(downloaded_at DESC) WHERE state='done' AND downloaded_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS dl_new ON downloadables(item_id) WHERE is_new=1 AND removed=0;
         CREATE INDEX IF NOT EXISTS items_shop ON items(shop_name);
         CREATE INDEX IF NOT EXISTS items_shop_nocase ON items(shop_name COLLATE NOCASE);
         CREATE INDEX IF NOT EXISTS items_shop_url ON items(shop_url);
@@ -195,6 +197,85 @@ pub fn reindex(conn: &Connection, id: &str, lang: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rebuilds the full-text rows for a batch of items with a single FTS scan and translation lookup.
+pub fn reindex_many(conn: &Connection, ids: &[String], lang: &str) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if ids.len() == 1 {
+        return reindex(conn, &ids[0], lang);
+    }
+    let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let old: Vec<i64> = {
+        let mut st = conn.prepare("SELECT rowid, id FROM items_fts")?;
+        let v = st
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .filter(|(_, id)| id_set.contains(id.as_str()))
+            .map(|(rowid, _)| rowid)
+            .collect();
+        v
+    };
+    {
+        let mut del = conn.prepare("DELETE FROM items_fts WHERE rowid=?")?;
+        for r in old {
+            del.execute([r])?;
+        }
+    }
+    let tr_map: std::collections::HashMap<String, String> = {
+        let mut st = conn.prepare("SELECT src, text FROM translations WHERE lang=?1")?;
+        let m = st
+            .query_map([lang], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        m
+    };
+    type Row = (String, Option<String>, Option<String>, String, String, Option<String>);
+    let mut sel = conn.prepare("SELECT name, shop_name, description, tags, aliases, display_name FROM items WHERE id=?")?;
+    let mut ins = conn.prepare("INSERT INTO items_fts(id, body) VALUES(?1, ?2)")?;
+    let mut body_buf = String::with_capacity(4096);
+    for id in ids {
+        let row: Option<Row> = sel
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .optional()?;
+        let Some((name, shop, desc, tags, aliases, display)) = row else { continue };
+        body_buf.clear();
+        let push = |buf: &mut String, s: &str| {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(s);
+        };
+        push(&mut body_buf, id);
+        push(&mut body_buf, &name);
+        if let Some(d) = &display {
+            push(&mut body_buf, d);
+        }
+        if let Some(t) = tr_map.get(&name) {
+            push(&mut body_buf, t);
+        }
+        if let Some(s) = &shop {
+            push(&mut body_buf, s);
+            if let Some(t) = tr_map.get(s) {
+                push(&mut body_buf, t);
+            }
+        }
+        for list in [&tags, &aliases] {
+            for x in serde_json::from_str::<Vec<String>>(list).unwrap_or_default() {
+                push(&mut body_buf, &x);
+            }
+        }
+        if let Some(d) = &desc {
+            push(&mut body_buf, d);
+            if let Some(t) = tr_map.get(d) {
+                push(&mut body_buf, t);
+            }
+        }
+        ins.execute(params![id, body_buf])?;
+    }
+    Ok(())
+}
+
 /// Rebuilds the whole search index in one transaction. Holds the connection throughout (about 1.5 ms per item),
 /// so code that runs while the app is in use calls `reindex_all_chunked` instead.
 pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
@@ -217,13 +298,32 @@ pub fn reindex_all(conn: &Connection, lang: &str) -> Result<()> {
 /// place, so search stays complete while it runs.
 pub fn reindex_all_chunked(app: &crate::state::AppRef, lang: &str) -> Result<()> {
     const CHUNK: usize = 100;
-    let bodies = fts_bodies(&app.db(), lang)?;
+    // Snapshot item bodies and existing FTS rowids once upfront so chunks don't each rescan items_fts.
+    let (bodies, mut rowids_by_id, mut last_changes) = {
+        let db = app.db();
+        let bodies = fts_bodies(&db, lang)?;
+        let mut map: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::with_capacity(bodies.len());
+        {
+            let mut st = db.prepare("SELECT rowid, id FROM items_fts")?;
+            for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+                let (rowid, id) = r?;
+                map.entry(id).or_default().push(rowid);
+            }
+        }
+        (bodies, map, db.total_changes())
+    };
     for chunk in bodies.chunks(CHUNK) {
         let db = app.db();
-        let ids: std::collections::HashSet<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
         let tx = db.unchecked_transaction()?;
-        // `id` is UNINDEXED, so find the old rows once per chunk instead of once per item.
-        let old: Vec<i64> = {
+        let old: Vec<i64> = if db.total_changes() == last_changes {
+            chunk
+                .iter()
+                .filter_map(|(id, _)| rowids_by_id.remove(id))
+                .flatten()
+                .collect()
+        } else {
+            // Another writer touched the DB between chunks; scan to avoid stale rowids or duplicate rows.
+            let ids: std::collections::HashSet<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
             let mut st = tx.prepare("SELECT rowid, id FROM items_fts")?;
             let v = st
                 .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
@@ -244,6 +344,7 @@ pub fn reindex_all_chunked(app: &crate::state::AppRef, lang: &str) -> Result<()>
             }
         }
         tx.commit()?;
+        last_changes = db.total_changes();
     }
     // Rows of items deleted meanwhile (by id against the table, so items added meanwhile are kept).
     let db = app.db();
@@ -495,6 +596,30 @@ mod tests {
             let hit: String = conn.query_row("SELECT id FROM items_fts WHERE items_fts MATCH ?", [q], |r| r.get(0)).unwrap();
             assert_eq!(hit, "1");
         }
+        drop(conn);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn reindex_many_replaces_rows_without_duplicates() {
+        let p = std::env::temp_dir().join(format!("bm-fts-many-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let conn = open(&p).unwrap();
+        for (id, name) in [("1", "Alpha Coat"), ("2", "Beta Shoes"), ("3", "Gamma Hat")] {
+            conn.execute("INSERT INTO items(id, name, added_at) VALUES(?1, ?2, 1)", params![id, name]).unwrap();
+        }
+        reindex_all(&conn, "en").unwrap();
+        conn.execute("UPDATE items SET name='Delta Coat' WHERE id='1'", []).unwrap();
+        conn.execute("UPDATE items SET name='Epsilon Shoes' WHERE id='2'", []).unwrap();
+        reindex_many(&conn, &["1".into(), "2".into()], "en").unwrap();
+
+        let total: i64 = conn.query_row("SELECT count(*) FROM items_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 3);
+        let hit: String = conn.query_row("SELECT id FROM items_fts WHERE items_fts MATCH '\"Delta\"'", [], |r| r.get(0)).unwrap();
+        assert_eq!(hit, "1");
+        let old: i64 = conn.query_row("SELECT count(*) FROM items_fts WHERE items_fts MATCH '\"Alpha\"'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old, 0);
+
         drop(conn);
         let _ = std::fs::remove_file(&p);
     }

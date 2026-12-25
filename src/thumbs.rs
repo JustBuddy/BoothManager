@@ -232,7 +232,7 @@ pub fn ensure(app: &AppRef, id: &str) -> Result<Option<PathBuf>> {
     }
     let src_path = app.paths.item_dir(id).join(&src);
     let accent = build_thumb_file(&src_path, &out, &stamp, v).inspect_err(|e| note_failure(app, id, v, e))?;
-    app.db().execute("UPDATE items SET accent=? WHERE id=?", params![accent, id])?;
+    app.db().execute("UPDATE items SET accent=?1 WHERE id=?2 AND accent IS NOT ?1", params![accent, id])?;
     Ok(Some(out))
 }
 
@@ -359,7 +359,7 @@ pub async fn generate_missing(app: AppRef) {
         let _ = tokio::task::spawn_blocking(move || {
             let db = app2.db();
             if let Ok(tx) = db.unchecked_transaction() {
-                if let Ok(mut st) = tx.prepare("UPDATE items SET accent=?1 WHERE id=?2") {
+                if let Ok(mut st) = tx.prepare("UPDATE items SET accent=?1 WHERE id=?2 AND accent IS NOT ?1") {
                     for (id, accent) in updates {
                         let _ = st.execute(params![accent, id]);
                     }
@@ -368,8 +368,8 @@ pub async fn generate_missing(app: AppRef) {
             };
         })
         .await;
+        app.emit("item", serde_json::json!({ "id": "*" }));
     }
-    app.emit("item", serde_json::json!({ "id": "*" }));
 }
 
 #[cfg(test)]

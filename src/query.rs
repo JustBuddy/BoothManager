@@ -653,9 +653,10 @@ pub fn detail(app: &AppRef, id: &str) -> Result<Value> {
     drop(db);
 
     let local = local_images(&dir, &remote);
+    let local_keys: HashSet<String> = local.iter().map(|n| crate::items::image_key(n)).collect();
     let mut imgs: Vec<String> = local.iter().map(|n| media_url(id, n)).collect();
     for r in &remote {
-        let present = crate::items::image_file_name(r).is_some_and(|n| local.contains(&n));
+        let present = crate::items::local_image_name(r).is_some_and(|n| local_keys.contains(&crate::items::image_key(&n)));
         if !present {
             imgs.push(r.clone());
         }

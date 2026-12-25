@@ -52,6 +52,7 @@ pub fn spawn(app: &AppRef) {
             app.translate_again.store(false, Ordering::SeqCst);
             match run(&app).await {
                 Ok(n) => count += n,
+                Err(e) if e.is::<Interrupted>() => {}
                 Err(e) => {
                     error = Some(format!("{e:#}"));
                     // Do not start over right away after an error (e.g. a quota): wait for the next trigger.
@@ -461,7 +462,7 @@ async fn rate_limited(app: &AppRef, provider: &str, resp: &reqwest::Response, at
     app.translate.lock().unwrap().waiting = None;
     app.mark_status();
     if !keep {
-        bail!("translation interrupted");
+        return Err(Interrupted.into());
     }
     Ok(())
 }
@@ -628,9 +629,21 @@ async fn send_retrying(
     bail!("{provider} keeps refusing requests (rate limited)")
 }
 
+/// Marker for an intentional stop/restart (provider or language changed, or translation turned off).
+#[derive(Debug)]
+pub(crate) struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("translation interrupted")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 async fn wait_or_interrupt(app: &AppRef, dur: Duration) -> Result<()> {
     if !sleep_or_stop(app, dur).await {
-        bail!("translation interrupted");
+        return Err(Interrupted.into());
     }
     Ok(())
 }

@@ -303,6 +303,7 @@ async fn run_one(app: AppRef, id: i64) {
     let ctl = app.downloads.inner.lock().unwrap().active.get(&id).map(|a| a.ctl.clone());
     let Some(ctl) = ctl else { return };
     let res = download(&app, id, &ctl).await;
+    app.persist_rotated_cookie();
     match res {
         Ok(()) => {
             app.downloads.inner.lock().unwrap().active.remove(&id);
@@ -553,7 +554,11 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         let part = part_path(&dir, &name);
         let mut existing = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
 
-        let mut req = app.booth.anon.get(&signed);
+        let mut req = app
+            .booth
+            .anon
+            .get(&signed)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
         if existing > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
         }
@@ -621,6 +626,12 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false, None)?;
             target = Some((new_name.clone(), new_path.clone()));
             let new_part = part_path(&dir, &new_name);
+            if resumed {
+                // `resp` started at byte `existing` of the old `.part`; restart from byte 0 on `new_part`.
+                drop(resp);
+                last_err = anyhow!("target file already existed, restarting under new name");
+                continue;
+            }
             (new_name, new_path, new_part)
         } else {
             (name, path, part)

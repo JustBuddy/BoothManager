@@ -443,34 +443,6 @@ mod tests {
         db::open(&p).unwrap()
     }
 
-    /// Recomputes the links of a database copy (path in BM_REL_DB) and prints what changed.
-    /// `cargo test relations::tests::diff_copy -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn diff_copy() {
-        let Ok(p) = std::env::var("BM_REL_DB") else { return };
-        let c = db::open(std::path::Path::new(&p)).unwrap();
-        let read = |c: &Connection| -> HashSet<(String, String)> {
-            c.prepare("SELECT src, dst FROM relations WHERE kind<>'manual'")
-                .unwrap()
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-                .unwrap()
-                .map(|r| r.unwrap())
-                .collect()
-        };
-        let name = |id: &str| -> String { c.query_row("SELECT name FROM items WHERE id=?", [id], |r| r.get(0)).unwrap_or_default() };
-        let before = read(&c);
-        recompute(&c, "en").unwrap();
-        let after = read(&c);
-        println!("before {} after {}", before.len(), after.len());
-        for (s, d) in after.difference(&before) {
-            println!("+ {} -> {}", name(s), name(d));
-        }
-        for (s, d) in before.difference(&after) {
-            println!("- {} -> {}", name(s), name(d));
-        }
-    }
-
     #[test]
     fn kana_words() {
         assert!(kana_word_in("ルナ対応 衣装", "ルナ"));

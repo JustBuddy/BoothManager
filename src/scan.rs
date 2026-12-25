@@ -18,6 +18,7 @@ struct DbItem {
     image_bytes: i64,
     thumb_src: Option<String>,
     thumb_sig: Option<i64>,
+    hidden: bool,
     missing_hid: bool,
     first_download_at: Option<i64>,
     shop_url: Option<String>,
@@ -79,7 +80,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
         let db = app.db();
         let items_map: HashMap<String, DbItem> = {
             let mut st = db.prepare(
-                "SELECT id, source, meta_at, images, image_bytes, thumb_src, missing_hid, first_download_at, shop_url, thumb_sig FROM items",
+                "SELECT id, source, meta_at, images, image_bytes, thumb_src, missing_hid, first_download_at, shop_url, thumb_sig, hidden FROM items",
             )?;
             let v = st
                 .query_map([], |r| {
@@ -92,6 +93,7 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                             image_bytes: r.get(4)?,
                             thumb_src: r.get(5)?,
                             thumb_sig: r.get(9)?,
+                            hidden: r.get(10)?,
                             missing_hid: r.get(6)?,
                             first_download_at: r.get(7)?,
                             shop_url: r.get(8)?,
@@ -247,10 +249,8 @@ pub fn scan(app: &AppRef, only: Option<&str>) -> Result<usize> {
                 }
             }
         }
-        for id in &to_reindex {
-            if let Err(e) = crate::db::reindex(&tx, id, &lang) {
-                eprintln!("reindex {id}: {e}");
-            }
+        if let Err(e) = crate::db::reindex_many(&tx, &to_reindex, &lang) {
+            eprintln!("reindex: {e}");
         }
         tx.commit()?;
         if db.total_changes() != changes_start {
@@ -270,7 +270,7 @@ fn scan_dir_fs(
     let dir = app.paths.item_dir(id);
     let booth_id: Option<u64> = id.parse().ok();
     let mut has_binary = false;
-    let mut has_descriptor = false;
+    let mut descriptor_mtime: Option<i64> = None;
     let mut has_page_json = false;
     let mut has_legacy_card = false;
     let mut img_present = Vec::new();
@@ -289,7 +289,16 @@ fn scan_dir_fs(
                     }
                 } else if ft.is_file() {
                     match name.as_str() {
-                        "item_descriptor.json" => has_descriptor = true,
+                        "item_descriptor.json" => {
+                            descriptor_mtime = Some(
+                                e.metadata()
+                                    .ok()
+                                    .and_then(|m| m.modified().ok())
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(i64::MAX),
+                            );
+                        }
                         "_BoothPage.json" => has_page_json = true,
                         "_BoothInnerHtmlList.json" => has_legacy_card = true,
                         _ if !name.starts_with('.') && is_image(&name) => {
@@ -315,7 +324,17 @@ fn scan_dir_fs(
         list_files(&bin, &bin, &mut files)?;
     }
 
-    let descriptor = if exists && has_descriptor { read_json(&dir.join("item_descriptor.json")) } else { None };
+    let descriptor = if exists {
+        descriptor_mtime.and_then(|mtime| {
+            // Skip reading unchanged custom descriptors that haven't been modified since meta_at was recorded.
+            let unchanged_custom = db_item.is_some_and(|i| {
+                i.source == "custom" && i.meta_at.is_some_and(|meta_at| mtime.saturating_add(1) < meta_at)
+            });
+            (!unchanged_custom).then(|| read_json(&dir.join("item_descriptor.json"))).flatten()
+        })
+    } else {
+        None
+    };
 
     let meta_missing = db_item.is_none_or(|i| i.meta_at.is_none());
     let shop_missing = db_item.is_some_and(|i| {
@@ -324,7 +343,25 @@ fn scan_dir_fs(
     });
     let needs_page_heal = dls.is_some_and(|list| list.iter().any(|d| d.4 && !d.5));
     let need_page = exists && booth_id.is_some() && has_page_json && (meta_missing || shop_missing || needs_page_heal);
-    let (page_raw, page_val) = if need_page { read_page(&dir) } else { (None, None) };
+    let (mut page_raw, mut page_val) = if need_page { read_page(&dir) } else { (None, None) };
+    // Avoid entering a write transaction on every scan for permanently removed paid downloadables
+    // that are not listed in `_BoothPage.json`.
+    if !meta_missing && !shop_missing && needs_page_heal {
+        let can_heal = page_val.as_ref().is_some_and(|v| {
+            let page_dls = crate::items::page_downloadables_from_value(v);
+            dls.is_some_and(|list| {
+                page_dls.iter().any(|(pid, pname)| {
+                    list.iter().any(|(did, _, label, _, removed, in_page)| {
+                        did == pid && (!*in_page || *removed || (label.is_none() && pname.is_some()))
+                    })
+                })
+            })
+        });
+        if !can_heal {
+            page_raw = None;
+            page_val = None;
+        }
+    }
 
     let legacy_card = booth_id
         .filter(|_| exists && meta_missing && !has_page_json && has_legacy_card)
@@ -398,10 +435,13 @@ fn is_unchanged(
     dls: Option<&Vec<DlRow>>,
     must_reindex: bool,
 ) -> bool {
-    if must_reindex || !ds.exists || ds.descriptor.is_some() || ds.page_raw.is_some() || ds.legacy_card.is_some() {
+    if must_reindex || ds.descriptor.is_some() || ds.page_raw.is_some() || ds.legacy_card.is_some() {
         return false;
     }
     let Some(item) = db_item else { return false };
+    if !ds.exists {
+        return (item.source == "local" || item.source == "custom") && item.hidden && item.missing_hid;
+    }
     if item.missing_hid || item.meta_at.is_none() {
         return false;
     }
@@ -733,11 +773,12 @@ fn scan_item_with(app: &AppRef, id: &str, do_reindex: bool) -> Result<()> {
             has_meta: meta_at.is_some(),
             missing_hid: *missing_hid,
         });
-        if apply_metadata(&db, &ds, known)?.is_none() {
+        let tx = db.unchecked_transaction()?;
+        if apply_metadata(&tx, &ds, known)?.is_none() {
+            tx.commit()?;
             return Ok(());
         }
 
-        let tx = db.unchecked_transaction()?;
         let stored: HashSet<(String, i64, i64)> = {
             let mut st = tx.prepare("SELECT name, size, mtime FROM local_files WHERE item_id=?")?;
             let rows = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
@@ -751,10 +792,10 @@ fn scan_item_with(app: &AppRef, id: &str, do_reindex: bool) -> Result<()> {
             rows
         };
         apply_files(&tx, &ds, &stored, &dls)?;
-        tx.commit()?;
         if do_reindex {
-            crate::db::reindex(&db, id, &app.lang())?;
+            crate::db::reindex(&tx, id, &app.lang())?;
         }
+        tx.commit()?;
     }
     update_image_info(app, id);
     Ok(())
@@ -993,6 +1034,36 @@ mod tests {
         for id in ids {
             assert_eq!(hidden(&app, id), (false, false));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_downloadable_and_missing_local_rescan_writes_nothing() {
+        let (app, dir) = app_with("scan_noop_removed", &["4001", "4002"]);
+        app.db().execute("UPDATE items SET meta_at=100", []).unwrap();
+        let d4001 = app.paths.item_dir("4001");
+        std::fs::create_dir_all(d4001.join("Binary")).unwrap();
+        std::fs::write(d4001.join("Binary/old_paid.zip"), b"zip").unwrap();
+        std::fs::write(
+            d4001.join("_BoothPage.json"),
+            r#"{"name":"Paid Item","shop":{"url":"https://s.booth.pm/","name":"S","subdomain":"s"},"variations":[]}"#,
+        )
+        .unwrap();
+        // Permanently removed paid downloadable (`removed=1, in_page=0`) still present on disk.
+        app.db()
+            .execute(
+                "INSERT INTO downloadables(id, item_id, label, filename, size, bytes_done, state, removed, in_page, first_seen)
+                 VALUES(999, '4001', 'old_paid.zip', 'old_paid.zip', 3, 3, 'done', 1, 0, 1)",
+                [],
+            )
+            .unwrap();
+        // 4002 is a local item whose folder is missing on disk.
+        scan(&app, None).unwrap();
+        assert_eq!(hidden(&app, "4002"), (true, true));
+
+        let before = app.db().total_changes();
+        scan(&app, None).unwrap();
+        assert_eq!(app.db().total_changes(), before, "rescan must not rewrite unchanged removed-dl or missing-local rows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

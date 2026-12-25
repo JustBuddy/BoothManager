@@ -149,11 +149,14 @@ pub fn start(app: &AppRef, path: &str, mode: Mode) -> Result<bool> {
             s.done = 0;
             s.total = 0;
             if let Err(e) = &res {
-                s.last_error = Some(format!("{e:#}"));
+                if !app2.cancelled() {
+                    s.last_error = Some(format!("{e:#}"));
+                }
             }
         }
         match res {
             Ok(msg) => app2.toast("success", msg),
+            Err(e) if app2.cancelled() => app2.toast("info", format!("Import {e}")),
             Err(e) => app2.toast("error", format!("Import failed: {e:#}")),
         }
         app2.emit("item", json!({ "id": "*" }));

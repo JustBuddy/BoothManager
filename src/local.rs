@@ -300,7 +300,8 @@ fn extract(zip: &Path, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension("tmp");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let mut ar = zip::ZipArchive::new(std::fs::File::open(zip)?)?;
+    let reader = std::io::BufReader::with_capacity(512 * 1024, std::fs::File::open(zip)?);
+    let mut ar = zip::ZipArchive::new(reader)?;
     for i in 0..ar.len() {
         let mut f = ar.by_index(i)?;
         let Some(rel) = f.enclosed_name() else { continue };
@@ -312,7 +313,9 @@ fn extract(zip: &Path, dest: &Path) -> Result<()> {
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::io::copy(&mut f, &mut std::fs::File::create(&out)?)?;
+        let mut w = std::io::BufWriter::with_capacity(512 * 1024, std::fs::File::create(&out)?);
+        std::io::copy(&mut f, &mut w)?;
+        std::io::Write::flush(&mut w)?;
     }
     let _ = std::fs::remove_dir_all(dest);
     std::fs::rename(&tmp, dest).with_context(|| format!("moving the runtime to {}", dest.display()))?;
@@ -372,13 +375,17 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
         let p = part.clone();
         hasher = tokio::task::spawn_blocking(move || -> std::io::Result<Sha256> {
             let mut h = Sha256::new();
-            std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
+            let mut r = std::io::BufReader::with_capacity(512 * 1024, std::fs::File::open(p)?);
+            std::io::copy(&mut r, &mut h)?;
             Ok(h)
         })
         .await??;
     }
     let mut attempts = 0;
     while have < size {
+        if !still_wanted(app) {
+            return Err(crate::translate::Interrupted.into());
+        }
         attempts += 1;
         let mut req = download_client().get(url);
         if have > 0 {
@@ -394,6 +401,24 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
             Err(e) => return Err(anyhow!(e).context(format!("downloading the {what}"))),
         };
         let st = resp.status();
+        if st == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && have > 0 && attempts < 5 {
+            let _ = tokio::fs::remove_file(&part).await;
+            have = 0;
+            hasher = Sha256::new();
+            continue;
+        }
+        if (st == reqwest::StatusCode::TOO_MANY_REQUESTS || st.is_server_error()) && attempts < 5 {
+            let wait = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(3 * attempts)
+                .clamp(1, 60);
+            eprintln!("download {what}: server answered {st}, retrying in {wait}s");
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            continue;
+        }
         let mut file = if st == reqwest::StatusCode::PARTIAL_CONTENT && have > 0 {
             tokio::fs::OpenOptions::new().append(true).open(&part).await?
         } else if st.is_success() {
@@ -404,6 +429,7 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
         } else {
             bail!("downloading the {what} failed: the server answered {st}");
         };
+        let mut writer = tokio::io::BufWriter::with_capacity(512 * 1024, &mut file);
         let mut stream = resp.bytes_stream();
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut failed = None;
@@ -416,14 +442,14 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
                     break;
                 }
             };
-            file.write_all(&chunk).await?;
+            writer.write_all(&chunk).await?;
             hasher.update(&chunk);
             have += chunk.len() as u64;
             if last.elapsed() >= Duration::from_millis(500) {
                 last = Instant::now();
                 if !still_wanted(app) {
-                    file.flush().await?;
-                    bail!("stopped");
+                    writer.flush().await?;
+                    return Err(crate::translate::Interrupted.into());
                 }
                 let mb = |b: u64| (b / 1_000_000) as usize;
                 set_waiting(
@@ -436,7 +462,8 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
                 );
             }
         }
-        file.flush().await?;
+        writer.flush().await?;
+        drop(writer);
         drop(file);
         if let Some(e) = failed {
             if attempts < 5 {

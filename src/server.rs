@@ -1004,49 +1004,53 @@ async fn stats(State(app): State<AppRef>) -> ApiResult {
 // ---------- downloads ----------
 
 async fn download_list(State(app): State<AppRef>) -> ApiResult {
-    let lang = app.lang();
-    let db = app.db();
-    let fetch = |cond: &str, order: &str| -> Result<Vec<Value>, ApiError> {
-        let sql = format!(
-            "SELECT d.*, i.name AS item_name, t.text AS item_name_en, i.display_name AS item_display_name, i.thumb_src, i.thumb_v, i.images, i.card_thumb
-             FROM downloadables d JOIN items i ON i.id=d.item_id
-             LEFT JOIN translations t ON t.src=i.name AND t.lang=?1
-             WHERE {cond} ORDER BY {order}"
-        );
-        let mut st = db.prepare(&sql)?;
-        let v = st
-            .query_map([&lang], |r| {
-                let item_id: String = r.get("item_id")?;
-                let mut v = query::downloadable_json(&app, r, &item_id)?;
-                let thumb_src: Option<String> = r.get("thumb_src")?;
-                let thumb_v: i64 = r.get("thumb_v")?;
-                let images: String = r.get("images")?;
-                let card: Option<String> = r.get("card_thumb")?;
-                let thumb = if thumb_src.is_some() {
-                    Some(format!("/thumbs/{}.jpg?v={thumb_v}", query::enc(&item_id)))
-                } else {
-                    serde_json::from_str::<Vec<String>>(&images).ok().and_then(|v| v.into_iter().next()).or(card)
-                };
-                let o = v.as_object_mut().unwrap();
-                o.insert("speed_bps".into(), json!(app.downloads.speed_of(r.get("id")?)));
-                o.insert("item_name".into(), json!(r.get::<_, String>("item_name")?));
-                o.insert("item_name_en".into(), json!(r.get::<_, Option<String>>("item_name_en")?));
-                o.insert("item_display_name".into(), json!(r.get::<_, Option<String>>("item_display_name")?));
-                o.insert("thumb_url".into(), json!(thumb));
-                o.insert("item_id".into(), json!(item_id));
-                Ok(v)
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(v)
-    };
-    let active = fetch("d.state='downloading'", "d.id")?;
-    let queued = fetch("d.state='queued'", "COALESCE(i.library_order, 1e9), d.position, d.id")?;
-    // Files Booth no longer offers can't be retried, so they don't count as failed downloads.
-    let failed = fetch("d.state='failed' AND d.removed=0", "d.id")?;
-    let recent = fetch("d.state='done' AND d.downloaded_at IS NOT NULL", "d.downloaded_at DESC LIMIT 50")?;
-    drop(db);
-    Ok(Json(json!({ "paused": app.downloads.is_paused(), "active": active, "queued": queued, "failed": failed, "recent": recent })))
+    let body = blocking(StatusCode::BAD_REQUEST, move || -> Result<Value, ApiError> {
+        let lang = app.lang();
+        let db = app.db();
+        let fetch = |cond: &str, order: &str| -> Result<Vec<Value>, ApiError> {
+            let sql = format!(
+                "SELECT d.*, i.name AS item_name, t.text AS item_name_en, i.display_name AS item_display_name, i.thumb_src, i.thumb_v, i.images, i.card_thumb
+                 FROM downloadables d JOIN items i ON i.id=d.item_id
+                 LEFT JOIN translations t ON t.src=i.name AND t.lang=?1
+                 WHERE {cond} ORDER BY {order}"
+            );
+            let mut st = db.prepare(&sql)?;
+            let v = st
+                .query_map([&lang], |r| {
+                    let item_id: String = r.get("item_id")?;
+                    let mut v = query::downloadable_json(&app, r, &item_id)?;
+                    let thumb_src: Option<String> = r.get("thumb_src")?;
+                    let thumb_v: i64 = r.get("thumb_v")?;
+                    let images: String = r.get("images")?;
+                    let card: Option<String> = r.get("card_thumb")?;
+                    let thumb = if thumb_src.is_some() {
+                        Some(format!("/thumbs/{}.jpg?v={thumb_v}", query::enc(&item_id)))
+                    } else {
+                        serde_json::from_str::<Vec<String>>(&images).ok().and_then(|v| v.into_iter().next()).or(card)
+                    };
+                    let o = v.as_object_mut().unwrap();
+                    o.insert("speed_bps".into(), json!(app.downloads.speed_of(r.get("id")?)));
+                    o.insert("item_name".into(), json!(r.get::<_, String>("item_name")?));
+                    o.insert("item_name_en".into(), json!(r.get::<_, Option<String>>("item_name_en")?));
+                    o.insert("item_display_name".into(), json!(r.get::<_, Option<String>>("item_display_name")?));
+                    o.insert("thumb_url".into(), json!(thumb));
+                    o.insert("item_id".into(), json!(item_id));
+                    Ok(v)
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(v)
+        };
+        let active = fetch("d.state='downloading'", "d.id")?;
+        let queued = fetch("d.state='queued'", "COALESCE(i.library_order, 1e9), d.position, d.id")?;
+        // Files Booth no longer offers can't be retried, so they don't count as failed downloads.
+        let failed = fetch("d.state='failed' AND d.removed=0", "d.id")?;
+        let recent = fetch("d.state='done' AND d.downloaded_at IS NOT NULL", "d.downloaded_at DESC LIMIT 50")?;
+        drop(db);
+        Ok(json!({ "paused": app.downloads.is_paused(), "active": active, "queued": queued, "failed": failed, "recent": recent }))
+    })
+    .await??;
+    Ok(Json(body))
 }
 
 async fn downloads_action(State(app): State<AppRef>, Path(action): Path<String>) -> ApiResult {
@@ -1054,6 +1058,7 @@ async fn downloads_action(State(app): State<AppRef>, Path(action): Path<String>)
         "pause" => downloads::set_paused(&app, true),
         "resume" => downloads::set_paused(&app, false),
         "retry-failed" => {
+            require_login(&app)?;
             let n = downloads::enqueue_where(&app, "d.state='failed'", &[]);
             return Ok(Json(json!({ "ok": true, "queued": n })));
         }
@@ -1229,14 +1234,19 @@ async fn rescan_item(State(app): State<AppRef>, Path(id): Path<String>) -> ApiRe
 /// Translation status plus how much is still untranslated (Settings -> Translation).
 async fn translate_info(State(app): State<AppRef>) -> ApiResult {
     let a = app.clone();
-    let missing = blocking(StatusCode::BAD_REQUEST, move || crate::translate::missing(&a)).await??;
+    let (missing, local) = blocking(StatusCode::BAD_REQUEST, move || -> anyhow::Result<_> {
+        let missing = crate::translate::missing(&a)?;
+        let local = crate::local::info(&a);
+        Ok((missing, local))
+    })
+    .await??;
     let cfg = app.cfg();
     Ok(Json(json!({
         "enabled": cfg.translate_enabled,
         "provider": cfg.translate_provider,
         "status": app.translate.lock().unwrap().clone(),
         "missing": missing,
-        "local": crate::local::info(&app),
+        "local": local,
     })))
 }
 
@@ -1508,6 +1518,21 @@ mod tests {
         let updated = query::detail(&app, "7654321").unwrap();
         assert_eq!(updated["local_files"].as_array().unwrap().len(), 1);
         assert_eq!(updated["local_files"][0]["name"], "extra.unitypackage");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_requires_login() {
+        let root = std::env::temp_dir().join(format!("bm_server_retry_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = App::new(paths, conn, Config::default());
+
+        let err = downloads_action(State(app.clone()), Path("retry-failed".into())).await.unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

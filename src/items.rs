@@ -34,6 +34,10 @@ pub fn image_file_name(url: &str) -> Option<String> {
 
 /// Writes Booth's item JSON into the item row.
 pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
+    apply_item_json_inner(conn, id, raw).map(|_| ())
+}
+
+fn apply_item_json_inner(conn: &Connection, id: &str, raw: &str) -> Result<Vec<String>> {
     let v: Value = serde_json::from_str(raw)?;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     // A JSON error body (or a truncated `_BoothPage.json`) must not blank the item's name.
@@ -103,7 +107,7 @@ pub fn apply_item_json(conn: &Connection, id: &str, raw: &str) -> Result<()> {
     crate::shops::upsert_from_json(conn, &v)?;
     // Free items (and free variations on paid/gifted items) list their files in the JSON.
     sync_page_downloadables(conn, id, &v, true)?;
-    Ok(())
+    Ok(images)
 }
 
 /// Extracts free-variation `(downloadable_id, file_name)` pairs from Booth's item JSON.
@@ -189,17 +193,18 @@ pub async fn apply_and_download(app: &AppRef, id: &str, raw: &str) -> Result<()>
     let dir = app.paths.item_dir(id);
     tokio::fs::create_dir_all(&dir).await?;
     write_via_tmp(&dir, "_BoothPage.json", raw.as_bytes()).await?;
-    let images: Vec<String> = {
-        let db = app.db();
-        apply_item_json(&db, id, raw)?;
-        crate::db::reindex(&db, id, &app.lang())?;
-        let imgs: String = db.query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))?;
-        serde_json::from_str(&imgs).unwrap_or_default()
-    };
+    let (app2, id2, raw2) = (app.clone(), id.to_string(), raw.to_string());
+    let images: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let lang = app2.lang();
+        let db = app2.db();
+        let images = apply_item_json_inner(&db, &id2, &raw2)?;
+        crate::db::reindex(&db, &id2, &lang)?;
+        Ok(images)
+    })
+    .await??;
     download_images(app, id, &images).await;
-    let app2 = app.clone();
-    let id2 = id.to_string();
-    let _ = tokio::task::spawn_blocking(move || update_image_info(&app2, &id2)).await;
+    let (app2, id2) = (app.clone(), id.to_string());
+    let _ = tokio::task::spawn_blocking(move || update_image_info_with(&app2, &id2, &images)).await;
     Ok(())
 }
 
@@ -227,14 +232,32 @@ async fn write_via_tmp(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<(
     Ok(())
 }
 
+/// Safe local image filename derived from a remote gallery URL.
+pub fn local_image_name(url: &str) -> Option<String> {
+    let raw_name = image_file_name(url)?;
+    crate::custom::safe_file_name(&raw_name).filter(|n| is_image(n))
+}
+
+/// Platform-appropriate lookup key for comparing local image filenames.
+pub fn image_key(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        name.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_string()
+    }
+}
+
 async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
     let dir = app.paths.item_dir(id);
+    let mut seen = HashSet::new();
     let tasks: Vec<(String, String)> = urls
         .iter()
         .filter_map(|url| {
-            let raw_name = image_file_name(url)?;
-            let name = crate::custom::safe_file_name(&raw_name).filter(|n| is_image(n))?;
-            Some((url.clone(), name))
+            let name = local_image_name(url)?;
+            seen.insert(image_key(&name)).then(|| (url.clone(), name))
         })
         .collect();
     futures_util::stream::iter(tasks)
@@ -274,13 +297,19 @@ async fn download_images(app: &AppRef, id: &str, urls: &[String]) {
 /// Orders already-discovered image file names: Booth's order first, then extras sorted naturally.
 pub fn order_local_images(mut present: Vec<String>, remote: &[String]) -> Vec<String> {
     present.sort_by_cached_key(|n| natural_key(n));
-    let present_set: HashSet<&str> = present.iter().map(String::as_str).collect();
+    let mut by_key: std::collections::HashMap<String, String> = std::collections::HashMap::with_capacity(present.len());
+    for n in &present {
+        by_key.entry(image_key(n)).or_insert_with(|| n.clone());
+    }
     let mut picked: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(present.len());
     for url in remote {
-        if let Some(n) = image_file_name(url) {
-            if present_set.contains(n.as_str()) && picked.insert(n.clone()) {
-                out.push(n);
+        if let Some(n) = local_image_name(url) {
+            let key = image_key(&n);
+            if let Some(actual) = by_key.get(&key) {
+                if picked.insert(actual.clone()) {
+                    out.push(actual.clone());
+                }
             }
         }
     }
@@ -304,12 +333,16 @@ pub fn local_images(dir: &Path, remote: &[String]) -> Vec<String> {
 
 /// Recomputes image_bytes and the thumbnail source after images changed.
 pub fn update_image_info(app: &AppRef, id: &str) {
-    let dir = app.paths.item_dir(id);
     let images: String = app
         .db()
         .query_row("SELECT images FROM items WHERE id=?", [id], |r| r.get(0))
         .unwrap_or_default();
     let remote: Vec<String> = serde_json::from_str(&images).unwrap_or_default();
+    update_image_info_with(app, id, &remote);
+}
+
+pub fn update_image_info_with(app: &AppRef, id: &str, remote: &[String]) {
+    let dir = app.paths.item_dir(id);
     let mut present = Vec::new();
     let mut sigs = std::collections::HashMap::new();
     let mut bytes = 0u64;
@@ -328,7 +361,7 @@ pub fn update_image_info(app: &AppRef, id: &str) {
             }
         }
     }
-    let local = order_local_images(present, &remote);
+    let local = order_local_images(present, remote);
     let src = local.first().cloned();
     let sig = src.as_ref().and_then(|s| sigs.get(s)).copied();
     let db = app.db();
@@ -391,4 +424,22 @@ pub fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
         out.push((1, 0, txt.to_lowercase()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn order_local_images_matches_sanitized_names() {
+        let remote = vec![
+            "https://booth.pximg.net/a/con.png".to_string(),
+            "https://booth.pximg.net/a/cover:1.jpg".to_string(),
+            "https://booth.pximg.net/a/extra.webp".to_string(),
+        ];
+        // `download_images` saves through `safe_file_name`: `con.png` -> `_con.png`, `cover:1.jpg` -> `cover_1.jpg`.
+        let present = vec!["z_other.png".to_string(), "cover_1.jpg".to_string(), "_con.png".to_string()];
+        let ordered = order_local_images(present, &remote);
+        assert_eq!(ordered, vec!["_con.png", "cover_1.jpg", "z_other.png"]);
+    }
 }

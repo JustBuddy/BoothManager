@@ -319,6 +319,8 @@ main { max-width: 1800px; margin: 0 auto; padding: 18px 30px 70px; }
 /* ---------- grid ---------- */
 .grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, min(var(--card-size), 100%)); gap: var(--grid-gap, 28px); justify-content: center; }
 .cell { position: relative; isolation: isolate; width: min(var(--card-size), 100%); outline: none; scroll-margin-top: calc(var(--head-h) + 16px); scroll-margin-bottom: 20px; cursor: pointer; }
+.cell:not(.hero) { content-visibility: auto; contain-intrinsic-size: var(--card-size) calc(var(--card-size) + 84px); }
+.cell:hover, .cell.sel, .cell:focus-visible, .cell.ctx-on { content-visibility: visible; }
 .card {
   background: var(--tile); border: 1px solid var(--tile-b); border-radius: 12px; overflow: hidden; height: 100%;
   display: flex; flex-direction: column; contain: layout style; transition: transform 0.2s var(--ease), border-color 0.2s, box-shadow 0.2s;
