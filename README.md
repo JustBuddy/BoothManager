@@ -28,9 +28,6 @@ The whole app is a single `.exe`. Everything it stores lives in the folder next 
 
 BoothManager brings two ideas together in one package: downloading your library, as [BoothDownloader](https://github.com/Myrkie/BoothDownloader) does, and browsing it in a local gallery, as [BoothDownloader-web](https://github.com/JustBuddy/BoothDownloader-web) does. It uses the same folder layout as both, so an existing BoothDownloader library can be imported directly.
 
-> [!WARNING]
-> This is an alpha release. The main features work, but there will be rough edges. Keep a backup of anything you couldn't download again.
-
 ## Screenshots
 
 <table>
@@ -41,7 +38,7 @@ BoothManager brings two ideas together in one package: downloading your library,
     <td colspan="2" align="center">An avatar and the assets in your library that fit it</td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/search.png" alt="Search results for hairstyle, filtered to assets"></td>
+    <td width="50%"><img src="docs/screenshots/search.png" alt="Search results for downloaded assets that match the avatar name Kuuta"></td>
     <td width="50%"><img src="docs/screenshots/custom-item.png" alt="The custom item wizard with name, creator, link, tags and description filled in"></td>
   </tr>
   <tr>
