@@ -440,7 +440,18 @@ fn is_unchanged(
     }
     let Some(item) = db_item else { return false };
     if !ds.exists {
-        return (item.source == "local" || item.source == "custom") && item.hidden && item.missing_hid;
+        if item.source == "local" || item.source == "custom" {
+            return item.hidden;
+        }
+        return !item.missing_hid
+            && item.image_bytes == 0
+            && item.thumb_src.is_none()
+            && stored_files.is_none_or(HashSet::is_empty)
+            && !dls.is_some_and(|l| {
+                l.iter().any(|(_, _, _, st, removed, _)| {
+                    st == "done" || (*removed && !matches!(st.as_str(), "done" | "queued" | "downloading"))
+                })
+            });
     }
     if item.missing_hid || item.meta_at.is_none() {
         return false;

@@ -160,6 +160,7 @@ pub fn router(app: AppRef) -> Router {
         .route("/thumbs/{file}", get(thumb))
         .nest("/media", media)
         .route("/", get(|h: axum::http::HeaderMap| web_file("index.html", h)))
+        .route("/js/{*file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| async move { web_file(&format!("js/{f}"), h).await }))
         .route("/{file}", get(|Path(f): Path<String>, h: axum::http::HeaderMap| async move { web_file(&f, h).await }))
         .layer(middleware::from_fn(guard))
         .with_state(app)
@@ -266,48 +267,113 @@ async fn guard(req: Request, next: Next) -> Response {
 
 // ---------- embedded UI ----------
 
-fn embedded(name: &str) -> Option<(&'static str, &'static [u8], bool)> {
-    Some(match name {
-        "index.html" => ("text/html; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/index.html.gz")), true),
-        "app.js" => ("text/javascript; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/app.js.gz")), true),
-        "style.css" => ("text/css; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/style.css.gz")), true),
-        "icon.svg" | "favicon.ico" => ("image/svg+xml", include_bytes!(concat!(env!("OUT_DIR"), "/icon.svg.gz")), true),
-        "OFL.txt" => ("text/plain; charset=utf-8", include_bytes!(concat!(env!("OUT_DIR"), "/OFL.txt.gz")), true),
-        "inter-latin.woff2" => ("font/woff2", include_bytes!("../web/inter-latin.woff2"), false),
-        "inter-latin-ext.woff2" => ("font/woff2", include_bytes!("../web/inter-latin-ext.woff2"), false),
+include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+
+fn safe_web_rel(name: &str) -> Option<&str> {
+    let trimmed = name.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let rel = std::path::Path::new(trimmed);
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn dev_web_content_type(rel: &str) -> Option<&'static str> {
+    if rel == "favicon.ico" {
+        return Some("image/svg+xml");
+    }
+    let ext = std::path::Path::new(rel).extension().and_then(|e| e.to_str())?;
+    Some(match ext {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "txt" => "text/plain; charset=utf-8",
+        "woff2" => "font/woff2",
         _ => return None,
     })
 }
 
+fn etag_matches(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    let Some(val) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    val.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p == etag || p.strip_prefix("W/").is_some_and(|w| w == etag)
+    })
+}
+
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    let Some(val) = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    val.split(',').any(|part| {
+        let mut pieces = part.split(';');
+        let enc = pieces.next().unwrap_or("").trim();
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        !pieces.any(|param| {
+            let p = param.trim();
+            p.strip_prefix("q=")
+                .or_else(|| p.strip_prefix("Q="))
+                .and_then(|q| q.trim().parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0)
+        })
+    })
+}
+
 async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
+    let Some(rel) = safe_web_rel(name) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
     // Development: serve straight from a folder so UI edits don't need a rebuild.
     if let Ok(dir) = std::env::var("BM_WEB_DIR") {
-        let dev_ct = embedded(name)
-            .map(|(ct, _, _)| ct)
-            .or_else(|| (name == "mock.js").then_some("text/javascript; charset=utf-8"));
-        if let Some(ct) = dev_ct {
-            if let Ok(bytes) = tokio::fs::read(std::path::Path::new(&dir).join(name)).await {
+        if let Some(ct) = dev_web_content_type(rel) {
+            let disk_rel = if rel == "favicon.ico" { "icon.svg" } else { rel };
+            if let Ok(bytes) = tokio::fs::read(std::path::Path::new(&dir).join(disk_rel)).await {
                 return ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-store")], bytes).into_response();
             }
         }
     }
-    match embedded(name) {
-        Some((ct, bytes, false)) => (
-            [(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "public, max-age=604800")],
-            bytes,
-        )
-            .into_response(),
-        Some((ct, gz, true)) => {
-            let accepts_gz = headers
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.contains("gzip"));
-            if accepts_gz {
+    match embedded(rel) {
+        Some((ct, bytes, false, etag)) => {
+            if etag_matches(&headers, etag) {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [(header::ETAG, etag), (header::CACHE_CONTROL, "public, max-age=604800")],
+                )
+                    .into_response();
+            }
+            (
+                [(header::CONTENT_TYPE, ct), (header::ETAG, etag), (header::CACHE_CONTROL, "public, max-age=604800")],
+                bytes,
+            )
+                .into_response()
+        }
+        Some((ct, gz, true, etag)) => {
+            if etag_matches(&headers, etag) {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag),
+                        (header::VARY, "Accept-Encoding"),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                )
+                    .into_response();
+            }
+            if accepts_gzip(&headers) {
                 (
                     [
                         (header::CONTENT_TYPE, ct),
                         (header::CONTENT_ENCODING, "gzip"),
                         (header::VARY, "Accept-Encoding"),
+                        (header::ETAG, etag),
                         (header::CACHE_CONTROL, "no-cache"),
                     ],
                     gz,
@@ -318,7 +384,16 @@ async fn web_file(name: &str, headers: axum::http::HeaderMap) -> Response {
                 let mut dec = flate2::read::GzDecoder::new(gz);
                 let mut raw = Vec::new();
                 let _ = dec.read_to_end(&mut raw);
-                ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "no-cache")], raw).into_response()
+                (
+                    [
+                        (header::CONTENT_TYPE, ct),
+                        (header::VARY, "Accept-Encoding"),
+                        (header::ETAG, etag),
+                        (header::CACHE_CONTROL, "no-cache"),
+                    ],
+                    raw,
+                )
+                    .into_response()
             }
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
@@ -423,8 +498,11 @@ async fn thumb(State(app): State<AppRef>, Path(file): Path<String>, Query(q): Qu
     let Some(id) = file.strip_suffix(".jpg").map(str::to_string) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // Lock-free fast path: when ?v=<stamp> matches the on-disk stamp, serve the JPEG without touching SQLite or thumb_sem.
-    if let Some(v) = q.get("v") {
+    if !crate::config::valid_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Lock-free fast path: when non-empty ?v=<stamp> matches the on-disk stamp, serve the JPEG without touching SQLite or thumb_sem.
+    if let Some(v) = q.get("v").filter(|v| !v.is_empty()) {
         let stamp_p = crate::thumbs::stamp_path(&app, &id);
         if let Ok(cur) = tokio::fs::read_to_string(&stamp_p).await {
             if cur.trim() == v.as_str() {
@@ -864,7 +942,10 @@ async fn item_relations(State(app): State<AppRef>, Path(id): Path<String>, Json(
     Ok(Json(query::detail(&app, &id)?))
 }
 
-fn safe_binary_path(app: &AppRef, item_id: &str, filename: &str) -> Option<std::path::PathBuf> {
+/// Returns `(canonical_path, shell_path)` for an existing file inside `Assets/<item_id>/Binary`.
+/// `canonical_path` keeps `\\?\` so `std::fs::remove_file` works past `MAX_PATH`; `shell_path` keeps
+/// the user-facing path (e.g. `Z:\...`) so `explorer.exe /select` can open mapped drives.
+fn safe_binary_path(app: &AppRef, item_id: &str, filename: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     if !crate::config::valid_id(item_id) || filename.is_empty() || filename.contains(['\0', '"', '\r', '\n']) {
         return None;
     }
@@ -873,15 +954,13 @@ fn safe_binary_path(app: &AppRef, item_id: &str, filename: &str) -> Option<std::
         return None;
     }
     let base = app.paths.item_dir(item_id).join("Binary");
+    let canon_base = std::fs::canonicalize(&base).ok()?;
     let p = base.join(rel);
-    if !p.exists() {
+    let canon_p = std::fs::canonicalize(&p).ok()?;
+    if !canon_p.starts_with(&canon_base) {
         return None;
     }
-    let canon_base = std::fs::canonicalize(&base).ok()?;
-    let canon_p = std::fs::canonicalize(&p).ok()?;
-    // Keep the path as the user knows it (a mapped `Z:\...`): the canonical form of a network
-    // path is `\\?\UNC\...`, which Explorer can't select.
-    canon_p.starts_with(&canon_base).then(|| crate::config::shell_path(&p))
+    Some((canon_p, crate::config::shell_path(&p)))
 }
 
 async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path<(i64, String)>) -> ApiResult {
@@ -889,7 +968,7 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
         .db()
         .query_row("SELECT item_id, filename FROM downloadables WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(|_| not_found("file not found"))?;
-    let file_path = filename.as_deref().and_then(|f| safe_binary_path(&app, &item_id, f));
+    let file_paths = filename.as_deref().and_then(|f| safe_binary_path(&app, &item_id, f));
     match action.as_str() {
         "download" => {
             require_login(&app)?;
@@ -904,8 +983,8 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
             app.db().execute("UPDATE downloadables SET state='available' WHERE id=? AND state='ignored'", [id])?;
         }
         "reveal" => {
-            let p = file_path.ok_or_else(|| bad("The file is not on disk."))?;
-            reveal(&p);
+            let (_, shell_p) = file_paths.ok_or_else(|| bad("The file is not on disk."))?;
+            reveal(&shell_p);
         }
         "delete" => {
             let state: String = app
@@ -915,8 +994,8 @@ async fn downloadable_action(State(app): State<AppRef>, Path((id, action)): Path
             if matches!(state.as_str(), "queued" | "downloading") {
                 return Err(bad("Cancel this download first."));
             }
-            if let Some(p) = file_path {
-                blocking(StatusCode::INTERNAL_SERVER_ERROR, move || std::fs::remove_file(&p)).await?.map_err(internal)?;
+            if let Some((canon_p, _)) = file_paths {
+                blocking(StatusCode::INTERNAL_SERVER_ERROR, move || std::fs::remove_file(&canon_p)).await?.map_err(internal)?;
             }
             let db = app.db();
             let removed: bool = db
@@ -1535,6 +1614,121 @@ mod tests {
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn web_file_supports_etag_and_rejects_traversal() {
+        assert_eq!(safe_web_rel("js/dom.js"), Some("js/dom.js"));
+        assert_eq!(safe_web_rel("../Cargo.toml"), None);
+        assert_eq!(safe_web_rel("js\\dom.js"), None);
+
+        let mut h_gz = axum::http::HeaderMap::new();
+        h_gz.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
+        assert!(accepts_gzip(&h_gz));
+        let mut h_q0 = axum::http::HeaderMap::new();
+        h_q0.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0, br"));
+        assert!(!accepts_gzip(&h_q0));
+
+        let resp = web_file("index.html", h_gz.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        let mut h_cond = h_gz.clone();
+        h_cond.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let resp304 = web_file("index.html", h_cond).await;
+        assert_eq!(resp304.status(), StatusCode::NOT_MODIFIED);
+
+        let js_resp = web_file("js/main.js", h_gz).await;
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(js_resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/javascript; charset=utf-8");
+        assert_eq!(js_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+
+        let bad = web_file("../Cargo.toml", axum::http::HeaderMap::new()).await;
+        assert_eq!(bad.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn router_guards_host_csrf_media_and_thumbs() {
+        let root = std::env::temp_dir().join(format!("bm_router_guard_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(root.clone()).unwrap();
+        let item_dir = paths.item_dir("12345");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        std::fs::write(item_dir.join("evil.html"), b"<script>alert(1)</script>").unwrap();
+        std::fs::write(item_dir.join("preview.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = App::new(paths, conn, Config { translate_enabled: false, ..Default::default() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(app)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // 1. DNS rebinding / invalid Host rejected
+        let r = client.get(format!("{base}/api/status")).header("host", "evil.example:4170").send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Cross-site Sec-Fetch-Site blocked on /api/*
+        let r = client.get(format!("{base}/api/status")).header("sec-fetch-site", "cross-site").send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Mutating request without X-BM blocked; valid GET returns security headers
+        let r = client.post(format!("{base}/api/sync")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let r = client.get(format!("{base}/api/status")).header("sec-fetch-site", "same-origin").send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        assert_eq!(r.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(r.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(r.headers().get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(r.headers().get("cross-origin-resource-policy").unwrap(), "same-origin");
+        assert!(r.headers().get("content-security-policy").unwrap().to_str().unwrap().contains("script-src 'self'"));
+
+        // 4. media_guard: raw traversal rejected (403), HTML forced to download + sandbox CSP, PNG served inline + sandbox CSP
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(format!("GET /media/12345/%2e%2e/database/config.json HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf);
+            assert!(head.starts_with("HTTP/1.1 403"), "expected 403 for traversal, got: {head}");
+        }
+
+        let r = client.get(format!("{base}/media/12345/evil.html")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        assert_eq!(r.headers().get("content-type").unwrap(), "application/octet-stream");
+        assert_eq!(r.headers().get("content-disposition").unwrap(), "attachment");
+        assert!(r.headers().get("content-security-policy").unwrap().to_str().unwrap().starts_with("sandbox;"));
+
+        let r = client.get(format!("{base}/media/12345/preview.png")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        assert!(r.headers().get("content-disposition").is_none());
+        assert!(r.headers().get("content-security-policy").unwrap().to_str().unwrap().starts_with("sandbox;"));
+
+        // 5. /thumbs/{file} rejects Windows reserved device names (e.g. NUL, CON)
+        for bad_thumb in ["NUL.jpg?v=", "CON.jpg?v=1", "..jpg?v=1"] {
+            let r = client.get(format!("{base}/thumbs/{bad_thumb}")).send().await.unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND, "{bad_thumb} must be 404");
+        }
+
+        // 6. Embedded ES module served with ETag and honors If-None-Match -> 304
+        let r = client.get(format!("{base}/js/main.js")).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let etag = r.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let r304 = client.get(format!("{base}/js/main.js")).header("if-none-match", &etag).send().await.unwrap();
+        assert_eq!(r304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

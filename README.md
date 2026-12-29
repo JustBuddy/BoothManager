@@ -196,12 +196,13 @@ You'll need [Rust](https://rustup.rs) with the MSVC toolchain.
 ```sh
 cargo build --release   # → target/release/BoothManager.exe (UI and icon are embedded)
 cargo test
+node --test tests/frontend.test.mjs
 ```
 
-The UI is plain HTML, CSS and JavaScript in [`web/`](web), with no build step. When working on it:
+The UI is plain HTML, CSS and native ES modules in [`web/`](web), with no build step. When working on it:
 
 - Set `BM_WEB_DIR=web` to serve the UI from disk, so a page refresh picks up your changes.
-- Open `web/index.html?mock=1` to run the UI against a fake backend with sample data.
+- Open `http://127.0.0.1:4170/?mock=1` (with `BM_WEB_DIR=web`, or via any local static server like `python -m http.server -d web`) to run the UI against a fake backend with sample data.
 - The local API is documented in [docs/API.md](docs/API.md).
 
 Bug reports and pull requests are welcome.

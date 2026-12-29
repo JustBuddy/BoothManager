@@ -161,10 +161,12 @@ fn write_temp_jpeg(rgb: &image::RgbImage, out: &std::path::Path, quality: u8) ->
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = out.with_extension(format!("jpg.{}.{seq}.tmp", std::process::id()));
     let write_res: Result<()> = (|| {
+        use std::io::Write;
         let f = std::fs::File::create(&tmp)?;
         let mut w = std::io::BufWriter::new(f);
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut w, quality);
         rgb.write_with_encoder(enc)?;
+        w.flush()?;
         Ok(())
     })();
     if let Err(e) = write_res {

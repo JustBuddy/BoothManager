@@ -29,7 +29,7 @@
         <div id="qRecent" class="pop recent-pop" hidden></div>
       </div>
       <div class="actions">
-        <span id="conn" class="conn" hidden></span>
+        <span id="conn" class="conn" role="status" aria-live="polite" hidden></span>
         <div id="filtSlot" class="filt-slot" inert>
           <div class="filt-clip">
             <button id="filtBtn" class="btn" type="button" aria-label="Filters" aria-expanded="false" aria-controls="filtPop"></button>
@@ -49,8 +49,8 @@
     <div id="syncStrip" class="sync-strip" aria-live="polite" inert><div class="ss-clip"><div class="ss-inner"></div></div></div>
   </header>
 
-  <div id="bannerWrap" class="banner-wrap" inert><div class="banner-clip"><div id="banner" class="banner"></div></div></div>
-  <div id="updateBannerWrap" class="banner-wrap" inert><div class="banner-clip"><div id="updateBanner" class="banner update-banner"></div></div></div>
+  <div id="bannerWrap" class="banner-wrap" role="region" aria-label="Status notice" inert><div class="banner-clip"><div id="banner" class="banner"></div></div></div>
+  <div id="updateBannerWrap" class="banner-wrap" role="region" aria-label="Update notice" inert><div class="banner-clip"><div id="updateBanner" class="banner update-banner"></div></div></div>
 
   <section id="onboarding" class="ob-view" aria-label="Initial setup" hidden></section>
 
@@ -60,7 +60,7 @@
     <ul id="grid" class="grid" aria-label="Library"></ul>
   </main>
 
-  <noscript><p style="padding:40px;text-align:center">BoothManager needs JavaScript.</p></noscript>
+  <noscript><p class="noscript-msg">BoothManager needs JavaScript.</p></noscript>
   <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -17,12 +17,13 @@ function hslHex(h, s, l) {
   const f = (n) => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))));
   return '#' + [f(0), f(8), f(4)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
+const escXml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/'/g, '&#39;').replace(/"/g, '&quot;');
 function svgArt(seedN, label, kind) {
   const h1 = (seedN * 47) % 360, h2 = (h1 + 60) % 360;
   const shapes = kind === 'wide'
     ? `<rect x='40' y='260' width='320' height='100' rx='18' fill='hsl(${h2} 80% 70% / .35)'/>`
     : `<circle cx='${120 + (seedN % 5) * 40}' cy='170' r='90' fill='hsl(${h2} 80% 70% / .35)'/><rect x='${60 + (seedN % 3) * 70}' y='230' width='170' height='120' rx='24' fill='hsl(${h1} 90% 80% / .25)'/>`;
-  const s = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='hsl(${h1} 65% 46%)'/><stop offset='1' stop-color='hsl(${h2} 70% 18%)'/></linearGradient></defs><rect width='400' height='400' fill='url(#g)'/>${shapes}<text x='200' y='372' font-family='sans-serif' font-size='26' font-weight='700' text-anchor='middle' fill='white' fill-opacity='.85'>${label}</text></svg>`;
+  const s = `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 400 400'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='hsl(${h1} 65% 46%)'/><stop offset='1' stop-color='hsl(${h2} 70% 18%)'/></linearGradient></defs><rect width='400' height='400' fill='url(#g)'/>${shapes}<text x='200' y='372' font-family='sans-serif' font-size='26' font-weight='700' text-anchor='middle' fill='white' fill-opacity='.85'>${escXml(label)}</text></svg>`;
   return 'data:image/svg+xml,' + encodeURIComponent(s);
 }
 
@@ -39,6 +40,22 @@ const CATS = ['3D Characters', '3D Clothing', '3D Accessories', '3D Hair', '3D T
 const items = [];
 const dls = new Map(); // item id -> Downloadable[]
 let dlId = 90000;
+const LABEL_PALETTE = ['#fdda0d', '#fb923c', '#f43f5e', '#c084fc', '#60a5fa', '#2dd4bf', '#4ade80', '#a3e635', '#f472b6', '#94a3b8'];
+let nextLabelId = 4;
+const labels = [
+  { id: 1, name: 'Main avatars', color: '#fdda0d', position: 0 },
+  { id: 2, name: 'Outfits', color: '#60a5fa', position: 1 },
+  { id: 3, name: 'To try', color: '#4ade80', position: 2 },
+];
+const labelsOut = () => labels.map((l, idx) => ({
+  ...l, position: idx,
+  count: items.filter((it) => !it.hidden && it.labels.includes(l.id)).length,
+}));
+const labelPos = (id) => {
+  const i = labels.findIndex((l) => l.id === id);
+  return i >= 0 ? i : 9999;
+};
+const sortItemLabels = (ids) => [...new Set(ids)].filter((id) => labels.some((l) => l.id === id)).sort((a, b) => labelPos(a) - labelPos(b));
 
 function makeDl(itemId, i, state) {
   const size = range(4, 600) * 1024 * 1024;
@@ -73,7 +90,9 @@ function build() {
       is_avatar: isAv, is_adult: i % 8 === 3, price: i % 9 === 4 ? 'FREE' : `${range(5, 90) * 100} JPY`,
       wish_count: rnd() < 0.1 ? null : range(3, 4000),
       published_at: new Date(Date.now() - range(10, 1200) * 86400000).toISOString().slice(0, 10),
-      added_at: now() - (n - i) * 86400, library_order: i, favorite: i % 13 === 2, delisted: i % 21 === 7,
+      added_at: now() - (n - i) * 86400, library_order: i, favorite: i % 13 === 2, hidden: i % 29 === 28, delisted: i % 21 === 7,
+      display_name: null, folder_missing: false,
+      labels: isAv && i % 4 === 0 ? [1] : !isAv && i % 6 === 1 ? [2] : i % 9 === 2 ? [3] : [],
       description: `${jpName}\n\nご購入ありがとうございます。\nPurchase terms and manual: https://example.com/terms/${id}\nSee also: https://booth.pm/en/items/${5000000 + ((i + 3) % n) * 137} and https://booth.pm/ja/items/1234 (not in library).\n\nTwitter: https://x.com/example_${id}, thanks!`,
       description_en: rnd() < 0.7 ? `${en} (translated description)\n\nThank you for your purchase.\nManual: https://example.com/terms/${id}\nRelated item: https://booth.pm/en/items/${5000000 + ((i + 5) % n) * 137}\n\nA <b>tag-like</b> text & ampersand to check escaping.` : null,
       url: `https://booth.pm/en/items/${5000000 + i * 137}`, shop_url: `https://example-shop-${i % SHOPS.length}.booth.pm/`,
@@ -117,15 +136,18 @@ function dlState(it) {
 const itemById = (id) => items.find((x) => x.id === String(id));
 function summary(it) {
   const l = dls.get(it.id) || [];
+  const visibleRels = [...it.rels].filter((rid) => !itemById(rid)?.hidden).length;
   return {
-    id: it.id, booth_id: it.booth_id, source: it.source, name: it.name, name_en: it.name_en, shop_name: it.shop_name,
-    shop_name_en: it.shop_name_en, thumb_url: it.thumb_url, accent: it.accent, is_avatar: it.is_avatar, is_adult: it.is_adult,
-    price: it.price, wish_count: it.wish_count, published_at: it.published_at, added_at: it.added_at, library_order: it.library_order,
+    id: it.id, booth_id: it.booth_id, source: it.source, name: it.name, name_en: it.name_en, display_name: it.display_name || null,
+    shop_name: it.shop_name, shop_name_en: it.shop_name_en, shop_icon: null, thumb_url: it.thumb_url, accent: it.accent,
+    is_avatar: it.is_avatar, is_adult: it.is_adult, price: it.price, wish_count: it.wish_count, published_at: it.published_at,
+    added_at: it.added_at, library_order: it.library_order,
     size_bytes: l.filter((d) => d.state === 'done').reduce((s, d) => s + (d.size || 0), 0), file_count: l.length,
-    dl_state: dlState(it), has_update: !!it._hasUpdate, favorite: it.favorite, delisted: it.delisted, related_count: it.rels.size,
+    dl_state: dlState(it), has_update: !!it._hasUpdate, favorite: it.favorite, hidden: !!it.hidden,
+    delisted: it.delisted, folder_missing: !!it.folder_missing, related_count: visibleRels, labels: sortItemLabels(it.labels || []),
   };
 }
-const mini = (x) => ({ id: x.id, name: x.name, name_en: x.name_en, thumb_url: x.thumb_url, is_adult: x.is_adult, is_avatar: x.is_avatar });
+const mini = (x) => ({ id: x.id, name: x.name, name_en: x.name_en, display_name: x.display_name || null, thumb_url: x.thumb_url, is_adult: x.is_adult, is_avatar: x.is_avatar, shop_name: x.shop_name, shop_name_en: x.shop_name_en, library_order: x.library_order });
 function detail(it) {
   const rel = [...it.rels].map(itemById).filter(Boolean);
   return {
@@ -146,15 +168,16 @@ function parseQ(q) {
 }
 function matches(it, t) {
   const sm = summary(it);
-  const hay = [it.name, it.name_en, it.shop_name, it.shop_name_en, it.description, ...it.tags, ...it.aliases].join(' ').toLowerCase();
+  const hay = [it.display_name, it.name, it.name_en, it.shop_name, it.shop_name_en, it.description, ...it.tags, ...it.aliases].join(' ').toLowerCase();
   let ok;
   switch (t.key) {
     case 'shop': case 'author': ok = (it.shop_name + ' ' + (it.shop_name_en || '')).toLowerCase().includes(t.val); break;
     case 'tag': ok = it.tags.some((x) => x.toLowerCase().includes(t.val)); break;
+    case 'label': ok = (it.labels || []).some((lid) => labels.find((l) => l.id === lid)?.name.toLowerCase().includes(t.val)); break;
     case 'id': ok = it.id === t.val; break;
     case 'rel': ok = it.id === t.val || it.rels.has(t.val); break;
     case 'is':
-      ok = { avatar: it.is_avatar, asset: !it.is_avatar, adult: it.is_adult, fav: it.favorite, update: sm.has_update, delisted: it.delisted, missing: sm.dl_state === 'none' || sm.dl_state === 'partial', custom: it.source === 'custom' }[t.val] ?? false;
+      ok = { avatar: it.is_avatar, asset: !it.is_avatar, adult: it.is_adult, fav: it.favorite, hidden: !!it.hidden, unlabeled: !(it.labels || []).length, update: sm.has_update, delisted: it.delisted, missing: sm.dl_state === 'none' || sm.dl_state === 'partial', custom: it.source === 'custom' }[t.val] ?? false;
       break;
     default: ok = hay.includes(t.val);
   }
@@ -163,11 +186,27 @@ function matches(it, t) {
 function listItems(p) {
   const terms = parseQ(p.get('q'));
   const type = p.get('type') || 'all', status = p.get('status') || 'all', adult = p.get('adult') || 'show';
+  const rawLabels = (p.get('labels') || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const wantNone = rawLabels.includes('none');
+  const wantIds = rawLabels.filter((x) => /^\d+$/.test(x)).map(Number);
+  const labelMode = p.get('label_mode') === 'all' ? 'all' : 'any';
+  const wantsHidden = status === 'hidden' || terms.some((t) => !t.neg && t.key === 'is' && t.val === 'hidden');
   let rows = items.filter((it) => {
+    if (!wantsHidden && it.hidden) return false;
+    if (status === 'hidden' && !it.hidden) return false;
     if (type === 'avatar' && !it.is_avatar) return false;
     if (type === 'asset' && it.is_avatar) return false;
     if (adult === 'hide' && it.is_adult) return false;
     if (adult === 'only' && !it.is_adult) return false;
+    if (rawLabels.length) {
+      const ls = it.labels || [];
+      if (labelMode === 'all' && !wantNone) {
+        if (!wantIds.every((id) => ls.includes(id))) return false;
+      } else {
+        const hit = (wantNone && !ls.length) || wantIds.some((id) => ls.includes(id));
+        if (!hit) return false;
+      }
+    }
     const s = summary(it);
     if (status === 'downloaded' && s.dl_state !== 'complete') return false;
     if (status === 'not_downloaded' && !(s.dl_state === 'none' || s.dl_state === 'partial')) return false;
@@ -178,7 +217,13 @@ function listItems(p) {
     return terms.every((t) => matches(it, t));
   }).map(summary);
   const sort = p.get('sort') || 'library', dir = p.get('order') === 'asc' ? 1 : -1;
-  const key = { library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.name_en || x.name).toLowerCase(), published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0, wishes: (x) => x.wish_count || 0, id: (x) => (/^[0-9]+$/.test(x.id) ? Number(x.id) : Infinity), shop: (x) => (x.shop_name || '').toLowerCase() }[sort] || ((x) => x.library_order);
+  const key = {
+    library: (x) => -x.library_order, added: (x) => x.added_at, name: (x) => (x.display_name || x.name_en || x.name).toLowerCase(),
+    published: (x) => x.published_at || '', size: (x) => x.size_bytes, price: (x) => parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0,
+    wishes: (x) => x.wish_count || 0, id: (x) => (/^[0-9]+$/.test(x.id) ? Number(x.id) : Infinity),
+    shop: (x) => (x.shop_name || '').toLowerCase(),
+    label: (x) => (x.labels?.length ? labelPos(x.labels[0]) : 9999),
+  }[sort] || ((x) => -x.library_order);
   rows.sort((a, b) => (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0) * dir);
   // Like the backend: an avatar whose name contains every search word goes first and is flagged.
   const words = terms.filter((t) => !t.key && !t.neg).map((t) => t.val);
@@ -237,18 +282,26 @@ function startTranslate() {
   }, 400);
 }
 let paused = false;
-const allDls = () => [...dls.entries()].flatMap(([id, l]) => l.map((d) => ({ d, it: itemById(id) })));
+const updateState = { checking: false, available: false, tag: null, prerelease: false, published_at: null, url: null, notes: null, checked_at: now() - 600, last_error: null };
+const allDls = () => [...dls.entries()].flatMap(([id, l]) => l.map((d) => ({ d, it: itemById(id) }))).filter((x) => x.it);
 function status() {
   const a = allDls();
+  const visible = items.filter((x) => !x.hidden);
   return {
-    version: '0.1.0-mock', logged_in: settings.logged_in, has_cookie: settings.has_cookie, onboarding_done: settings.onboarding_done, sync: { ...sync }, translate: { ...tr },
+    version: '0.1.0-mock', instance_id: 'mock-instance', logged_in: settings.logged_in, has_cookie: settings.has_cookie, onboarding_done: settings.onboarding_done,
+    sync: { ...sync }, translate: { ...tr }, update: { ...updateState },
     downloads: { active: a.filter((x) => x.d.state === 'downloading').length, queued: a.filter((x) => x.d.state === 'queued').length, failed: a.filter((x) => x.d.state === 'failed').length, speed_bps: speedTotal(), paused },
-    counts: { items: items.length, updates: items.filter((x) => x._hasUpdate).length, not_downloaded: items.filter((x) => ['none', 'partial'].includes(dlState(x))).length },
+    counts: {
+      items: visible.length,
+      updates: visible.filter((x) => x._hasUpdate).length,
+      not_downloaded: visible.filter((x) => ['none', 'partial'].includes(dlState(x))).length,
+      hidden: items.filter((x) => x.hidden).length,
+    },
   };
 }
 const speeds = new Map();
 const speedTotal = () => [...speeds.values()].reduce((s, v) => s + v, 0);
-const dlRow = ({ d, it }) => ({ ...dlOut(d), item_id: it.id, item_name: it.name, item_name_en: it.name_en, thumb_url: it.thumb_url, speed_bps: speeds.get(d.id) || 0 });
+const dlRow = ({ d, it }) => ({ ...dlOut(d), item_id: it.id, item_name: it.name, item_name_en: it.name_en, item_display_name: it.display_name || null, thumb_url: it.thumb_url, speed_bps: speeds.get(d.id) || 0 });
 
 /* ---------------- SSE ---------------- */
 const bus = new Set();
@@ -280,7 +333,7 @@ function startNext() {
     if (x.d.state === 'queued') { x.d.state = 'downloading'; active++; emit('item', { id: x.it.id }); }
   }
 }
-setInterval(() => {
+const dlTimer = setInterval(() => {
   let any = false;
   for (const { d, it } of allDls()) {
     if (d.state !== 'downloading' || paused) { speeds.delete(d.id); continue; }
@@ -335,21 +388,114 @@ const findDl = (id) => { for (const [iid, l] of dls) { const d = l.find((x) => S
 async function route(method, path, p, body) {
   let m;
   if (method === 'GET' && path === '/api/status') return json(status());
+  if (method === 'GET' && path === '/api/labels') return json({ labels: labelsOut(), palette: LABEL_PALETTE });
+  if (method === 'POST' && path === '/api/labels') {
+    const name = String(body.name || '').trim().replace(/\s+/g, ' ');
+    if (!name) return err('Label name cannot be empty.');
+    if (labels.some((l) => l.name.toLowerCase() === name.toLowerCase())) return err('A label with that name already exists.');
+    const lbl = { id: nextLabelId++, name, color: body.color || LABEL_PALETTE[labels.length % LABEL_PALETTE.length], position: labels.length };
+    labels.push(lbl);
+    if (Array.isArray(body.items)) {
+      for (const iid of body.items) { const it = itemById(iid); if (it) it.labels = sortItemLabels([...it.labels, lbl.id]); }
+    }
+    const out = labelsOut();
+    emit('labels', { labels: out });
+    return json({ label: out.find((x) => x.id === lbl.id), labels: out });
+  }
+  if (method === 'POST' && path === '/api/labels/assign') {
+    const ids = Array.isArray(body.items) ? body.items : [];
+    const toAdd = Array.isArray(body.add) ? body.add.map(Number) : [];
+    const toRem = new Set(Array.isArray(body.remove) ? body.remove.map(Number) : []);
+    for (const iid of ids) {
+      const it = itemById(iid);
+      if (!it) continue;
+      it.labels = sortItemLabels([...(it.labels || []).filter((x) => !toRem.has(x)), ...toAdd]);
+    }
+    const out = labelsOut();
+    emit('labels', { labels: out });
+    return json({ ok: true, labels: out });
+  }
+  if (method === 'POST' && path === '/api/labels/reorder') {
+    const order = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+    const byId = new Map(labels.map((l) => [l.id, l]));
+    const next = order.map((id) => byId.get(id)).filter(Boolean);
+    for (const l of labels) if (!next.includes(l)) next.push(l);
+    labels.splice(0, labels.length, ...next);
+    const out = labelsOut();
+    emit('labels', { labels: out });
+    return json({ labels: out });
+  }
+  if ((m = path.match(/^\/api\/labels\/(\d+)$/)) && method === 'POST') {
+    const lbl = labels.find((l) => l.id === Number(m[1]));
+    if (!lbl) return err('Label not found', 404);
+    if (body.name !== undefined) {
+      const name = String(body.name).trim().replace(/\s+/g, ' ');
+      if (!name) return err('Label name cannot be empty.');
+      if (labels.some((l) => l.id !== lbl.id && l.name.toLowerCase() === name.toLowerCase())) return err('A label with that name already exists.');
+      lbl.name = name;
+    }
+    if (body.color) lbl.color = String(body.color);
+    const out = labelsOut();
+    emit('labels', { labels: out });
+    return json({ label: out.find((x) => x.id === lbl.id), labels: out });
+  }
+  if ((m = path.match(/^\/api\/labels\/(\d+)\/delete$/)) && method === 'POST') {
+    const lid = Number(m[1]);
+    const idx = labels.findIndex((l) => l.id === lid);
+    if (idx < 0) return err('Label not found', 404);
+    labels.splice(idx, 1);
+    for (const it of items) it.labels = (it.labels || []).filter((x) => x !== lid);
+    const out = labelsOut();
+    emit('labels', { labels: out });
+    return json({ labels: out });
+  }
   if (method === 'GET' && path === '/api/items') return json(listItems(p));
+  if (method === 'POST' && path === '/api/items/add') {
+    const mId = String(body.url || '').match(/(\d{4,})/);
+    const id = mId ? mId[1] : String(6000000 + items.length);
+    const existing = itemById(id);
+    if (existing) return json({ ...detail(existing), existing: true, queued: 0 });
+    const it = {
+      id, booth_id: Number(id), source: 'library', name: `Booth Item #${id}`, name_en: `Booth Item #${id}`,
+      display_name: null, shop_name: 'Atelier Mochi', shop_name_en: null, thumb_url: svgArt(items.length + 1, `#${id}`),
+      accent: hslHex((items.length * 47) % 360, 80, 60), is_avatar: false, is_adult: false, price: '1,200 JPY',
+      wish_count: 42, published_at: new Date().toISOString().slice(0, 10), added_at: now(), library_order: 0,
+      favorite: false, hidden: false, delisted: false, folder_missing: false, labels: [],
+      description: 'Added in mock mode.', description_en: null, url: `https://booth.pm/en/items/${id}`, shop_url: null,
+      category: '3D Clothing', tags: ['VRChat'], images: [svgArt(items.length + 1, `#${id}`)],
+      vrc_avatar: null, vrc_world: null, features: {}, note: '', aliases: [], folder: `Assets/${id}`, rels: new Set(),
+    };
+    items.unshift(it);
+    dls.set(id, [makeDl(id, 0, 'available')]);
+    emit('item', { id: '*' }); pushStatus();
+    return json({ ...detail(it), existing: false, queued: 0 });
+  }
   if ((m = path.match(/^\/api\/items\/([^/]+)$/))) {
     const it = itemById(decodeURIComponent(m[1]));
     if (!it) return err('Item not found', 404);
     if (method === 'POST') {
       if ('favorite' in body) it.favorite = !!body.favorite;
+      if ('hidden' in body) { it.hidden = !!body.hidden; pushStatus(); }
+      if ('display_name' in body) it.display_name = body.display_name ? String(body.display_name).trim() || null : null;
       if ('note' in body) it.note = String(body.note);
       if (Array.isArray(body.aliases)) it.aliases = body.aliases.map(String);
       if (body.dismiss_update) { it._hasUpdate = false; (dls.get(it.id) || []).forEach((d) => { d.is_new = false; }); }
     }
     return json(detail(it));
   }
-  if ((m = path.match(/^\/api\/items\/([^/]+)\/(download|refresh|open|relations)$/)) && method === 'POST') {
+  if ((m = path.match(/^\/api\/items\/([^/]+)\/(download|refresh|open|relations|remove|scan|upload)$/)) && method === 'POST') {
     const it = itemById(decodeURIComponent(m[1]));
     if (!it) return err('Item not found', 404);
+    if (m[2] === 'remove') {
+      const idx = items.indexOf(it);
+      if (idx >= 0) items.splice(idx, 1);
+      dls.delete(it.id);
+      for (const other of items) other.rels.delete(it.id);
+      emit('item', { id: '*' }); pushStatus();
+      return json({ ok: true });
+    }
+    if (m[2] === 'scan') { emit('item', { id: it.id }); return json({ ok: true }); }
+    if (m[2] === 'upload') return json({ ok: true, name: p.get('name') || 'file.bin' });
     if (m[2] === 'download') {
       const ids = Array.isArray(body.ids) ? body.ids : null;
       let n = 0;
@@ -397,12 +543,13 @@ async function route(method, path, p, body) {
   if (method === 'GET' && path === '/api/stats') {
     const c = (list) => Object.entries(list.reduce((o, k) => ((o[k] = (o[k] || 0) + 1), o), {})).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 10);
     const all = allDls();
+    const enShop = (n) => items.find((x) => x.shop_name === n)?.shop_name_en || null;
     return json({
-      items: items.length, avatars: items.filter((x) => x.is_avatar).length, assets: items.filter((x) => !x.is_avatar).length, custom: 0,
+      items: items.length, avatars: items.filter((x) => x.is_avatar).length, assets: items.filter((x) => !x.is_avatar).length, custom: items.filter((x) => x.source === 'custom').length,
       total_bytes: all.filter((x) => x.d.state === 'done').reduce((s, x) => s + x.d.size, 0), image_bytes: 48 * 1024 * 1024 + items.length * 90000,
       file_count: all.length, downloaded_files: all.filter((x) => x.d.state === 'done').length,
       spent: { JPY: items.reduce((s, x) => s + (parseInt((x.price || '0').replace(/\D/g, ''), 10) || 0), 0) }, shops: new Set(items.map((x) => x.shop_name)).size,
-      top_shops: c(items.map((x) => x.shop_name)), top_tags: c(items.flatMap((x) => x.tags)), oldest_purchase_order: items.length ? items.length - 1 : null,
+      top_shops: c(items.map((x) => x.shop_name)).map((x) => ({ ...x, name_en: enShop(x.name), icon: null })), top_tags: c(items.flatMap((x) => x.tags)), oldest_purchase_order: items.length ? items.length - 1 : null,
     });
   }
   if (method === 'GET' && path === '/api/downloads') {
@@ -474,6 +621,52 @@ async function route(method, path, p, body) {
     pushStatus();
     return json({ ok: true });
   }
+  if (method === 'POST' && path === '/api/custom') {
+    const id = 'custom_' + Date.now();
+    const it = {
+      id, booth_id: null, source: 'custom', name: String(body.name || 'Custom item'), name_en: null, display_name: null,
+      shop_name: String(body.author || ''), shop_name_en: null, thumb_url: svgArt(items.length + 1, String(body.name || 'Custom').slice(0, 12)),
+      accent: hslHex((items.length * 47) % 360, 80, 60), is_avatar: !!body.is_avatar, is_adult: !!body.is_adult,
+      price: String(body.price || ''), wish_count: null, published_at: new Date().toISOString().slice(0, 10),
+      added_at: now(), library_order: 0, favorite: false, hidden: false, delisted: false, folder_missing: false, labels: [],
+      description: String(body.description || ''), description_en: null, url: String(body.url || ''), shop_url: String(body.shop_url || ''),
+      category: body.is_avatar ? '3D Characters' : '3D Clothing', tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+      images: [svgArt(items.length + 1, String(body.name || 'Custom').slice(0, 12))],
+      vrc_avatar: null, vrc_world: null, features: {}, note: '', aliases: [], folder: `Assets/${id}`, rels: new Set(),
+    };
+    items.unshift(it);
+    dls.set(id, []);
+    emit('item', { id: '*' }); pushStatus();
+    return json(detail(it));
+  }
+  if (method === 'POST' && path === '/api/custom/fetch') {
+    return json({ existing: false, store_name: 'Gumroad', name: 'Mock External Item', author: 'Mock Creator', description: 'Fetched from mock store.', tags: ['VRChat'], images: [svgArt(99, 'External')], url: String(body.url || '') });
+  }
+  if ((m = path.match(/^\/api\/custom\/([^/]+)$/)) && method === 'POST') {
+    const it = itemById(decodeURIComponent(m[1]));
+    if (!it) return err('Item not found', 404);
+    Object.assign(it, {
+      name: String(body.name || it.name), shop_name: String(body.author ?? it.shop_name),
+      description: String(body.description ?? it.description), tags: Array.isArray(body.tags) ? body.tags.map(String) : it.tags,
+      is_avatar: 'is_avatar' in body ? !!body.is_avatar : it.is_avatar, is_adult: 'is_adult' in body ? !!body.is_adult : it.is_adult,
+      url: String(body.url ?? it.url), price: String(body.price ?? it.price),
+    });
+    emit('item', { id: it.id });
+    return json(detail(it));
+  }
+  if ((m = path.match(/^\/api\/custom\/([^/]+)\/(remove-file|fetch-image)$/)) && method === 'POST') {
+    return json({ ok: true, name: `image${body.index || 1}.png` });
+  }
+  if (method === 'POST' && path === '/api/pick-folder') return json({ path: 'C:\\BoothManager\\MockImport' });
+  if (method === 'POST' && path === '/api/import/inspect') return json({ ok: true, folder: String(body.path || 'C:\\BoothManager\\MockImport'), folders: 3, zips: 1, existing: 0 });
+  if (method === 'POST' && path === '/api/import') return json({ ok: true, started: true });
+  if (method === 'POST' && path === '/api/update/check') {
+    updateState.checked_at = now();
+    pushStatus();
+    return json({ ...updateState });
+  }
+  if (method === 'POST' && path === '/api/quit') return json({ ok: true });
+  if (method === 'POST' && path === '/api/window/focus') return json({ ok: true });
   return err('Not found: ' + method + ' ' + path, 404);
 }
 
@@ -481,17 +674,18 @@ const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init = {}) => {
   const url = new URL(typeof input === 'string' ? input : input.url, location.href);
   if (!url.pathname.startsWith('/api/')) return realFetch(input, init);
-  const method = (init.method || 'GET').toUpperCase();
+  const method = (init.method || (input instanceof Request ? input.method : 'GET') || 'GET').toUpperCase();
   const abort = () => new DOMException('Aborted', 'AbortError');
   if (init.signal?.aborted) throw abort();
   await delay(30 + rnd() * 90);
   if (init.signal?.aborted) throw abort();
-  if (method !== 'GET' && new Headers(init.headers || {}).get('x-bm') !== '1') return err('Missing X-BM header', 403);
+  const hdrs = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+  if (method !== 'GET' && hdrs.get('x-bm') !== '1') return err('Missing X-BM header', 403);
   let body = {};
   if (init.body) { try { body = JSON.parse(init.body); } catch { return err('Bad JSON'); } }
   try { return await route(method, url.pathname, url.searchParams, body); }
   catch (e) { return err('Mock backend error: ' + e.message, 500); }
 };
 
-window.__mock = { items, dls, dropSSE() { for (const es of [...bus]) { es.readyState = 2; bus.delete(es); es._fire('error', { type: 'error' }); } }, emit };
+window.__mock = { items, dls, dropSSE() { for (const es of [...bus]) { es.readyState = 2; bus.delete(es); es._fire('error', { type: 'error' }); } }, stop() { clearInterval(dlTimer); clearInterval(syncTimer); }, emit };
 console.info('[BoothManager] mock backend active (?mock=1). Try __mock.dropSSE() to simulate a disconnect.');

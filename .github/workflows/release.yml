@@ -75,10 +75,18 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      # Lints, the headless build and the JS syntax check run in CI on every push to main. Only the
-      # tests gate a release here, so a new lint in a newer Rust toolchain can't block publishing.
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Clippy and the headless check run in CI on every push to main; here both Rust and frontend tests
+      # gate a release so a tag push cannot ship broken backend or embedded UI code.
       - name: Run tests
         run: cargo test --locked
+
+      - name: Run frontend tests
+        run: node --test tests/frontend.test.mjs
 
       - name: Build release binary
         run: cargo build --release --locked

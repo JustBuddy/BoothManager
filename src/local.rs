@@ -253,7 +253,7 @@ pub async fn prepare(app: &AppRef) -> Result<()> {
     }
     set_waiting(app, Some("Loading the translation model".into()));
     let started = match start(app, &exe, &model, cfg.local_gpu).await {
-        Err(e) if cfg.local_gpu => {
+        Err(e) if cfg.local_gpu && !e.is::<crate::translate::Interrupted>() => {
             // No usable Vulkan driver, or the card ran out of memory: the CPU always works.
             eprintln!("local translation: GPU start failed, retrying on the CPU: {e:#}");
             start(app, &exe, &model, false).await.map(|mut s| {
@@ -420,6 +420,20 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
             continue;
         }
         let mut file = if st == reqwest::StatusCode::PARTIAL_CONTENT && have > 0 {
+            let valid_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cr| crate::downloads::parse_content_range(cr, have))
+                .is_some_and(|total| total == size);
+            if !valid_range {
+                drop(resp);
+                let _ = tokio::fs::remove_file(&part).await;
+                have = 0;
+                hasher = Sha256::new();
+                eprintln!("download {what}: unexpected Content-Range on 206, restarting from 0");
+                continue;
+            }
             tokio::fs::OpenOptions::new().append(true).open(&part).await?
         } else if st.is_success() {
             // A full answer: start over.
@@ -442,6 +456,12 @@ async fn download(app: &AppRef, url: &str, dest: &Path, sha256: &str, size: u64,
                     break;
                 }
             };
+            if have.saturating_add(chunk.len() as u64) > size {
+                drop(writer);
+                drop(file);
+                let _ = tokio::fs::remove_file(&part).await;
+                bail!("the {what} exceeded its expected size ({size} bytes)");
+            }
             writer.write_all(&chunk).await?;
             hasher.update(&chunk);
             have += chunk.len() as u64;
@@ -545,6 +565,10 @@ async fn start(app: &AppRef, exe: &Path, model: &Path, gpu: bool) -> Result<Serv
     let health = format!("http://127.0.0.1:{port}/health");
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
+        if !still_wanted(app) {
+            let _ = child.kill().await;
+            return Err(crate::translate::Interrupted.into());
+        }
         if let Ok(Some(code)) = child.try_wait() {
             bail!("the translation model could not be loaded ({code}). {}", log_tail(&log_path));
         }

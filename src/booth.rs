@@ -437,8 +437,9 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             let segs = v6.segments();
             // IPv4-mapped IPv6 (::ffff:a.b.c.d) or deprecated IPv4-compatible (::a.b.c.d)
             if let Some(v4) = v6.to_ipv4() {
-                // `to_ipv4` also accepts `::` and `::1`, which are judged as IPv6 below.
-                if segs[6] != 0 || segs[7] > 1 {
+                // `to_ipv4` also accepts `::` and `::1`, which are judged as IPv6 below;
+                // `::ffff:0.0.0.0` and `::ffff:0.0.0.1` have `segs[5] == 0xffff` and must still go through IPv4 checks.
+                if segs[5] == 0xffff || segs[6] != 0 || segs[7] > 1 {
                     return is_public_ip(IpAddr::V4(v4));
                 }
             }
@@ -520,6 +521,8 @@ mod tests {
             "::",
             "fc00::1",
             "fe80::1",
+            "::ffff:0.0.0.0",
+            "::ffff:0.0.0.1",
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
             "64:ff9b::127.0.0.1",

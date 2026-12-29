@@ -312,17 +312,20 @@ pub fn reindex_all_chunked(app: &crate::state::AppRef, lang: &str) -> Result<()>
         }
         (bodies, map, db.total_changes())
     };
+    let mut cache_valid = true;
     for chunk in bodies.chunks(CHUNK) {
         let db = app.db();
         let tx = db.unchecked_transaction()?;
-        let old: Vec<i64> = if db.total_changes() == last_changes {
+        let old: Vec<i64> = if cache_valid && db.total_changes() == last_changes {
             chunk
                 .iter()
                 .filter_map(|(id, _)| rowids_by_id.remove(id))
                 .flatten()
                 .collect()
         } else {
-            // Another writer touched the DB between chunks; scan to avoid stale rowids or duplicate rows.
+            // Another writer touched the DB between chunks; invalidate the upfront snapshot for all remaining chunks.
+            cache_valid = false;
+            rowids_by_id.clear();
             let ids: std::collections::HashSet<&str> = chunk.iter().map(|(id, _)| id.as_str()).collect();
             let mut st = tx.prepare("SELECT rowid, id FROM items_fts")?;
             let v = st

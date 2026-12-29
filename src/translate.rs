@@ -82,8 +82,8 @@ pub fn spawn(app: &AppRef) {
         app.translating.store(false, Ordering::SeqCst);
         app.mark_status();
         app.emit("item", serde_json::json!({ "id": "*" }));
-        // A request that came in between the last check and the flag reset.
-        if error.is_none() && app.translate_again.swap(false, Ordering::SeqCst) {
+        // A request that came in between the last check and the flag reset (pre-error triggers were cleared above).
+        if app.translate_again.swap(false, Ordering::SeqCst) {
             spawn(&app);
         }
     });

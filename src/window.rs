@@ -97,13 +97,29 @@ pub async fn fetch_page(url: &str, store_name: &str) -> Result<(String, String),
         .unwrap()
         .send_event(UserEvent::FetchPage { id, url: url.to_string(), title, tx })
         .map_err(|_| "Desktop window is closed.".to_string())?;
-    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(_)) => Err("Cancelled.".to_string()),
-        Err(_) => {
-            let _ = proxy.lock().unwrap().send_event(UserEvent::CloseFetch(id));
-            Err("Timed out waiting for the page to load.".to_string())
+    struct FetchGuard<'a> {
+        proxy: &'a Mutex<EventLoopProxy<UserEvent>>,
+        id: u64,
+        armed: bool,
+    }
+    impl Drop for FetchGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = self.proxy.lock().unwrap().send_event(UserEvent::CloseFetch(self.id));
+            }
         }
+    }
+    let mut guard = FetchGuard { proxy, id, armed: true };
+    match tokio::time::timeout(std::time::Duration::from_secs(180), rx).await {
+        Ok(Ok(res)) => {
+            guard.armed = false;
+            res
+        }
+        Ok(Err(_)) => {
+            guard.armed = false;
+            Err("Cancelled.".to_string())
+        }
+        Err(_) => Err("Timed out waiting for the page to load.".to_string()),
     }
 }
 

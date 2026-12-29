@@ -1,2 +1,4 @@
-// Windows resources: the exe icon (shown in Explorer, the taskbar and the window title bar).
+// Windows resources: the exe icon (shown in Explorer, the taskbar and the window title bar)
+// and application manifest (PerMonitorV2 DPI awareness, longPathAware, Common Controls v6).
 1 ICON "icon.ico"
+1 24 "app.manifest"

@@ -188,7 +188,8 @@ pub fn remove_file(app: &AppRef, id: &str, kind: &str, name: &str) -> Result<()>
     if !canon_path.starts_with(&canon_base) {
         bail!("Invalid file path.");
     }
-    if !recycle(&canon_path)? {
+    // Pass the user-facing path (e.g. mapped `Z:\...`) so Recycle Bin doesn't reject canonical `\\?\UNC\...`.
+    if !recycle(&crate::config::shell_path(&path))? {
         bail!("Cancelled.");
     }
     crate::scan::scan_item(app, id)

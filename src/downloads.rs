@@ -216,7 +216,7 @@ pub fn enqueue_where(app: &AppRef, where_sql: &str, args: &[&dyn rusqlite::ToSql
     let ids: Vec<i64> = {
         let db = app.db();
         let sql = format!(
-            "SELECT d.id FROM downloadables d JOIN items i ON i.id=d.item_id WHERE d.state IN ('available','failed') AND d.removed=0 AND ({where_sql})
+            "SELECT d.id FROM downloadables d JOIN items i ON i.id=d.item_id WHERE d.state IN ('available','failed') AND d.removed=0 AND i.hidden=0 AND ({where_sql})
              ORDER BY COALESCE(i.library_order, 1e9), d.position, d.id"
         );
         let ids = db
@@ -302,7 +302,8 @@ pub fn set_paused(app: &AppRef, paused: bool) {
 async fn run_one(app: AppRef, id: i64) {
     let ctl = app.downloads.inner.lock().unwrap().active.get(&id).map(|a| a.ctl.clone());
     let Some(ctl) = ctl else { return };
-    let res = download(&app, id, &ctl).await;
+    let mut reserved_part: Option<PathBuf> = None;
+    let res = download(&app, id, &ctl, &mut reserved_part).await;
     app.persist_rotated_cookie();
     match res {
         Ok(()) => {
@@ -339,6 +340,10 @@ async fn run_one(app: AppRef, id: i64) {
                     }
                 }
                 Some(_) => {
+                    // Delete only the `.part` reserved by this run, and do so before releasing `state='downloading'` / `active`.
+                    if let Some(p) = reserved_part {
+                        let _ = tokio::fs::remove_file(&p).await;
+                    }
                     app.downloads.inner.lock().unwrap().active.remove(&id);
                     let db = app.db();
                     // Do not overwrite 'ignored' if the user ignored an active download.
@@ -460,6 +465,24 @@ fn pick_name(dir: &Path, preferred: &str, allow_untracked: bool, resume_from: Op
     unique_name(dir, preferred, is_taken)
 }
 
+/// Parses `Content-Range: bytes <start>-<end>/<total>` (case-insensitive unit) and verifies the range starts at `expected_start`.
+pub(crate) fn parse_content_range(val: &str, expected_start: u64) -> Option<u64> {
+    let trimmed = val.trim();
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+        return None;
+    }
+    let rest = trimmed[6..].trim();
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = end_str.trim().parse().ok()?;
+    let total: u64 = total_str.trim().parse().ok()?;
+    if start != expected_start || end < start || end >= total {
+        return None;
+    }
+    Some(total)
+}
+
 /// Atomically picks and reserves a unique filename for `id` in `downloadables` under the DB lock,
 /// preventing concurrent downloads for the same item from colliding on the same `.part` file.
 fn reserve_target_name(
@@ -519,7 +542,7 @@ fn update_live(app: &AppRef, id: i64, bytes: u64, size: Option<u64>, speed: f64)
     }
 }
 
-async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
+async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>, reserved_part: &mut Option<PathBuf>) -> Result<()> {
     let (item_id, label, prev_name, mut prev_size):(String, Option<String>, Option<String>, Option<i64>) = app.db().query_row(
         "SELECT item_id, label, filename, size FROM downloadables WHERE id=?",
         [id],
@@ -548,7 +571,9 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
         if target.is_none() {
             let raw = file_name_from_url(&signed).or(label.clone()).unwrap_or_else(|| format!("download_{id}"));
             let name = sanitize_filename(&raw, &format!("download_{id}"));
-            target = Some(reserve_target_name(app, id, &item_id, &dir, &name, true, prev_name.as_deref())?);
+            let (res_name, res_path) = reserve_target_name(app, id, &item_id, &dir, &name, false, prev_name.as_deref())?;
+            *reserved_part = Some(part_path(&dir, &res_name));
+            target = Some((res_name, res_path));
         }
         let (name, path) = target.clone().unwrap();
         let part = part_path(&dir, &name);
@@ -595,10 +620,16 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             existing = 0;
         }
         let total = if resumed {
-            header(&resp, reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.rsplit('/').next())
-                .and_then(|v| v.parse::<u64>().ok())
-                .or_else(|| resp.content_length().map(|l| l + existing))
+            match header(&resp, reqwest::header::CONTENT_RANGE).and_then(|cr| parse_content_range(cr, existing)) {
+                Some(t) => Some(t),
+                None => {
+                    let cr = header(&resp, reqwest::header::CONTENT_RANGE).unwrap_or("<missing>").to_string();
+                    drop(resp);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    last_err = anyhow!("server returned unexpected Content-Range ({cr}), restarting");
+                    continue;
+                }
+            }
         } else {
             resp.content_length()
         };
@@ -615,20 +646,17 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             }
         }
 
-        // Same name already on disk and untracked: adopt it if the size matches.
+        // If an untracked file/folder already occupies `path`, reserve a distinct name rather than
+        // adopting by size alone (different files can share a byte length).
         let (name, path, part) = if path.exists() {
-            let len = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-            if total == Some(len) {
-                drop(resp);
-                let _ = tokio::fs::remove_file(&part).await;
-                return finish(app, id, &item_id, &name, len);
-            }
             let (new_name, new_path) = reserve_target_name(app, id, &item_id, &dir, &name, false, None)?;
             target = Some((new_name.clone(), new_path.clone()));
             let new_part = part_path(&dir, &new_name);
+            *reserved_part = Some(new_part.clone());
             if resumed {
-                // `resp` started at byte `existing` of the old `.part`; restart from byte 0 on `new_part`.
+                // `resp` started at byte `existing` of the old `.part`; abandon it and restart from byte 0 on `new_part`.
                 drop(resp);
+                let _ = tokio::fs::remove_file(&part).await;
                 last_err = anyhow!("target file already existed, restarting under new name");
                 continue;
             }
@@ -659,9 +687,11 @@ async fn download(app: &AppRef, id: i64, ctl: &Arc<AtomicU8>) -> Result<()> {
             if stop != RUN {
                 writer.flush().await.ok();
                 drop(writer);
+                drop(file);
                 if stop == CANCEL {
-                    drop(file);
                     let _ = tokio::fs::remove_file(&part).await;
+                } else {
+                    let _ = app.db().execute("UPDATE downloadables SET bytes_done=? WHERE id=?", params![bytes as i64, id]);
                 }
                 return Err(Stopped(stop).into());
             }
@@ -804,5 +834,85 @@ mod tests {
         assert_eq!(pick_name(&dir, "Model.zip", false, Some("Model.zip"), &free), "Model (2).zip");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_content_range_validates_start_offset() {
+        assert_eq!(parse_content_range("bytes 100-199/200", 100), Some(200));
+        assert_eq!(parse_content_range("Bytes 100-199/200", 100), Some(200));
+        assert_eq!(parse_content_range("bytes 0-99/100", 0), Some(100));
+        // Wrong start offset must be rejected to prevent corrupting .part
+        assert_eq!(parse_content_range("bytes 0-199/200", 100), None);
+        assert_eq!(parse_content_range("bytes 101-199/200", 100), None);
+        // Unknown total or invalid bounds
+        assert_eq!(parse_content_range("bytes 100-199/*", 100), None);
+        assert_eq!(parse_content_range("bytes 200-199/300", 200), None);
+        assert_eq!(parse_content_range("bytes 100-200/200", 100), None);
+        assert_eq!(parse_content_range("items 100-199/200", 100), None);
+    }
+
+    #[test]
+    fn reserve_target_name_avoids_concurrent_collision() {
+        let root = std::env::temp_dir().join(format!("bm-dl-reserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        {
+            let db = app.db();
+            db.execute("INSERT INTO items(id, name, source, added_at) VALUES('100', 'Avatar', 'library', 1)", []).unwrap();
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, state, first_seen) VALUES(1, '100', 'A', 'downloading', 1), (2, '100', 'B', 'downloading', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let dir = app.paths.item_dir("100").join("Binary");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (n1, _) = reserve_target_name(&app, 1, "100", &dir, "Package.zip", true, None).unwrap();
+        let (n2, _) = reserve_target_name(&app, 2, "100", &dir, "Package.zip", true, None).unwrap();
+        assert_eq!(n1, "Package.zip");
+        assert_eq!(n2, "Package (1).zip");
+
+        // Resuming download 1 keeps its own .part name without colliding with download 2.
+        std::fs::write(dir.join("Package.zip.part"), b"partial").unwrap();
+        let (n1_resume, _) = reserve_target_name(&app, 1, "100", &dir, "Package.zip", true, Some("Package.zip")).unwrap();
+        assert_eq!(n1_resume, "Package.zip");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enqueue_where_skips_hidden_items() {
+        let root = std::env::temp_dir().join(format!("bm-dl-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::config::Paths::new(root.clone()).unwrap();
+        let conn = crate::db::open(&paths.db).unwrap();
+        let app = crate::state::App::new(paths, conn, crate::config::Config::default());
+        app.downloads.inner.lock().unwrap().paused = true;
+        {
+            let db = app.db();
+            db.execute(
+                "INSERT INTO items(id, name, source, added_at, hidden) VALUES('1', 'Visible', 'library', 1, 0), ('2', 'Hidden', 'library', 2, 1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO downloadables(id, item_id, label, state, first_seen) VALUES(10, '1', 'vis.zip', 'available', 1), (20, '2', 'hid.zip', 'available', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let queued = enqueue_where(&app, "1=1", &[]);
+        assert_eq!(queued, 1);
+        let vis_state: String = app.db().query_row("SELECT state FROM downloadables WHERE id=10", [], |r| r.get(0)).unwrap();
+        let hid_state: String = app.db().query_row("SELECT state FROM downloadables WHERE id=20", [], |r| r.get(0)).unwrap();
+        assert_eq!(vis_state, "queued");
+        assert_eq!(hid_state, "available");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

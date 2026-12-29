@@ -39,7 +39,10 @@ jobs:
       - name: Check headless build (no-default-features)
         run: cargo check --no-default-features --locked
 
-      - name: Check frontend JavaScript syntax
-        run: |
-          node --check web/app.js
-          node --check web/mock.js
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check frontend JavaScript & run frontend tests
+        run: node --test tests/frontend.test.mjs
